@@ -264,26 +264,31 @@ func (s *AgentControlServer) Control(ctx context.Context, stream agentv1connect.
 			return connect.NewError(connect.CodeFailedPrecondition, "agent operation history is ahead of Gitea")
 		}
 		currentReport := request.Report.OperationRversion == cs.Spec.Operation.Version
+		canceled := cs.Spec.Operation.Type == "abort_create" || cs.Spec.Operation.Type == "abort_resume" || cs.Status.RecoveryAction != ""
 		// Reporting a completed fact does not grant permission to execute more work.
-		switch {
-		case cs.Spec.Operation.Type == "abort_create" || cs.Spec.Operation.Type == "abort_resume" || cs.Status.RecoveryAction != "":
-			response.PermitValidForMilliseconds = 0
-		case currentReport:
-			if err := s.saveReport(ctx, cs, request.Report); err != nil {
-				return err
+		if !canceled {
+			switch {
+			case currentReport:
+				if err := s.saveReport(ctx, cs, request.Report); err != nil {
+					return err
+				}
+				s.Samples.Record(cs, request.Report.ResourceUsage)
+			case request.Report.OperationRversion == 0 && (request.Report.Result != nil || request.Report.Boot != nil || request.Report.Target != nil):
+				return connect.NewError(connect.CodeInvalidArgument, "agent facts require an operation version")
 			}
-			s.Samples.Record(cs, request.Report.ResourceUsage)
-		case request.Report.OperationRversion == 0 && (request.Report.Result != nil || request.Report.Boot != nil || request.Report.Target != nil):
-			return connect.NewError(connect.CodeInvalidArgument, "agent facts require an operation version")
 		}
 		if cs.Status.SettledOperationVersion >= cs.Spec.Operation.Version || (cs.Status.Result != nil && cs.Status.Result.Version == cs.Spec.Operation.Version) {
-			response.PermitValidForMilliseconds = 0
+			canceled = true
 		}
-		if response.PermitValidForMilliseconds <= 0 {
+		if canceled {
+			response.PermitValidForMilliseconds = 0
 			if err := stream.Send(response); err != nil {
 				return err
 			}
 			continue
+		}
+		if response.PermitValidForMilliseconds <= 0 {
+			return connect.NewError(connect.CodeUnavailable, "execution authority is not available")
 		}
 		operation := &codespacev1.OperationPayload{}
 		if err := protojson.Unmarshal(cs.Spec.Operation.Payload.Raw, operation); err != nil {
@@ -335,6 +340,9 @@ func (s *AgentControlServer) Control(ctx context.Context, stream agentv1connect.
 			}
 		}
 		response.PermitValidForMilliseconds = s.Authority.Remaining(cs.UID, cs.Spec.Operation.Version).Milliseconds()
+		if response.PermitValidForMilliseconds <= 0 {
+			return connect.NewError(connect.CodeUnavailable, "execution authority expired while preparing control reply")
+		}
 		if err := stream.Send(response); err != nil {
 			return err
 		}

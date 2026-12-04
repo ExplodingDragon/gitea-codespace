@@ -180,6 +180,18 @@ func TestAgentControlRecovery(t *testing.T) {
 	cs.Spec.Operation.Payload.Raw, err = protojson.Marshal(&codespacev1.OperationPayload{OperationRversion: 4, CodespaceId: cs.Spec.CodespaceID, Command: &codespacev1.OperationPayload_Create{Create: &codespacev1.CreateOperationPayload{}}})
 	require.NoError(t, err)
 	require.NoError(t, c.Update(t.Context(), cs))
+	// A new leader can receive Agent facts before renewing its execution lease.
+	recovering, err := remote.Control(t.Context())
+	require.NoError(t, err)
+	require.NoError(t, recovering.Send(&agentv1.ControlRequest{SessionId: "recovering", Sequence: 1, AcceptedOperationRversion: 4,
+		Report: &agentv1.AgentReport{OperationRversion: 4, Boot: &codespacev1.RuntimeBoot{OperationRversion: 4, Stage: codespacev1.RuntimeBootStage_RUNTIME_BOOT_STAGE_PREPARE_RUNTIME, StartedUnix: 1, LastUpdateUnix: 2}},
+	}))
+	_, err = recovering.Receive()
+	require.Equal(t, connect.CodeUnavailable, connect.CodeOf(err))
+	require.NoError(t, recovering.Close())
+	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(cs), cs))
+	require.NotNil(t, cs.Status.Boot)
+	require.EqualValues(t, 4, cs.Status.Boot.OperationVersion)
 	server.Authority.Grant(cs.UID, 4, time.Now().Add(time.Minute))
 	startup, err := remote.Control(t.Context())
 	require.NoError(t, err)

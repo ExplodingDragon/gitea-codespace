@@ -134,9 +134,12 @@ func TestWebIDEUserLookupFailure(t *testing.T) {
 	require.ErrorContains(t, err, "unable to find user developer")
 }
 
-func TestCleanupCompletesAfterCancellation(t *testing.T) {
-	for _, action := range []string{"stop", "delete"} {
-		t.Run(action, func(t *testing.T) {
+func TestContainerStopLifecycle(t *testing.T) {
+	for _, test := range []struct {
+		action string
+		cancel bool
+	}{{action: "stop"}, {action: "delete"}, {action: "stop", cancel: true}, {action: "delete", cancel: true}} {
+		t.Run(fmt.Sprintf("%s/canceled=%t", test.action, test.cancel), func(t *testing.T) {
 			var stopped atomic.Bool
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
@@ -165,7 +168,7 @@ func TestCleanupCompletesAfterCancellation(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			outcome, err := Apply(ctx, Request{
-				Action: action, OwnerID: "runtime", OperationVersion: 2, Environment: state,
+				Action: test.action, OwnerID: "runtime", OperationVersion: 2, Environment: state,
 				DevContainer: Configuration{LifecycleScript: "exit 1"},
 				RunTemplateLifecycle: func(context.Context, string, func(context.Context) error) error {
 					lifecycleCalled = true
@@ -173,15 +176,21 @@ func TestCleanupCompletesAfterCancellation(t *testing.T) {
 				},
 				BeforeContainerStop: func() {
 					closedAccess = true
-					cancel()
+					if test.cancel {
+						cancel()
+					}
 				},
 			}, nil, &output)
-			require.NoError(t, err)
-			require.Same(t, state, outcome.Environment)
-			require.True(t, stopped.Load())
+			if test.cancel {
+				require.ErrorIs(t, err, context.Canceled)
+			} else {
+				require.NoError(t, err)
+				require.Same(t, state, outcome.Environment)
+			}
+			require.Equal(t, !test.cancel, stopped.Load())
 			require.True(t, closedAccess)
-			require.Equal(t, action == "stop", lifecycleCalled)
-			if action == "stop" {
+			require.Equal(t, test.action == "stop", lifecycleCalled)
+			if test.action == "stop" {
 				require.Contains(t, output.String(), "stop hook failed")
 			}
 		})

@@ -163,6 +163,7 @@ func runWorker(parent context.Context, diagnostics io.Writer) (returnErr error) 
 	group.Go(func() error { return runAccessServer(groupCtx, runtime, certificates) })
 	group.Go(func() error { return serveRuntimeServer(groupCtx, runtimeListener, runtimeServer) })
 	group.Go(func() error { return client.Run(groupCtx) })
+	group.Go(func() error { return runtime.MonitorDocker(groupCtx) })
 	err = group.Wait()
 	if errors.Is(err, context.Canceled) && ctx.Err() != nil {
 		return nil

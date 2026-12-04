@@ -21,7 +21,7 @@ if [[ $ARTIFACTS != /* ]]; then
 	ARTIFACTS="$PWD/$ARTIFACTS"
 fi
 
-required_commands=("$GO_BIN" "$HELM_BIN" "$KUBECTL_BIN" sed)
+required_commands=("$GO_BIN" "$HELM_BIN" "$KUBECTL_BIN" sed timeout)
 for command_name in "${required_commands[@]}"; do
 	if ! command -v "$command_name" >/dev/null 2>&1; then
 		echo "required command is unavailable: $command_name" >&2
@@ -83,39 +83,41 @@ mkdir -p "$ARTIFACTS/bin" "$ARTIFACTS/diagnostics"
 
 collect_diagnostics() {
 	set +e
-	"$KUBECTL_BIN" get nodes -o wide >"$ARTIFACTS/diagnostics/nodes.txt" 2>&1
-	"$KUBECTL_BIN" get nodes -o yaml >"$ARTIFACTS/diagnostics/nodes.yaml" 2>&1
-	"$KUBECTL_BIN" describe nodes >"$ARTIFACTS/diagnostics/nodes.describe.txt" 2>&1
-	"$KUBECTL_BIN" get runtimeclasses -o yaml >"$ARTIFACTS/diagnostics/runtimeclasses.yaml" 2>&1
-	"$KUBECTL_BIN" get storageclasses -o yaml >"$ARTIFACTS/diagnostics/storageclasses.yaml" 2>&1
-	"$HELM_BIN" status "$RELEASE" -n "$MANAGEMENT_NAMESPACE" >"$ARTIFACTS/diagnostics/helm.txt" 2>&1
-	"$KUBECTL_BIN" get giteasites -l "$RUN_LABEL=$RUN_ID" -o yaml >"$ARTIFACTS/diagnostics/giteasites.yaml" 2>&1
-	"$KUBECTL_BIN" get environmenttemplates -l "$RUN_LABEL=$RUN_ID" -o yaml >"$ARTIFACTS/diagnostics/environmenttemplates.yaml" 2>&1
-	"$KUBECTL_BIN" get codespacecomponents -l "$RUN_LABEL=$RUN_ID" -o yaml >"$ARTIFACTS/diagnostics/codespacecomponents.yaml" 2>&1
+	local -a kubectl=(timeout 15s "$KUBECTL_BIN" --request-timeout=10s)
+	local namespace directory pod
+	"${kubectl[@]}" get nodes -o wide >"$ARTIFACTS/diagnostics/nodes.txt" 2>&1
+	"${kubectl[@]}" get nodes -o yaml >"$ARTIFACTS/diagnostics/nodes.yaml" 2>&1
+	"${kubectl[@]}" describe nodes >"$ARTIFACTS/diagnostics/nodes.describe.txt" 2>&1
+	"${kubectl[@]}" get runtimeclasses -o yaml >"$ARTIFACTS/diagnostics/runtimeclasses.yaml" 2>&1
+	"${kubectl[@]}" get storageclasses -o yaml >"$ARTIFACTS/diagnostics/storageclasses.yaml" 2>&1
+	timeout 15s "$HELM_BIN" status "$RELEASE" -n "$MANAGEMENT_NAMESPACE" >"$ARTIFACTS/diagnostics/helm.txt" 2>&1
+	"${kubectl[@]}" get giteasites -l "$RUN_LABEL=$RUN_ID" -o yaml >"$ARTIFACTS/diagnostics/giteasites.yaml" 2>&1
+	"${kubectl[@]}" get environmenttemplates -l "$RUN_LABEL=$RUN_ID" -o yaml >"$ARTIFACTS/diagnostics/environmenttemplates.yaml" 2>&1
+	"${kubectl[@]}" get codespacecomponents -l "$RUN_LABEL=$RUN_ID" -o yaml >"$ARTIFACTS/diagnostics/codespacecomponents.yaml" 2>&1
 	for namespace in "$@"; do
 		[[ -n $namespace ]] || continue
 		directory="$ARTIFACTS/diagnostics/$namespace"
 		mkdir -p "$directory"
-		"$KUBECTL_BIN" get namespace "$namespace" -o yaml >"$directory/namespace.yaml" 2>&1
-		"$KUBECTL_BIN" get all,configmap,pvc,networkpolicy -n "$namespace" -o wide >"$directory/resources.txt" 2>&1
-		"$KUBECTL_BIN" get pods -n "$namespace" -o yaml >"$directory/pods.yaml" 2>&1
-		"$KUBECTL_BIN" get events -n "$namespace" --sort-by=.lastTimestamp >"$directory/events.txt" 2>&1
+		"${kubectl[@]}" get namespace "$namespace" -o yaml >"$directory/namespace.yaml" 2>&1
+		"${kubectl[@]}" get all,configmap,pvc,networkpolicy -n "$namespace" -o wide >"$directory/resources.txt" 2>&1
+		"${kubectl[@]}" get pods -n "$namespace" -o yaml >"$directory/pods.yaml" 2>&1
+		"${kubectl[@]}" get events -n "$namespace" --sort-by=.lastTimestamp >"$directory/events.txt" 2>&1
 		while IFS= read -r pod; do
 			[[ -n $pod ]] || continue
-			"$KUBECTL_BIN" logs -n "$namespace" "$pod" --all-containers --timestamps --tail=1000 >"$directory/${pod}.log" 2>&1
-			"$KUBECTL_BIN" logs -n "$namespace" "$pod" --all-containers --previous --timestamps --tail=1000 >"$directory/${pod}.previous.log" 2>&1
-		done < <("$KUBECTL_BIN" get pods -n "$namespace" -o name 2>/dev/null | sed 's#^pod/##')
+			"${kubectl[@]}" logs -n "$namespace" "$pod" --all-containers --timestamps --tail=1000 >"$directory/${pod}.log" 2>&1
+			"${kubectl[@]}" logs -n "$namespace" "$pod" --all-containers --previous --timestamps --tail=1000 >"$directory/${pod}.previous.log" 2>&1
+		done < <("${kubectl[@]}" get pods -n "$namespace" -o name 2>/dev/null | sed 's#^pod/##')
 	done
 }
 
 cleanup() {
-	status=$?
+	local status=$? cleanup_failed=0 namespace site_namespace pid mode
+	local -a namespaces kubectl=(timeout 15s "$KUBECTL_BIN" --request-timeout=10s)
 	trap - EXIT INT TERM
 	set +e
-	cleanup_failed=0
-	mapfile -t namespaces < <("$KUBECTL_BIN" get namespace -l "$RUN_LABEL=$RUN_ID" -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null)
+	mapfile -t namespaces < <("${kubectl[@]}" get namespace -l "$RUN_LABEL=$RUN_ID" -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null)
 	site_namespace="codespace-e2e-site-$RUN_ID"
-	if "$KUBECTL_BIN" get namespace "$site_namespace" >/dev/null 2>&1; then
+	if "${kubectl[@]}" get namespace "$site_namespace" >/dev/null 2>&1; then
 		namespaces+=("$site_namespace")
 	fi
 	if ((status != 0)); then
@@ -139,7 +141,7 @@ cleanup() {
 		kill "$USBIP_FIXTURE_PID" >/dev/null 2>&1 || true
 		wait "$USBIP_FIXTURE_PID" >/dev/null 2>&1 || true
 	fi
-	if ! "$KUBECTL_BIN" delete codespacecomponents,giteasites,environmenttemplates -l "$RUN_LABEL=$RUN_ID" --wait=false >/dev/null 2>&1; then
+	if ! "${kubectl[@]}" delete codespacecomponents,giteasites,environmenttemplates -l "$RUN_LABEL=$RUN_ID" --wait=false >/dev/null 2>&1; then
 		cleanup_failed=1
 	fi
 	if ! "$KUBECTL_BIN" wait --for=delete codespacecomponents,giteasites,environmenttemplates -l "$RUN_LABEL=$RUN_ID" --timeout=2m >/dev/null 2>&1; then
@@ -149,7 +151,7 @@ cleanup() {
 		cleanup_failed=1
 	fi
 	for namespace in "${namespaces[@]}"; do
-		if ! "$KUBECTL_BIN" delete namespace "$namespace" --wait=false >/dev/null 2>&1; then
+		if ! "${kubectl[@]}" delete namespace "$namespace" --wait=false >/dev/null 2>&1; then
 			cleanup_failed=1
 		fi
 	done

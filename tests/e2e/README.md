@@ -22,11 +22,16 @@ before the run. The test's Manager must be the only active control plane:
 GiteaSite and EnvironmentTemplate are cluster-scoped, so a separate test
 namespace alone does not isolate them from another Manager installation.
 
-Complete the repository's development setup and install Docker, kubectl, and
-Helm. The test process needs sudo access to k3s and, for Native tests, the
-worker's device-plugin directories. Prepare runtime and storage according to
+Complete the repository's development setup and install Docker, kubectl,
+Helm, and GNU coreutils (`timeout`). The test process needs sudo access to k3s
+and, for Native tests, the worker's device-plugin directories. Prepare runtime
+and storage according to
 the [operator guide](../../charts/gitea-codespace/README.md#choose-a-workspace-runtime).
 Kata also needs the USB/IP preparation below.
+
+The worker needs direct TCP access to `1.1.1.1:443` for the Internet access test,
+as well as connectivity to the registries and package sources used by the
+Dev Container fixtures.
 
 ## Build and run
 
@@ -95,34 +100,19 @@ separate USB/IP RuntimeClass on disposable workers. Existing clusters need the
 resulting kernel installed and selected by their Kata handler before running
 the test.
 
-## Coverage and validation
+## Test coverage
 
-The fake Web IDE runs from a read-only image volume, including the nested
-Dev Container bind mount. Its lifecycle checks cover template and repository
-configuration, HTTP and WebSocket access, and state across stop and resume.
+Each runtime runs the shared lifecycle, network isolation, Docker persistence,
+SSH forwarding, and fake Web IDE scenarios. Runtime-specific fixtures add:
 
-Network tests verify platform connections, same-site communication, cross-site
-isolation, Internet access, and explicit TCP/UDP port ranges with actual traffic
-in each runtime. The worker needs direct TCP access to `1.1.1.1:443` for the
-Internet test. Docker process tests check the default bridge, newly created
-bridges, and explicit MTU overrides so Compose networks inherit the Pod's MTU.
+| Runtime | Additional coverage |
+| --- | --- |
+| Kata | Raw block volume initialization and recovery; USB/IP hotplug and non-root serial I/O through two virtual device servers |
+| Sysbox | User-namespace isolation with a filesystem PVC |
+| Native | Environment-selected CDI, device-node-selected CDI, and manual propagation using local Device Plugins, FUSE, and restricted null-device nodes |
 
-USB/IP tests use two servers exporting the same bus ID. The real Gateway and
-Agent handle source selection, SSH cancellation, reconnection, and stop/start;
-the Dev Container verifies hotplug, udev permissions, and non-root serial I/O.
-All runtime variants also exercise ordinary SSH reverse forwarding into the
-Dev Container. These checks distinguish device visibility from usable access.
-
-Native tests register local plugins for environment-selected CDI, node-selected
-CDI, and manual DeviceSpec propagation. The lifecycle test checks non-root
-device I/O, CDI and manual mounts, forwarded environment, and allocation/group
-changes after resume. These fixtures use FUSE and restricted null-device nodes;
-they verify nested-container propagation without requiring a physical GPU.
-
-Kernel build and validation steps are maintained by the
-[CI workflow](../../.github/workflows/ci.yml) and [build script](build-kata-kernel.sh).
-The shared configuration includes the non-network device drivers described in
-the [operator guide](../../charts/gitea-codespace/README.md#enable-kata-usbip).
+The [test design](https://github.com/ExplodingDragon/gitea-dev/blob/main/src/codespace/implementation.md#真实环境验证)
+describes the lifecycle and recovery guarantees exercised by these scenarios.
 
 Driver compilation and the virtual serial fixture do not replace physical
 hardware validation. Follow the [operator guide](../../charts/gitea-codespace/README.md#enable-kata-usbip)
@@ -130,12 +120,17 @@ to verify the intended devices and application access.
 
 ## Diagnostics and cleanup
 
-The harness writes artifacts under `.tmp/e2e/<run-id>` by default; set
-`CODESPACE_E2E_ARTIFACTS` to choose another location. Kubernetes test stages
-save their output under `diagnostics/`, including live nested Docker build
-output and, during the Kata Docker persistence test, guest kernel messages.
-Streaming preserves the last build step and guest errors if the VM exits.
-Before cleanup, failures also capture complete Pod status, events, and logs.
+The harness writes artifacts under `.tmp/e2e/<run-id>` by default. To set
+`CODESPACE_E2E_ARTIFACTS`, choose a dedicated directory: the harness removes it
+after a successful run and cleanup, and retains it on failure.
+
+Kubernetes test stages save their output under `diagnostics/`, including live
+nested Docker build output. Before cleanup, failures also capture Pod status,
+events, and the last 1000 lines of each container's current and previous logs
+when available. The persistence test reads guest kernel messages after failure
+only while its Pod remains reachable. Namespace discovery and individual
+diagnostic requests have deadlines so an unavailable cluster does not leave
+collection waiting indefinitely on one request.
 CI adds host kernel, Kata, and containerd logs to distinguish an OOM kill,
 runtime exit, or test assertion failure. Inspect this evidence before
 attributing a failure to product behavior; registry connectivity and runtime

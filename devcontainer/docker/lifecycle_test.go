@@ -262,7 +262,12 @@ func TestCreateResourceCleanup(t *testing.T) {
 			if scenario == "cleanup error" {
 				require.ErrorIs(t, err, cleanupFailure)
 			}
-			require.Equal(t, 1, cleanup.removeCall)
+			if scenario == "cancel" {
+				require.ErrorIs(t, err, context.Canceled)
+				require.Zero(t, cleanup.removeCall)
+			} else {
+				require.Equal(t, 1, cleanup.removeCall)
+			}
 			if scenario == "diagnostics unavailable" {
 				require.Contains(t, output.String(), "state unavailable")
 			} else {

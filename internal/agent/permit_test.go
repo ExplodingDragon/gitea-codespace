@@ -21,24 +21,41 @@ func TestExecutionPermitTimingAndReconnect(t *testing.T) {
 	deadline, err := permit.Accept(response, now.Add(900*time.Millisecond))
 	require.NoError(t, err)
 	require.Equal(t, now.Add(time.Second), deadline)
-	require.True(t, permit.Valid(7, now.Add(999*time.Millisecond)))
-	require.False(t, permit.Valid(7, now.Add(time.Second)))
-	_, err = permit.Accept(response, now.Add(2*time.Second))
-	require.Error(t, err)
-	_, _, err = permit.Request(7, now.Add(2*time.Second))
-	require.NoError(t, err)
-	_, err = permit.Accept(response, now.Add(2*time.Second))
-	require.Error(t, err)
+
 	permit.Reconnect()
-	session, sequence, err = permit.Request(8, now.Add(3*time.Second))
+	require.True(t, permit.Valid(7, now.Add(950*time.Millisecond)))
+	require.False(t, permit.Valid(7, now.Add(time.Second)))
+	_, err = permit.Accept(response, now.Add(950*time.Millisecond))
+	require.ErrorContains(t, err, "current request")
+	session, sequence, err = permit.Request(7, now.Add(950*time.Millisecond))
 	require.NoError(t, err)
-	_, err = permit.Accept(response, now.Add(3*time.Second))
-	require.Error(t, err)
-	response.SessionId, response.Sequence, response.OperationRversion = session, sequence, 8
-	_, err = permit.Accept(response, now.Add(3*time.Second))
+	require.True(t, permit.Valid(7, now.Add(999*time.Millisecond)))
+	response.SessionId, response.Sequence = session, sequence
+	deadline, err = permit.Accept(response, now.Add(980*time.Millisecond))
+	require.NoError(t, err)
+	require.Equal(t, now.Add(1950*time.Millisecond), deadline)
+
+	// A new operation needs its own grant even while the old grant is valid.
+	session, sequence, err = permit.Request(8, now.Add(990*time.Millisecond))
+	require.NoError(t, err)
+	require.False(t, permit.Valid(8, now.Add(990*time.Millisecond)))
+	response.SessionId, response.Sequence = session, sequence
+	_, err = permit.Accept(response, now.Add(995*time.Millisecond))
+	require.ErrorContains(t, err, "current operation")
+	response.OperationRversion = 8
+	_, err = permit.Accept(response, now.Add(995*time.Millisecond))
 	require.NoError(t, err)
 	response.PermitValidForMilliseconds = 0
+	_, err = permit.Accept(response, now.Add(time.Second))
+	require.ErrorContains(t, err, "canceled")
+	require.False(t, permit.Valid(8, now.Add(time.Second)))
+
+	session, sequence, err = permit.Request(8, now.Add(2*time.Second))
+	require.NoError(t, err)
+	response.PermitValidForMilliseconds = 1000
+	_, err = permit.Accept(response, now.Add(2*time.Second))
+	require.ErrorContains(t, err, "current request")
+	response.SessionId, response.Sequence = session, sequence
 	_, err = permit.Accept(response, now.Add(3*time.Second))
-	require.Error(t, err)
-	require.False(t, permit.Valid(8, now.Add(3*time.Second)))
+	require.ErrorContains(t, err, "expired")
 }

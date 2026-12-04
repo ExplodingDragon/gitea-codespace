@@ -295,7 +295,9 @@ func (e *Engine) Create(ctx context.Context, options CreateOptions) (_ *devconta
 		if options.Debug {
 			e.WriteDiagnostics(ctx, options.OwnerID)
 		}
-		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+		// Cancellation hands shutdown to the Runtime owner. Ordinary failures
+		// still remove partial resources while this operation remains active.
+		cleanupCtx, cancel := context.WithTimeout(ctx, time.Minute)
 		defer cancel()
 		if err := e.cleanupIncompleteCreate(cleanupCtx, options.OwnerID, composeProject); err != nil {
 			returnErr = errors.Join(returnErr, fmt.Errorf("clean failed Dev Container creation: %w", err))

@@ -249,6 +249,8 @@ func runAccess(ctx context.Context, stream agentv1connect.AgentAccessServiceAcce
 		}
 		return bridgeTCPConnection(ctx, stream, connection)
 	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	containerID, options, err := prepareAccessExec(ctx, state, secrets, target, capability, open)
 	if err != nil {
 		return err
@@ -272,28 +274,30 @@ func runAccess(ctx context.Context, stream agentv1connect.AgentAccessServiceAcce
 	if err := stream.Send(&agentv1.AccessResponse{Frame: &agentv1.AccessResponse_Accepted{Accepted: true}}); err != nil {
 		return err
 	}
-	attachCtx, cancelAttach := context.WithCancel(ctx)
-	defer cancelAttach()
-	runtime.startPostAttach(attachCtx, state, secrets, target.Version)
-	writeErr := make(chan error, 1)
+	runtime.startPostAttach(ctx, state, secrets, target.Version)
+	inputErr := make(chan error, 1)
 	go func() {
-		writeErr <- receiveAccessInput(ctx, stream, apiClient, created.ID, &attached, options.TTY)
+		err := receiveAccessInput(ctx, stream, apiClient, created.ID, &attached, options.TTY)
+		inputErr <- err
+		if !errors.Is(err, io.EOF) {
+			cancel()
+		}
 	}()
 	if err := sendAccessOutput(stream, attached.Reader, options.TTY); err != nil {
 		return err
 	}
-	result, inspectErr := apiClient.ExecInspect(ctx, created.ID, client.ExecInspectOptions{})
-	if inspectErr == nil {
-		inspectErr = stream.Send(&agentv1.AccessResponse{Frame: &agentv1.AccessResponse_ExitStatus{ExitStatus: int32(result.ExitCode)}})
+	exitCode, waitErr := containerdocker.WaitExec(ctx, apiClient, created.ID)
+	if waitErr == nil {
+		waitErr = stream.Send(&agentv1.AccessResponse{Frame: &agentv1.AccessResponse_ExitStatus{ExitStatus: int32(exitCode)}})
 	}
 	select {
-	case receiveErr := <-writeErr:
+	case receiveErr := <-inputErr:
 		if !errors.Is(receiveErr, io.EOF) && !errors.Is(receiveErr, context.Canceled) {
-			return errors.Join(inspectErr, receiveErr)
+			return errors.Join(waitErr, receiveErr)
 		}
 	default:
 	}
-	return inspectErr
+	return waitErr
 }
 
 func (r *Runtime) startPostAttach(ctx context.Context, state *devcontainer.State, secrets map[string]string, version int64) {

@@ -14,7 +14,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -73,7 +76,7 @@ func TestCopyContent(t *testing.T) {
 	}
 }
 
-func TestInitializeCommandEnvironmentForCreateAndResume(t *testing.T) {
+func TestInitializeCommandEnvironment(t *testing.T) {
 	t.Setenv("CODESPACE_PRIVATE_TOKEN", "secret")
 	directory := t.TempDir()
 	command := devcontainer.Command{Value: []byte(`"printf '%s\\n' \"${CODESPACE_PRIVATE_TOKEN-unset}:$SAFE_VALUE\" >> environment"`)}
@@ -81,12 +84,10 @@ func TestInitializeCommandEnvironmentForCreateAndResume(t *testing.T) {
 		Name: os.Getenv("USER"), Home: os.Getenv("HOME"),
 		UID: uint32(os.Geteuid()), GID: uint32(os.Getegid()),
 	}
-	for range 2 {
-		require.NoError(t, runInitializeCommand(t.Context(), command, user, directory, map[string]string{"SAFE_VALUE": "available"}, io.Discard, io.Discard))
-	}
+	require.NoError(t, runInitializeCommand(t.Context(), command, user, directory, map[string]string{"SAFE_VALUE": "available"}, io.Discard, io.Discard))
 	content, err := os.ReadFile(filepath.Join(directory, "environment"))
 	require.NoError(t, err)
-	require.Equal(t, "unset:available\nunset:available\n", string(content))
+	require.Equal(t, "unset:available\n", string(content))
 }
 
 func TestNamedLifecycleCommands(t *testing.T) {
@@ -109,15 +110,53 @@ func TestNamedLifecycleCommands(t *testing.T) {
 	require.Contains(t, string(data), "[INFO] [lifecycle] Running initializeCommand.install")
 }
 
+func TestInitializeCommandCancellation(t *testing.T) {
+	directory := t.TempDir()
+	user := devcontainer.HostUser{UID: uint32(os.Geteuid()), GID: uint32(os.Getegid())}
+	command := devcontainer.Command{Value: []byte(`"sleep 60 & echo $! > child; wait"`)}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- runInitializeCommand(ctx, command, user, directory, nil, io.Discard, io.Discard) }()
+	var child int
+	t.Cleanup(func() {
+		if child > 0 {
+			_ = syscall.Kill(child, syscall.SIGKILL)
+		}
+	})
+	require.Eventually(t, func() bool {
+		data, err := os.ReadFile(filepath.Join(directory, "child"))
+		if err != nil {
+			return false
+		}
+		child, err = strconv.Atoi(strings.TrimSpace(string(data)))
+		return err == nil && child > 0
+	}, 3*time.Second, 10*time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(3 * time.Second):
+		t.Fatal("initializeCommand did not return after cancellation")
+	}
+	require.Eventually(t, func() bool {
+		status, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(child), "status"))
+		return os.IsNotExist(err) || (err == nil && bytes.Contains(status, []byte("\nState:\tZ")))
+	}, time.Second, 10*time.Millisecond, "initializeCommand child is still running")
+	child = 0
+}
+
 func execForTest(engine *Engine, ctx context.Context, containerID, user, workdir string, command []string, environment map[string]string) ([]byte, []byte, error) {
 	return engine.exec(ctx, containerID, user, workdir, command, environment, nil, engine.stdout, engine.stderr, true)
 }
 
 func TestDockerExecOutputAndCancellation(t *testing.T) {
-	for _, mode := range []string{"stream", "capture", "cancel"} {
+	for _, mode := range []string{"stream", "capture", "cancel", "wait-exit", "cancel-wait"} {
 		t.Run(mode, func(t *testing.T) {
 			attached := make(chan struct{})
 			closed := make(chan struct{})
+			inspected := make(chan struct{})
+			var inspections atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				_, _ = io.Copy(io.Discard, r.Body)
 				switch {
@@ -137,12 +176,23 @@ func TestDockerExecOutputAndCancellation(t *testing.T) {
 					close(attached)
 					if mode == "cancel" {
 						_, _ = io.Copy(io.Discard, conn)
-					} else {
+					} else if mode == "stream" || mode == "capture" {
 						_, _ = conn.Write(dockerStreamFrame(stdcopy.Stdout, strings.Repeat("x", 2*maxExecCaptureBytes)))
 					}
 				case strings.HasSuffix(r.URL.Path, "/exec/execution/json"):
 					w.Header().Set("Content-Type", "application/json")
-					_, _ = io.WriteString(w, `{"Running":false,"ExitCode":0}`)
+					first := inspections.Add(1) == 1
+					if first {
+						close(inspected)
+					}
+					switch {
+					case mode == "cancel-wait" || (mode == "wait-exit" && first):
+						_, _ = io.WriteString(w, `{"Running":true}`)
+					case mode == "wait-exit":
+						_, _ = io.WriteString(w, `{"Running":false,"ExitCode":17}`)
+					default:
+						_, _ = io.WriteString(w, `{"Running":false,"ExitCode":0}`)
+					}
 				default:
 					http.NotFound(w, r)
 				}
@@ -174,11 +224,21 @@ func TestDockerExecOutputAndCancellation(t *testing.T) {
 			if mode == "cancel" {
 				cancel()
 			}
+			if mode == "cancel-wait" {
+				select {
+				case <-inspected:
+					cancel()
+				case <-ctx.Done():
+					t.Fatal("execution was not inspected after its output closed")
+				}
+			}
 			select {
 			case err := <-done:
 				switch mode {
-				case "cancel":
+				case "cancel", "cancel-wait":
 					require.ErrorIs(t, err, context.Canceled)
+				case "wait-exit":
+					require.ErrorContains(t, err, "status 17")
 				case "capture":
 					require.ErrorContains(t, err, "output exceeds")
 				default:

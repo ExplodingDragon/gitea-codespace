@@ -65,7 +65,11 @@ type Runtime struct {
 	proxyCABundlePath          string
 	outboundCABundlePath       string
 
-	dockerMu        sync.Mutex
+	dockerMu       sync.Mutex
+	docker         *DockerDaemon
+	dockerStarted  chan struct{}
+	dockerStopping bool
+
 	mu              sync.RWMutex
 	target          *agentv1.AccessTarget
 	endpoints       []*codespacev1.RuntimeEndpoint
@@ -74,7 +78,6 @@ type Runtime struct {
 	secrets         map[string]string
 	eventRedactor   *logbuffer.Redactor
 	verificationKey []byte
-	docker          *DockerDaemon
 }
 
 func (r *Runtime) Execute(ctx context.Context, response *agentv1.ControlResponse, update func(*agentv1.AgentReport), stdout, stderr io.Writer) (returnErr error) {
@@ -84,17 +87,16 @@ func (r *Runtime) Execute(ctx context.Context, response *agentv1.ControlResponse
 	r.mu.Unlock()
 	defer close(lifecycleDone)
 	defer func() {
-		if returnErr != nil {
+		if returnErr != nil || ctx.Err() != nil {
 			r.closeNetworkAccess()
 		}
 		if returnErr != nil && r.Debug {
 			writeFailureDiagnostics(stderr, r.Cgroup, r.Isolation == "kata")
 		}
 		if ctx.Err() != nil {
-			// A cancelled operation must release its network streams and Docker
-			// client, but the Agent-owned Guest mounts stay available for the next
-			// operation in this worker.
-			returnErr = errors.Join(returnErr, ctx.Err(), r.closeOperation())
+			// Cancellation ends this writer. Stop Docker before the worker releases
+			// its journal lock and guest mounts.
+			returnErr = errors.Join(returnErr, ctx.Err(), r.stopDocker())
 		}
 	}()
 	if r.Journal == nil || r.PodUID == "" || response == nil || response.Operation == nil || response.Runtime == nil {
@@ -157,13 +159,18 @@ func (r *Runtime) Execute(ctx context.Context, response *agentv1.ControlResponse
 		return r.create(ctx, executor, response, trust, report, stdout, stderr)
 	case operation.GetResume() != nil:
 		return r.resume(ctx, executor, response, trust, report)
-	case operation.GetStop() != nil:
-		_, err := executor.Apply(ctx, devcontainerruntime.Request{Debug: r.Debug, Action: "stop", OwnerID: r.Journal.record.Identity.ResourceUID, OperationVersion: operation.OperationRversion, DevContainer: r.DevContainer, USBIP: r.usbIPContainerConfiguration(), BeforeContainerStop: r.closeNetworkAccess})
-		return err
-	case operation.GetDelete() != nil:
+	case operation.GetStop() != nil || operation.GetDelete() != nil:
 		// Kubernetes removes the Pod before deleting its PVC. If the control
 		// message arrives first, stopping Docker resources shortens shutdown.
-		_, err := executor.Apply(ctx, devcontainerruntime.Request{Debug: r.Debug, Action: "delete", OwnerID: r.Journal.record.Identity.ResourceUID, OperationVersion: operation.OperationRversion, USBIP: r.usbIPContainerConfiguration(), BeforeContainerStop: r.closeNetworkAccess})
+		request := devcontainerruntime.Request{
+			Debug: r.Debug, Action: "delete", OwnerID: r.Journal.record.Identity.ResourceUID,
+			OperationVersion: operation.OperationRversion, USBIP: r.usbIPContainerConfiguration(),
+			BeforeContainerStop: r.closeNetworkAccess,
+		}
+		if operation.GetStop() != nil {
+			request.Action, request.DevContainer = "stop", r.DevContainer
+		}
+		_, err := executor.Apply(ctx, request)
 		return err
 	default:
 		return fmt.Errorf("runtime operation is not executable by the Agent")
@@ -173,6 +180,9 @@ func (r *Runtime) Execute(ctx context.Context, response *agentv1.ControlResponse
 func (r *Runtime) ensureDocker(ctx context.Context, cache *agentv1.RuntimeCache, trust runtimeTrust) error {
 	r.dockerMu.Lock()
 	defer r.dockerMu.Unlock()
+	if r.dockerStopping {
+		return errors.New("docker daemon is shutting down")
+	}
 	registries, err := dockerRegistryHosts(cache, trust.giteaURL)
 	if err != nil {
 		return err
@@ -191,7 +201,12 @@ func (r *Runtime) ensureDocker(ctx context.Context, cache *agentv1.RuntimeCache,
 		}
 	}
 	if r.docker != nil {
-		return nil
+		select {
+		case <-r.docker.Done():
+			return errors.Join(errors.New("docker daemon has exited"), r.docker.err)
+		default:
+			return nil
+		}
 	}
 	directory := r.DockerDirectory
 	if directory == "" {
@@ -206,14 +221,51 @@ func (r *Runtime) ensureDocker(ctx context.Context, cache *agentv1.RuntimeCache,
 		return err
 	}
 	r.docker = daemon
+	if r.dockerStarted != nil {
+		close(r.dockerStarted)
+	}
 	return nil
 }
 
-func (r *Runtime) closeOperation() error {
+// MonitorDocker joins the worker's lifetime after its first operation starts
+// Docker. An unexpected daemon exit ends the writer even while it is idle.
+func (r *Runtime) MonitorDocker(ctx context.Context) error {
+	r.dockerMu.Lock()
+	if r.dockerStarted == nil {
+		r.dockerStarted = make(chan struct{})
+		if r.docker != nil {
+			close(r.dockerStarted)
+		}
+	}
+	started := r.dockerStarted
+	r.dockerMu.Unlock()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-started:
+	}
+	r.dockerMu.Lock()
+	daemon := r.docker
+	r.dockerMu.Unlock()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-daemon.Done():
+	}
+	r.dockerMu.Lock()
+	expected := r.dockerStopping
+	r.dockerMu.Unlock()
+	if expected {
+		return nil
+	}
 	r.closeNetworkAccess()
+	return errors.Join(errors.New("docker daemon exited unexpectedly"), daemon.err)
+}
+
+func (r *Runtime) stopDocker() error {
 	r.dockerMu.Lock()
 	docker := r.docker
-	r.docker = nil
+	r.dockerStopping = true
 	r.dockerMu.Unlock()
 	if docker == nil {
 		return nil
@@ -221,14 +273,15 @@ func (r *Runtime) closeOperation() error {
 	return docker.Close()
 }
 
-// Close stops the Runtime-owned Docker client and releases Agent-owned USB/IP
+// Close stops the Runtime-owned Docker daemon and releases Agent-owned USB/IP
 // mounts before the worker exits.
 func (r *Runtime) Close() error {
-	operationErr := r.closeOperation()
+	r.closeNetworkAccess()
+	dockerErr := r.stopDocker()
 	if r.USBIP == nil {
-		return operationErr
+		return dockerErr
 	}
-	return errors.Join(operationErr, r.USBIP.Close())
+	return errors.Join(dockerErr, r.USBIP.Close())
 }
 
 func (r *Runtime) create(ctx context.Context, executor *Executor, response *agentv1.ControlResponse, trust runtimeTrust, report func(codespacev1.RuntimeBootStage, *agentv1.AccessTarget), stdout, stderr io.Writer) error {

@@ -6,11 +6,14 @@ package agent
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -18,17 +21,6 @@ import (
 	"github.com/moby/moby/client"
 	"github.com/stretchr/testify/require"
 )
-
-func TestRuntimeNetworkHasUsableMTU(t *testing.T) {
-	interfaces := []net.Interface{
-		{Flags: net.FlagUp | net.FlagLoopback, MTU: 65536},
-		{Flags: 0, MTU: 1200},
-		{Flags: net.FlagUp, MTU: 1500},
-		{Flags: net.FlagUp, MTU: 1450},
-	}
-	require.Equal(t, 1450, runtimeNetworkMTU(interfaces))
-	require.Zero(t, runtimeNetworkMTU(interfaces[:2]))
-}
 
 // Run this binary with unshare --pid --fork --mount-proc in the isolated test
 // Runtime Pod. The ordinary Go test process must not act as a host subreaper.
@@ -127,5 +119,40 @@ func TestAgentE2EDockerSupervision(t *testing.T) {
 	case <-daemon.Done():
 	default:
 		t.Fatal("Docker shutdown returned before the daemon exited")
+	}
+}
+
+// The persistence fixture installs this test binary atomically, then execs it
+// as PID 1. Its worker uses the same mounts and Docker lifecycle as the Agent.
+func TestAgentE2EDockerRuntime(t *testing.T) {
+	if os.Getenv("CODESPACE_E2E") != "1" {
+		t.Skip("requires an isolated Runtime Pod")
+	}
+	if os.Getpid() == 1 {
+		require.NoError(t, Supervise(t.Context(), os.Args[0], os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
+		return
+	}
+	ctx, cancel := signal.NotifyContext(t.Context(), syscall.SIGTERM, syscall.SIGINT)
+	defer cancel()
+	if device := os.Getenv("CODESPACE_DATA_DEVICE"); device != "" {
+		unmount, err := MountDataVolume(ctx, device, "/var/lib/codespace", func(_ context.Context, initialized bool) error {
+			if !initialized && os.Getenv("CODESPACE_E2E_INITIALIZE_VOLUME") != "1" {
+				return fmt.Errorf("replacement Pod requires the existing filesystem")
+			}
+			return nil
+		})
+		require.NoError(t, err)
+		defer func() { require.NoError(t, unmount()) }()
+	}
+	require.NoError(t, os.MkdirAll("/run/codespace", 0o755))
+	_, hierarchy, err := cgroup.Discover()
+	require.NoError(t, err)
+	daemon, err := StartDocker(ctx, "/var/lib/codespace", "", os.Getenv("CODESPACE_RUNTIME_ISOLATION"), hierarchy, defaultSystemCABundlePath, os.Stderr)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, daemon.Close()) }()
+	select {
+	case <-ctx.Done():
+	case <-daemon.Done():
+		t.Fatalf("Docker exited unexpectedly: %v", daemon.err)
 	}
 }

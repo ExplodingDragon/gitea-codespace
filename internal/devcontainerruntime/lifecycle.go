@@ -112,12 +112,12 @@ func Apply(ctx context.Context, request Request, stdout, stderr io.Writer) (_ *O
 		}, request.RunLifecycle, ready)
 		if err != nil {
 			// Start may have started some or all containers before preparing
-			// Runtime-owned mounts and lifecycle hooks. Always stop the saved
-			// environment on failure so a later resume sees a coherent state.
+			// Runtime-owned mounts and lifecycle hooks. Stop the saved environment
+			// on failure; cancellation hands shutdown to the Agent-owned Docker.
 			if request.Debug {
 				engine.WriteDiagnostics(ctx, request.OwnerID)
 			}
-			stopContext, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+			stopContext, cancel := context.WithTimeout(ctx, time.Minute)
 			defer cancel()
 			_, stopErr := engine.Stop(stopContext, request.Environment)
 			return nil, errors.Join(err, stopErr)
@@ -136,7 +136,7 @@ func Apply(ctx context.Context, request Request, stdout, stderr io.Writer) (_ *O
 		if request.BeforeContainerStop != nil {
 			request.BeforeContainerStop()
 		}
-		stopContext, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+		stopContext, cancel := context.WithTimeout(ctx, time.Minute)
 		defer cancel()
 		state, stopErr := engine.Stop(stopContext, request.Environment)
 		if stopErr != nil && lifecycleErr == nil && request.Debug {

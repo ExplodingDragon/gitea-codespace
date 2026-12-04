@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -92,9 +93,11 @@ func Supervise(ctx context.Context, executable string, args []string, stdin, std
 // DockerDaemon belongs to one volume writer and is stopped before releasing the
 // journal lock. Its persistent data and volatile sockets have separate roots.
 type DockerDaemon struct {
-	command *exec.Cmd
-	done    chan struct{}
-	err     error
+	command   *exec.Cmd
+	done      chan struct{}
+	err       error
+	closeOnce sync.Once
+	closeErr  error
 }
 
 func StartDocker(ctx context.Context, directory, cdiSpecDirectory, isolation string, hierarchy cgroup.Reader, caBundlePath string, output io.Writer) (*DockerDaemon, error) {
@@ -180,20 +183,24 @@ func runtimeNetworkMTU(interfaces []net.Interface) int {
 func (d *DockerDaemon) Done() <-chan struct{} { return d.done }
 
 func (d *DockerDaemon) Close() error {
-	select {
-	case <-d.done:
-		return d.err
-	default:
-	}
-	_ = d.command.Process.Signal(syscall.SIGTERM)
-	timer := time.NewTimer(35 * time.Second)
-	defer timer.Stop()
-	select {
-	case <-d.done:
-		return d.err
-	case <-timer.C:
-		_ = unix.Kill(-d.command.Process.Pid, unix.SIGKILL)
-		<-d.done
-		return fmt.Errorf("docker did not stop within its shutdown deadline")
-	}
+	d.closeOnce.Do(func() {
+		select {
+		case <-d.done:
+			d.closeErr = d.err
+			return
+		default:
+		}
+		_ = d.command.Process.Signal(syscall.SIGTERM)
+		timer := time.NewTimer(35 * time.Second)
+		defer timer.Stop()
+		select {
+		case <-d.done:
+			d.closeErr = d.err
+		case <-timer.C:
+			_ = unix.Kill(-d.command.Process.Pid, unix.SIGKILL)
+			<-d.done
+			d.closeErr = errors.New("docker did not stop within its shutdown deadline")
+		}
+	})
+	return d.closeErr
 }

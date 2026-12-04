@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/moby/moby/api/pkg/stdcopy"
 	"github.com/moby/moby/client"
@@ -47,6 +48,17 @@ func runInitializeCommand(ctx context.Context, command devcontainer.Command, use
 		group.Go(func() error {
 			arguments := command.arguments
 			process := exec.CommandContext(groupCtx, arguments[0], arguments[1:]...)
+			process.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+			process.Cancel = func() error {
+				if err := syscall.Kill(-process.Process.Pid, syscall.SIGKILL); err != nil {
+					if errors.Is(err, syscall.ESRCH) {
+						return os.ErrProcessDone
+					}
+					return err
+				}
+				return nil
+			}
+			process.WaitDelay = 2 * time.Second
 			process.Dir = workdir
 			process.Stdout = stdout
 			process.Stderr = stderr
@@ -64,10 +76,10 @@ func runInitializeCommand(ctx context.Context, command devcontainer.Command, use
 				if os.Geteuid() != 0 {
 					return fmt.Errorf("command %q requires host user %d:%d, current process is %d:%d", arguments[0], user.UID, user.GID, os.Geteuid(), os.Getegid())
 				}
-				process.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: user.UID, Gid: user.GID}}
+				process.SysProcAttr.Credential = &syscall.Credential{Uid: user.UID, Gid: user.GID}
 			}
 			if err := process.Run(); err != nil {
-				return fmt.Errorf("run %s: %w", command.name, err)
+				return fmt.Errorf("run %s: %w", command.name, errors.Join(err, groupCtx.Err()))
 			}
 			return nil
 		})
@@ -264,14 +276,33 @@ func (e *Engine) exec(ctx context.Context, containerID, user, workdir string, co
 			return stdout.buffer.Bytes(), stderr.buffer.Bytes(), fmt.Errorf("terminate container stderr log line: %w", err)
 		}
 	}
-	result, err := e.client.ExecInspect(ctx, created.ID, client.ExecInspectOptions{})
+	exitCode, err := WaitExec(ctx, e.client, created.ID)
 	if err != nil {
-		return stdout.buffer.Bytes(), stderr.buffer.Bytes(), fmt.Errorf("inspect container exec: %w", err)
+		return stdout.buffer.Bytes(), stderr.buffer.Bytes(), err
 	}
-	if result.ExitCode != 0 {
-		return stdout.buffer.Bytes(), stderr.buffer.Bytes(), fmt.Errorf("container command exited with status %d", result.ExitCode)
+	if exitCode != 0 {
+		return stdout.buffer.Bytes(), stderr.buffer.Bytes(), fmt.Errorf("container command exited with status %d", exitCode)
 	}
-	return stdout.buffer.Bytes(), stderr.buffer.Bytes(), ctx.Err()
+	return stdout.buffer.Bytes(), stderr.buffer.Bytes(), nil
+}
+
+// WaitExec returns the final exit code. Closing stdout and stderr does not
+// necessarily mean the command has exited.
+func WaitExec(ctx context.Context, api client.APIClient, execID string) (int, error) {
+	for {
+		result, err := api.ExecInspect(ctx, execID, client.ExecInspectOptions{})
+		if err != nil {
+			return 0, fmt.Errorf("inspect container exec: %w", err)
+		}
+		if !result.Running {
+			return result.ExitCode, ctx.Err()
+		}
+		select {
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
 }
 
 // CopyContent copies in-memory content into a container with the requested mode.

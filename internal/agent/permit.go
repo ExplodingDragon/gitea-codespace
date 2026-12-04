@@ -27,8 +27,8 @@ func (p *Permit) Reconnect() string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.session = uuid.NewV4().String()
-	p.sequence, p.version = 0, 0
-	p.sent, p.deadline = time.Time{}, time.Time{}
+	// Transport recovery does not revoke or extend an existing execution grant.
+	p.sequence, p.sent = 0, time.Time{}
 	return p.session
 }
 
