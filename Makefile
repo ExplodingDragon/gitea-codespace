@@ -175,6 +175,7 @@ scripts-format-check:
 	$(SHFMT) -d -ln posix -i 2 $(POSIX_SCRIPTS)
 
 workflow-check:
+	@command -v shellcheck >/dev/null || { echo "ShellCheck is required for workflow validation" >&2; exit 1; }
 	$(ACTIONLINT) .github/workflows/*.yml
 
 test-e2e:

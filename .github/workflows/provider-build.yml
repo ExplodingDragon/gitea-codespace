@@ -187,7 +187,7 @@ jobs:
           docker buildx imagetools inspect --raw "$IMAGE_NAME:$version" >.tmp/manifest.json
           jq -e '[.manifests[].platform | .os + "/" + .architecture] | sort == ["linux/amd64", "linux/arm64"]' .tmp/manifest.json
           digest="$(docker buildx imagetools inspect "$IMAGE_NAME:$version" --format '{{json .Manifest}}' | jq -r .digest)"
-          printf '%s\n' "$digest" | grep -Eq '^sha256:[0-9a-f]{64}$'
+          grep -Eq '^sha256:[0-9a-f]{64}$' <<< "$digest"
           test "$digest" = "$(docker buildx imagetools inspect "$IMAGE_NAME:latest" --format '{{json .Manifest}}' | jq -r .digest)"
           echo "digest=$digest" >>"$GITHUB_OUTPUT"
       - name: Attest image provenance

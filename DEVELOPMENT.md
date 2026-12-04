@@ -19,7 +19,8 @@ pnpm --dir web exec playwright install chromium
 ```
 
 `make install-tools` installs the pinned Go-based generators and checkers used
-by CI. Install Go, Node.js, pnpm, and Helm separately before running validation.
+by CI. Install Go, Node.js, pnpm, Helm, and ShellCheck separately before running
+validation. ShellCheck enables actionlint's checks of workflow shell commands.
 
 ## Repository layout
 
