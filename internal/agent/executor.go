@@ -58,6 +58,11 @@ func (e *Executor) Apply(ctx context.Context, request devcontainerruntime.Reques
 	readyCalled := false
 	var outcome *devcontainerruntime.Outcome
 	err := e.Journal.RunOnce(ctx, request.OperationVersion, stage, func(ctx context.Context) error {
+		if request.Action == "resume" {
+			if err := removeRuntimeGitOverrides(ctx, request.HostUser, request.Environment.Workspace, request.GiteaURL); err != nil {
+				return err
+			}
+		}
 		request.Ready = func(outcome *devcontainerruntime.Outcome) error {
 			if err := e.saveOutcome(outcome); err != nil {
 				return err

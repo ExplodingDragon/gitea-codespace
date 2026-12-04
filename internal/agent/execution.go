@@ -313,7 +313,7 @@ func (r *Runtime) create(ctx context.Context, executor *Executor, response *agen
 		Action: "create", OwnerID: r.Journal.record.Identity.ResourceUID,
 		OperationVersion: operation.OperationRversion, Workspace: workspace, Source: source, HostUser: hostUser,
 		GitUserName: strings.TrimSpace(payload.GitIdentity.GiteaUsername), GitUserEmail: strings.TrimSpace(payload.GitIdentity.GitUserEmail),
-		GiteaURL: trust.giteaURL, LocalEnvironment: runtimeLocalEnvironment(hostUser), Secrets: secrets, Cache: cache, DevContainer: r.DevContainer, Native: r.nativeContainerConfiguration(), USBIP: r.usbIPContainerConfiguration(),
+		GiteaURL: trust.giteaURL, LocalEnvironment: runtimeLocalEnvironment(hostUser, trust), Secrets: secrets, Cache: cache, DevContainer: r.DevContainer, Native: r.nativeContainerConfiguration(), USBIP: r.usbIPContainerConfiguration(),
 	})
 	cleanupErr := cleanupCredentials()
 	if applyErr != nil || cleanupErr != nil {
@@ -353,7 +353,7 @@ func (r *Runtime) resume(ctx context.Context, executor *Executor, response *agen
 		},
 		Debug:  r.Debug,
 		Action: "resume", OwnerID: r.Journal.record.Identity.ResourceUID,
-		OperationVersion: response.Operation.OperationRversion, HostUser: hostUser, GiteaURL: trust.giteaURL, LocalEnvironment: runtimeLocalEnvironment(hostUser), Secrets: secrets, DevContainer: r.DevContainer, Native: r.nativeContainerConfiguration(), USBIP: r.usbIPContainerConfiguration(),
+		OperationVersion: response.Operation.OperationRversion, HostUser: hostUser, GiteaURL: trust.giteaURL, LocalEnvironment: runtimeLocalEnvironment(hostUser, trust), Secrets: secrets, DevContainer: r.DevContainer, Native: r.nativeContainerConfiguration(), USBIP: r.usbIPContainerConfiguration(),
 	})
 	if err != nil {
 		return err

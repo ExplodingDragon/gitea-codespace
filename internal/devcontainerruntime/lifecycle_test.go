@@ -20,8 +20,67 @@ import (
 
 	"gitea.dev/codespace/devcontainer"
 	containerdocker "gitea.dev/codespace/devcontainer/docker"
+	"gitea.dev/codespace/internal/runtimeplatform"
 	"github.com/stretchr/testify/require"
 )
+
+func TestGitConfigurationCreateAndResume(t *testing.T) {
+	t.Parallel()
+	for _, installed := range []bool{true, false} {
+		t.Run(fmt.Sprintf("git-installed=%t", installed), func(t *testing.T) {
+			home := t.TempDir()
+			gitDirectory := t.TempDir()
+			tokenPath := filepath.Join(gitDirectory, "token")
+			require.NoError(t, os.WriteFile(tokenPath, []byte("first-token"), 0o600))
+			gitBinary, err := exec.LookPath("git")
+			require.NoError(t, err)
+			environment := []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0"}
+			git := func(arguments ...string) string {
+				t.Helper()
+				command := exec.CommandContext(t.Context(), gitBinary, arguments...)
+				command.Env = environment
+				output, err := command.CombinedOutput()
+				require.NoError(t, err, string(output))
+				return strings.TrimSpace(string(output))
+			}
+			git("config", "--global", "alias.review", "log --oneline")
+			git("config", "--global", "credential.helper", `!f() { printf 'username=old-user\npassword=old-token\n\n'; }; f`)
+			searchPath := os.Getenv("PATH")
+			if !installed {
+				searchPath = t.TempDir()
+				sed, err := exec.LookPath("sed")
+				require.NoError(t, err)
+				require.NoError(t, os.Symlink(sed, filepath.Join(searchPath, "sed")))
+			}
+			for _, refresh := range []bool{false, true, true} {
+				command := exec.CommandContext(t.Context(), "/bin/sh", "-c", configureGitScript)
+				command.Env = []string{
+					"HOME=" + home, "PATH=" + searchPath, "GIT_CONFIG_NOSYSTEM=1",
+					"GITEA_URL=https://gitea.example.com", "GITEA_GIT_USER_NAME=Developer", "GITEA_GIT_USER_EMAIL=developer@example.com",
+					"GITEA_WORKSPACE=/workspaces/project", fmt.Sprintf("GITEA_REFRESH_GIT_ACCESS=%t", refresh),
+					"GITEA_CREDENTIAL_HELPER=" + runtimeplatform.GitCredentialHelper(tokenPath),
+					"GITEA_SSH_COMMAND=" + runtimeplatform.GitSSHCommand(gitDirectory), "GITEA_CA_BUNDLE=/platform/trust.pem",
+				}
+				output, err := command.CombinedOutput()
+				require.NoError(t, err, string(output))
+				if !refresh {
+					git("config", "--global", "user.name", "User choice")
+				}
+				require.Equal(t, "User choice", git("config", "--global", "user.name"))
+				require.Equal(t, "log --oneline", git("config", "--global", "alias.review"))
+				require.Equal(t, runtimeplatform.GitCredentialHelper(tokenPath), git("config", "--global", "--get-all", "credential.https://gitea.example.com.helper"))
+				require.Equal(t, runtimeplatform.GitSSHCommand(gitDirectory), git("config", "--global", "core.sshCommand"))
+				require.Equal(t, "/platform/trust.pem", git("config", "--global", "http.https://gitea.example.com/.sslCAInfo"))
+			}
+			command := exec.CommandContext(t.Context(), gitBinary, "credential", "fill")
+			command.Env = environment
+			command.Stdin = strings.NewReader("protocol=https\nhost=gitea.example.com\n\n")
+			output, err := command.CombinedOutput()
+			require.NoError(t, err, string(output))
+			require.Contains(t, string(output), "password=first-token\n")
+		})
+	}
+}
 
 func TestNativeRemoteGroupsFollowAllocation(t *testing.T) {
 	directory := t.TempDir()

@@ -2,22 +2,19 @@
 
 set -eu
 
-credential_helper='!f() { while IFS= read -r line; do [ -n "$line" ] || break; done; printf "username=codespace\npassword=%s\n\n" "$(cat /var/lib/gitea-codespace/gitea-token)"; }; f'
-ssh_command='ssh -i /var/lib/gitea-codespace/git/id -o IdentitiesOnly=yes -o UserKnownHostsFile=/var/lib/gitea-codespace/git/known_hosts -o StrictHostKeyChecking=yes'
-ca_bundle=/var/lib/gitea-codespace/trust/bundle.pem
+credential_helper=$GITEA_CREDENTIAL_HELPER
+ssh_command=$GITEA_SSH_COMMAND
+ca_bundle=$GITEA_CA_BUNDLE
 
 if command -v git >/dev/null 2>&1; then
-  if [ "${GITEA_CONFIGURE_CA_ONLY:-false}" != true ]; then
+  if [ "${GITEA_REFRESH_GIT_ACCESS:-false}" != true ]; then
     git config --global user.name "$GITEA_GIT_USER_NAME"
     git config --global user.email "$GITEA_GIT_USER_EMAIL"
     git config --global --add safe.directory "$GITEA_WORKSPACE"
-    if [ -r /var/lib/gitea-codespace/gitea-token ] && [ -n "${GITEA_URL:-}" ]; then
-      git config --global "credential.$GITEA_URL.helper" "$credential_helper"
-    fi
-    if [ -r /var/lib/gitea-codespace/git/id ] && [ -r /var/lib/gitea-codespace/git/known_hosts ]; then
-      git config --global core.sshCommand "$ssh_command"
-    fi
   fi
+  git config --global --replace-all "credential.$GITEA_URL.helper" ''
+  git config --global --add "credential.$GITEA_URL.helper" "$credential_helper"
+  git config --global core.sshCommand "$ssh_command"
   case ${GITEA_URL:-} in
   https://*) git config --global "http.$GITEA_URL/.sslCAInfo" "$ca_bundle" ;;
   http://*) git config --global --unset-all "http.$GITEA_URL/.sslCAInfo" 2>/dev/null || true ;;
@@ -25,7 +22,7 @@ if command -v git >/dev/null 2>&1; then
   exit 0
 fi
 
-[ "${GITEA_CONFIGURE_CA_ONLY:-false}" != true ] || exit 0
+[ "${GITEA_REFRESH_GIT_ACCESS:-false}" != true ] || exit 0
 
 quote_git_config_value() {
   case $1 in
@@ -42,12 +39,8 @@ quote_git_config_value() {
   printf '\n[user]\n\tname = %s\n' "$(quote_git_config_value "$GITEA_GIT_USER_NAME")"
   printf '\temail = %s\n' "$(quote_git_config_value "$GITEA_GIT_USER_EMAIL")"
   printf '[safe]\n\tdirectory = %s\n' "$(quote_git_config_value "$GITEA_WORKSPACE")"
-  if [ -r /var/lib/gitea-codespace/gitea-token ] && [ -n "${GITEA_URL:-}" ]; then
-    printf '[credential %s]\n\thelper =\n\thelper = %s\n' "$(quote_git_config_value "$GITEA_URL")" "$(quote_git_config_value "$credential_helper")"
-  fi
-  if [ -r /var/lib/gitea-codespace/git/id ] && [ -r /var/lib/gitea-codespace/git/known_hosts ]; then
-    printf '[core]\n\tsshCommand = %s\n' "$(quote_git_config_value "$ssh_command")"
-  fi
+  printf '[credential %s]\n\thelper =\n\thelper = %s\n' "$(quote_git_config_value "$GITEA_URL")" "$(quote_git_config_value "$credential_helper")"
+  printf '[core]\n\tsshCommand = %s\n' "$(quote_git_config_value "$ssh_command")"
   case ${GITEA_URL:-} in
   https://*) printf '[http %s]\n\tsslCAInfo = %s\n' "$(quote_git_config_value "$GITEA_URL/")" "$(quote_git_config_value "$ca_bundle")" ;;
   esac

@@ -48,6 +48,9 @@ func TestCreateOptionsAddsCodespacePolicy(t *testing.T) {
 	require.Contains(t, options.AdditionalMounts, devcontainer.Mount{
 		Type: "bind", Source: RuntimeSystemdDropInPath, Target: containerSystemdDropInPath, ReadOnly: true,
 	})
+	require.Contains(t, options.AdditionalMounts, devcontainer.Mount{
+		Type: "bind", Source: RuntimeGitExportDirectory, Target: containerGitDirectory, ReadOnly: true,
+	})
 	require.Equal(t, request.Native.CDIDeviceIDs, options.PlatformDevices.CDI)
 	require.Contains(t, options.AdditionalMounts, devcontainer.Mount{Type: "bind", Source: asset, Target: platformGiteaCLIPath, ReadOnly: true})
 	require.Empty(t, options.ContainerEnv, "platform environment is applied after image builds")

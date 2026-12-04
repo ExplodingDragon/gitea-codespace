@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	codespacev1 "gitea.dev/codespace-proto-go/codespace/v1"
@@ -54,14 +55,19 @@ func TestAccessEnvironmentFileRoundTripAndReplacement(t *testing.T) {
 	require.NoError(t, err)
 	previous := map[string]os.FileInfo{}
 	for _, token := range []string{"first-token", "replacement-token"} {
+		checkoutOwner := owner
 		environment["GITEA_TOKEN"] = token
 		if token == "first-token" {
 			environment["REMOVED_SECRET"] = "old-value"
 		} else {
 			delete(environment, "REMOVED_SECRET")
 			environment["CODESPACE_SSH_HOST"] = "new.example.com"
+			// Refresh retains the existing remote user's ownership even when the
+			// checkout user provided by the caller has different IDs.
+			checkoutOwner.UID++
+			checkoutOwner.GID++
 		}
-		require.NoError(t, writeAccessEnvironment(path, environment, owner))
+		require.NoError(t, writeAccessEnvironment(path, environment, checkoutOwner))
 		for _, name := range []string{"env.sh", "systemd.env", "systemd.conf"} {
 			info, err := os.Stat(filepath.Join(filepath.Dir(path), name))
 			require.NoError(t, err)
@@ -70,6 +76,11 @@ func TestAccessEnvironmentFileRoundTripAndReplacement(t *testing.T) {
 				mode = 0o644
 			}
 			require.Equal(t, mode, info.Mode().Perm(), name)
+			if name == "env.sh" {
+				stat := info.Sys().(*syscall.Stat_t)
+				require.Equal(t, owner.UID, stat.Uid)
+				require.Equal(t, owner.GID, stat.Gid)
+			}
 			if previous[name] != nil {
 				require.False(t, os.SameFile(previous[name], info), name)
 			}

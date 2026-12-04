@@ -25,31 +25,16 @@ const (
 	containerCABundlePath   = "/var/lib/gitea-codespace/trust/bundle.pem"
 )
 
-var runtimeMounts = [...]struct {
-	source string
-	target string
-}{
-	{source: "/run/codespace/gitea-token", target: "/var/lib/gitea-codespace/gitea-token"},
-	{source: "/run/codespace/git", target: "/var/lib/gitea-codespace/git"},
-	{source: "/run/codespace/ca", target: "/var/lib/gitea-codespace/ca"},
-	{source: "/usr/local/bin/gitea-codespace", target: ContainerRuntimeBinary},
-}
-
 func buildCreateOptions(request Request, giteaCLIPath string) (containerdocker.CreateOptions, error) {
-	mounts := make([]devcontainer.Mount, 0, len(runtimeMounts)+4)
-	for _, item := range runtimeMounts {
-		if _, err := os.Stat(item.source); err == nil {
-			mounts = append(mounts, devcontainer.Mount{Type: "bind", Source: item.source, Target: item.target, ReadOnly: true})
-		} else if !os.IsNotExist(err) {
-			return containerdocker.CreateOptions{}, fmt.Errorf("inspect runtime mount %s: %w", item.source, err)
-		}
-	}
 	// Directory mounts follow atomically replaced credentials and recreated sockets.
-	mounts = append(mounts,
-		devcontainer.Mount{Type: "bind", Source: filepath.Dir(runtimeendpoint.AgentSocketPath), Target: filepath.Dir(runtimeendpoint.ContainerSocketPath), ReadOnly: true},
-		devcontainer.Mount{Type: "bind", Source: filepath.Dir(RuntimeEnvironmentPath), Target: filepath.Dir(containerEnvironmentPath), ReadOnly: true},
-		devcontainer.Mount{Type: "bind", Source: RuntimeSystemdDropInPath, Target: containerSystemdDropInPath, ReadOnly: true},
-	)
+	mounts := []devcontainer.Mount{
+		{Type: "bind", Source: RuntimeGitExportDirectory, Target: containerGitDirectory, ReadOnly: true},
+		{Type: "bind", Source: "/run/codespace/ca", Target: filepath.Dir(containerPlatformCAPath), ReadOnly: true},
+		{Type: "bind", Source: "/usr/local/bin/gitea-codespace", Target: ContainerRuntimeBinary, ReadOnly: true},
+		{Type: "bind", Source: filepath.Dir(runtimeendpoint.AgentSocketPath), Target: filepath.Dir(runtimeendpoint.ContainerSocketPath), ReadOnly: true},
+		{Type: "bind", Source: filepath.Dir(RuntimeEnvironmentPath), Target: filepath.Dir(containerEnvironmentPath), ReadOnly: true},
+		{Type: "bind", Source: RuntimeSystemdDropInPath, Target: containerSystemdDropInPath, ReadOnly: true},
+	}
 	if request.DevContainer.GiteaCLI {
 		info, err := os.Lstat(giteaCLIPath)
 		if err != nil {

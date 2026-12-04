@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 
 	"gitea.dev/codespace/devcontainer"
 	containerdocker "gitea.dev/codespace/devcontainer/docker"
@@ -14,6 +15,11 @@ import (
 
 // RuntimeEnvironmentPath is the Agent-generated authorization environment.
 const RuntimeEnvironmentPath = "/run/codespace/environment/env.sh"
+
+// RuntimeGitExportDirectory contains the credentials owned by the Dev Container user.
+const RuntimeGitExportDirectory = "/run/codespace/export/git"
+
+const containerGitDirectory = "/var/lib/gitea-codespace/git"
 
 // RuntimeSystemdDropInPath is prepared before starting the Dev Container.
 const RuntimeSystemdDropInPath = "/run/codespace/environment/systemd.conf"
@@ -29,17 +35,23 @@ const RuntimeSystemdDropIn = "[Service]\nEnvironmentFile=" + ContainerSystemdEnv
 	"\nEnvironment=SSL_CERT_FILE=" + containerCABundlePath +
 	"\nEnvironment=NODE_EXTRA_CA_CERTS=" + containerPlatformCAPath + "\n"
 
-func prepareRuntimeEnvironment(ctx context.Context, engine *containerdocker.Engine, state *devcontainer.State) error {
+func prepareRuntimeAccess(ctx context.Context, engine *containerdocker.Engine, state *devcontainer.State) error {
 	uid, gid, err := engine.RemoteUserIDs(ctx, state)
 	if err != nil {
 		return err
 	}
 	// remoteUser may retain its image UID when updateRemoteUserUID is false.
-	if err := os.Chown(RuntimeEnvironmentPath, uid, gid); err != nil {
-		return fmt.Errorf("set runtime authorization environment owner: %w", err)
+	for _, path := range []string{
+		RuntimeEnvironmentPath, RuntimeGitExportDirectory,
+		filepath.Join(RuntimeGitExportDirectory, "token"), filepath.Join(RuntimeGitExportDirectory, "id"),
+		filepath.Join(RuntimeGitExportDirectory, "id.pub"), filepath.Join(RuntimeGitExportDirectory, "known_hosts"),
+	} {
+		if err := os.Chown(path, uid, gid); err != nil {
+			return fmt.Errorf("set runtime access owner for %s: %w", path, err)
+		}
 	}
-	if err := engine.Run(ctx, state.PrimaryContainerID, state.RemoteUser, "/", []string{"/bin/sh", "-c", `test -r "$1"`, "sh", containerEnvironmentPath}, nil, nil); err != nil {
-		return fmt.Errorf("read runtime authorization environment as remote user: %w", err)
+	if err := engine.Run(ctx, state.PrimaryContainerID, state.RemoteUser, "/", []string{"/bin/sh", "-c", `for path do test -r "$path" || exit 1; done`, "sh", containerEnvironmentPath, containerGitDirectory + "/token", containerGitDirectory + "/id", containerGitDirectory + "/known_hosts"}, nil, nil); err != nil {
+		return fmt.Errorf("read runtime access files as remote user: %w", err)
 	}
 	if err := engine.Run(ctx, state.PrimaryContainerID, "0", "/", []string{"mkdir", "-p", "/etc/profile.d"}, nil, nil); err != nil {
 		return fmt.Errorf("prepare runtime environment profile directory: %w", err)

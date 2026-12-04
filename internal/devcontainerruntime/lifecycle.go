@@ -22,6 +22,7 @@ import (
 	"gitea.dev/codespace/devcontainer"
 	containerdocker "gitea.dev/codespace/devcontainer/docker"
 	"gitea.dev/codespace/internal/runtimeendpoint"
+	"gitea.dev/codespace/internal/runtimeplatform"
 	"gitea.dev/codespace/internal/webide"
 )
 
@@ -84,6 +85,11 @@ func Apply(ctx context.Context, request Request, stdout, stderr io.Writer) (_ *O
 		options, err := buildCreateOptions(request, platformGiteaCLIPath)
 		if err != nil {
 			return nil, err
+		}
+		for _, mount := range options.AdditionalMounts {
+			if _, err := os.Stat(mount.Source); err != nil {
+				return nil, fmt.Errorf("inspect platform mount %s: %w", mount.Source, err)
+			}
 		}
 		options.CustomizeImage = imageCustomization(request.DevContainer.LifecycleScript)
 		options.Debug = request.Debug
@@ -160,7 +166,7 @@ func prepareContainerStart(ctx context.Context, engine *containerdocker.Engine, 
 	for name := range request.Secrets {
 		delete(state.RemoteEnvironment, name)
 	}
-	if err := prepareRuntimeEnvironment(ctx, engine, state); err != nil {
+	if err := prepareRuntimeAccess(ctx, engine, state); err != nil {
 		return err
 	}
 	if err := prepareUSBIPContainer(ctx, engine, state, request.USBIP); err != nil {
@@ -170,24 +176,26 @@ func prepareContainerStart(ctx context.Context, engine *containerdocker.Engine, 
 	if err := configureRuntimeCommands(ctx, engine, state, request); err != nil {
 		return err
 	}
-	if err := runTemplateLifecycle(ctx, request, engine, state, "start", stdout); err != nil {
-		return err
-	}
 	state.RemoteEnvironment["NODE_EXTRA_CA_CERTS"] = containerPlatformCAPath
 	state.RemoteEnvironment["SSL_CERT_FILE"] = containerCABundlePath
-	values := map[string]string{"GITEA_URL": request.GiteaURL}
+	values := map[string]string{
+		"GITEA_URL":               request.GiteaURL,
+		"GITEA_CREDENTIAL_HELPER": runtimeplatform.GitCredentialHelper(containerGitDirectory + "/token"),
+		"GITEA_SSH_COMMAND":       runtimeplatform.GitSSHCommand(containerGitDirectory),
+		"GITEA_CA_BUNDLE":         containerCABundlePath,
+	}
 	if request.Action == "create" {
 		values["GITEA_GIT_USER_NAME"] = request.GitUserName
 		values["GITEA_GIT_USER_EMAIL"] = request.GitUserEmail
 		values["GITEA_WORKSPACE"] = state.RemoteWorkdir
 	} else {
-		values["GITEA_CONFIGURE_CA_ONLY"] = "true"
+		values["GITEA_REFRESH_GIT_ACCESS"] = "true"
 	}
 	_, _ = fmt.Fprintln(stdout, "[INFO] [container] Configuring Git access")
 	if err := engine.Run(ctx, state.PrimaryContainerID, state.RemoteUser, state.RemoteWorkdir, []string{"/bin/sh", "-c", configureGitScript}, values, nil); err != nil {
 		return fmt.Errorf("configure Git in Dev Container: %w", err)
 	}
-	return nil
+	return runTemplateLifecycle(ctx, request, engine, state, "start", stdout)
 }
 
 func runTemplateLifecycle(ctx context.Context, request Request, engine *containerdocker.Engine, state *devcontainer.State, action string, stdout io.Writer) error {

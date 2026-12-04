@@ -35,12 +35,13 @@ func TestRuntimeConfiguresBuildClientTrust(t *testing.T) {
 		http.DefaultClient.CloseIdleConnections()
 		http.DefaultTransport, tracing.DefaultClient = previousTransport, previousClient
 	})
-	require.NoError(t, (runtimeTrust{caBundlePath: bundlePath}).configureClients())
+	trust := runtimeTrust{giteaURL: server.URL, caBundlePath: bundlePath}
+	require.NoError(t, trust.configureClients())
 	response, err := tracing.DefaultClient.Get(server.URL)
 	require.NoError(t, err)
 	require.NoError(t, response.Body.Close())
 	require.Equal(t, http.StatusNoContent, response.StatusCode)
-	local := runtimeLocalEnvironment(devcontainer.HostUser{Name: "developer", Home: "/home/developer"})
+	local := runtimeLocalEnvironment(devcontainer.HostUser{Name: "developer", Home: "/home/developer"}, trust)
 	require.Equal(t, bundlePath, local["SSL_CERT_FILE"])
 	require.Equal(t, bundlePath, local["NODE_EXTRA_CA_CERTS"])
 }
@@ -84,26 +85,17 @@ func TestRuntimePreparesCompleteTrustBundle(t *testing.T) {
 	require.ErrorContains(t, trust.verifyAccessURL("https://other.example.com"), "does not match")
 }
 
-func TestRuntimeTrustConfiguresHTTPSGitAndDockerRegistries(t *testing.T) {
-	trust := runtimeTrust{giteaURL: "https://gitea.example.com", caBundlePath: "/runtime/trust.pem"}
-	environment := trust.gitEnvironment(nil, true)
-	require.ElementsMatch(t, []string{
-		"GIT_CONFIG_COUNT=2",
-		"GIT_CONFIG_KEY_0=credential.https://gitea.example.com.helper",
-		"GIT_CONFIG_VALUE_0=" + gitCredentialCommand(runtimeGiteaTokenPath),
-		"GIT_CONFIG_KEY_1=http.https://gitea.example.com/.sslCAInfo",
-		"GIT_CONFIG_VALUE_1=/runtime/trust.pem",
-	}, environment)
-
+func TestRuntimeDockerRegistryHosts(t *testing.T) {
+	giteaURL := "https://gitea.example.com"
 	cache := &agentv1.RuntimeCache{
 		BuildRegistry: "https://cache.codespace-system.svc/cache/example",
 		Mirrors:       map[string]string{"ghcr.io": "https://cache.codespace-system.svc/mirror/" + configpkg.CacheUpstreamID("ghcr.io")},
 	}
-	registries, err := dockerRegistryHosts(cache, trust.giteaURL)
+	registries, err := dockerRegistryHosts(cache, giteaURL)
 	require.NoError(t, err)
 	require.Equal(t, map[string]struct{}{"gitea.example.com": {}, "cache.codespace-system.svc": {}}, registries)
 
 	cache.BuildRegistry = "http://cache.codespace-system.svc/cache/example"
-	_, err = dockerRegistryHosts(cache, trust.giteaURL)
+	_, err = dockerRegistryHosts(cache, giteaURL)
 	require.ErrorContains(t, err, "HTTPS")
 }

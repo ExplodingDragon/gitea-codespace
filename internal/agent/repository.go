@@ -17,6 +17,7 @@ import (
 
 	codespacev1 "gitea.dev/codespace-proto-go/codespace/v1"
 	"gitea.dev/codespace/devcontainer"
+	"gitea.dev/codespace/internal/runtimeplatform"
 )
 
 func repositoryWorkspace(repository *codespacev1.RepositoryCheckout) (string, error) {
@@ -52,7 +53,7 @@ func ensureWorkspace(ctx context.Context, operation *codespacev1.OperationPayloa
 		if err := verifyWorkspace(ctx, owner, target, repository.CommitSha); err != nil {
 			return fmt.Errorf("existing workspace: %w", err)
 		}
-		return configureRepositoryCredentials(ctx, owner, target, urls[0], trust)
+		return removeRuntimeGitOverrides(ctx, owner, target, trust.giteaURL)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -62,14 +63,9 @@ func ensureWorkspace(ctx context.Context, operation *codespacev1.OperationPayloa
 		if err := os.RemoveAll(temporary); err != nil {
 			return err
 		}
-		if err := runGit(ctx, owner, "", trust, stdout, stderr, cloneURL, "clone", "--no-checkout", cloneURL, temporary); err != nil {
+		if err := runGit(ctx, owner, "", trust, stdout, stderr, "clone", "--no-checkout", cloneURL, temporary); err != nil {
 			protocol, endpoint := repositoryCloneEndpoint(cloneURL)
 			failures = append(failures, fmt.Errorf("clone through %s %s: %w", protocol, endpoint, err))
-			continue
-		}
-		if err := configureRepositoryCredentials(ctx, owner, temporary, cloneURL, trust); err != nil {
-			failures = append(failures, err)
-			_ = os.RemoveAll(temporary)
 			continue
 		}
 		if err := checkoutRepository(ctx, owner, temporary, repository, trust, stdout, stderr); err != nil {
@@ -100,27 +96,35 @@ func repositoryCloneEndpoint(cloneURL string) (string, string) {
 	return "SSH", host
 }
 
-func configureRepositoryCredentials(ctx context.Context, owner devcontainer.HostUser, directory, cloneURL string, trust runtimeTrust) error {
-	var key, value string
-	if strings.HasPrefix(cloneURL, "http://") || strings.HasPrefix(cloneURL, "https://") {
-		if trust.giteaURL == "" {
-			return fmt.Errorf("configure repository credentials: Gitea URL is missing")
-		}
-		key, value = "credential."+trust.giteaURL+".helper", gitCredentialCommand(runtimeGiteaTokenPath)
-	} else {
-		key, value = "core.sshCommand", gitSSHCommand(runtimeGitDirectory)
+func removeRuntimeGitOverrides(ctx context.Context, owner devcontainer.HostUser, directory, giteaURL string) error {
+	if _, err := os.Stat(filepath.Join(directory, ".git")); errors.Is(err, os.ErrNotExist) {
+		return nil // A user may remove the repository metadata before stopping.
+	} else if err != nil {
+		return err
 	}
-	command := exec.CommandContext(ctx, "git", "-C", directory, "config", key, value)
-	configureGitCommand(command, owner, "", runtimeTrust{})
-	if output, err := command.CombinedOutput(); err != nil {
-		return fmt.Errorf("configure repository credentials: %w: %s", err, strings.TrimSpace(string(output)))
+	// Only remove the exact entries previously written by the Runtime, leaving
+	// repository-specific credentials and SSH settings under the user's control.
+	entries := [][2]string{
+		{"credential." + giteaURL + ".helper", `!f() { while IFS= read -r line; do [ -n "$line" ] || break; done; printf 'username=codespace\npassword=%s\n\n' "$(cat ` + runtimeGiteaTokenPath + `)"; }; f`},
+		{"core.sshCommand", runtimeplatform.GitSSHCommand(runtimeGitDirectory)},
+	}
+	for _, entry := range entries {
+		command := exec.CommandContext(ctx, "git", "-C", directory, "config", "--local", "--fixed-value", "--unset-all", entry[0], entry[1])
+		configureGitCommand(command, owner, runtimeTrust{})
+		if output, err := command.CombinedOutput(); err != nil {
+			var exitError *exec.ExitError
+			if errors.As(err, &exitError) && exitError.ExitCode() == 5 {
+				continue // The platform entry is not present.
+			}
+			return fmt.Errorf("clear workspace runtime Git configuration: %w: %s", err, strings.TrimSpace(string(output)))
+		}
 	}
 	return nil
 }
 
 func verifyWorkspace(ctx context.Context, owner devcontainer.HostUser, directory, commit string) error {
 	command := exec.CommandContext(ctx, "git", "-C", directory, "rev-parse", "HEAD")
-	configureGitCommand(command, owner, "", runtimeTrust{})
+	configureGitCommand(command, owner, runtimeTrust{})
 	output, err := command.Output()
 	if err != nil || strings.TrimSpace(string(output)) != strings.ToLower(commit) {
 		return fmt.Errorf("workspace commit does not match create input")
@@ -131,7 +135,7 @@ func verifyWorkspace(ctx context.Context, owner devcontainer.HostUser, directory
 func checkoutRepository(ctx context.Context, owner devcontainer.HostUser, directory string, repository *codespacev1.RepositoryCheckout, trust runtimeTrust, stdout, stderr io.Writer) error {
 	ref, commit := strings.TrimSpace(repository.StartRef), strings.ToLower(repository.CommitSha)
 	run := func(arguments ...string) error {
-		return runGit(ctx, owner, directory, trust, stdout, stderr, "", arguments...)
+		return runGit(ctx, owner, directory, trust, stdout, stderr, arguments...)
 	}
 	switch {
 	case strings.HasPrefix(ref, "refs/heads/"):
@@ -168,25 +172,46 @@ func checkoutRepository(ctx context.Context, owner devcontainer.HostUser, direct
 	return verifyWorkspace(ctx, owner, directory, commit)
 }
 
-func runGit(ctx context.Context, owner devcontainer.HostUser, directory string, trust runtimeTrust, stdout, stderr io.Writer, cloneURL string, arguments ...string) error {
+func runGit(ctx context.Context, owner devcontainer.HostUser, directory string, trust runtimeTrust, stdout, stderr io.Writer, arguments ...string) error {
+	operation := arguments[0]
 	if directory != "" {
 		arguments = append([]string{"-C", directory}, arguments...)
 	}
 	command := exec.CommandContext(ctx, "git", arguments...)
-	configureGitCommand(command, owner, cloneURL, trust)
+	configureGitCommand(command, owner, trust)
 	command.Stdout, command.Stderr = stdout, stderr
 	if err := command.Run(); err != nil {
-		return fmt.Errorf("git %s failed: %w", arguments[0], err)
+		return fmt.Errorf("git %s failed: %w", operation, err)
 	}
 	return nil
 }
 
-func configureGitCommand(command *exec.Cmd, owner devcontainer.HostUser, cloneURL string, trust runtimeTrust) {
-	command.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: owner.UID, Gid: owner.GID}}
-	command.Env = append(os.Environ(), "HOME="+owner.Home)
-	httpClone := strings.HasPrefix(cloneURL, "http://") || strings.HasPrefix(cloneURL, "https://")
-	command.Env = trust.gitEnvironment(command.Env, httpClone)
-	if cloneURL != "" && !httpClone {
-		command.Env = append(command.Env, "GIT_SSH_COMMAND="+gitSSHCommand(runtimeGitDirectory))
+func configureGitCommand(command *exec.Cmd, owner devcontainer.HostUser, trust runtimeTrust) {
+	if owner.UID != uint32(os.Geteuid()) || owner.GID != uint32(os.Getegid()) {
+		command.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: owner.UID, Gid: owner.GID}}
 	}
+	command.Env = append(os.Environ(), "HOME="+owner.Home)
+	command.Env = append(command.Env, devcontainer.EnvironmentList(trust.gitAccessEnvironment())...)
+}
+
+func (t runtimeTrust) gitAccessEnvironment() map[string]string {
+	if t.giteaURL == "" {
+		return nil
+	}
+	// URL-scoped helpers can accompany every Git operation, including SSH and
+	// initializeCommand, without granting credentials to other HTTP origins.
+	environment := map[string]string{
+		"GIT_CONFIG_COUNT":   "2",
+		"GIT_CONFIG_KEY_0":   "credential." + t.giteaURL + ".helper",
+		"GIT_CONFIG_VALUE_0": "",
+		"GIT_CONFIG_KEY_1":   "credential." + t.giteaURL + ".helper",
+		"GIT_CONFIG_VALUE_1": runtimeplatform.GitCredentialHelper(runtimeGiteaTokenPath),
+		"GIT_SSH_COMMAND":    runtimeplatform.GitSSHCommand(runtimeGitDirectory),
+	}
+	if strings.HasPrefix(t.giteaURL, "https://") {
+		environment["GIT_CONFIG_COUNT"] = "3"
+		environment["GIT_CONFIG_KEY_2"] = "http." + t.giteaURL + "/.sslCAInfo"
+		environment["GIT_CONFIG_VALUE_2"] = t.caBundlePath
+	}
+	return environment
 }

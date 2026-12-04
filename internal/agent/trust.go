@@ -13,7 +13,6 @@ import (
 	"sort"
 	"strings"
 
-	"gitea.dev/codespace/devcontainer"
 	"gitea.dev/codespace/internal/certificates"
 	"gitea.dev/codespace/internal/controlplane"
 	agentv1 "gitea.dev/codespace/internal/rpc/agent/v1"
@@ -150,61 +149,6 @@ func writeCompleteCABundle(path string, sources []caBundleSource) ([]byte, error
 
 func replaceCAFile(path string, content []byte) error {
 	return replaceFileAtomically(path, content, 0o444, nil)
-}
-
-func replaceFileAtomically(path string, content []byte, mode os.FileMode, owner *devcontainer.HostUser) error {
-	temporary, err := os.CreateTemp(filepath.Dir(path), ".replace-*")
-	if err != nil {
-		return err
-	}
-	temporaryName := temporary.Name()
-	defer func() { _ = os.Remove(temporaryName) }()
-	if _, err := temporary.Write(content); err != nil {
-		_ = temporary.Close()
-		return err
-	}
-	if err := temporary.Chmod(mode); err != nil {
-		_ = temporary.Close()
-		return err
-	}
-	if owner != nil {
-		if err := temporary.Chown(int(owner.UID), int(owner.GID)); err != nil {
-			_ = temporary.Close()
-			return err
-		}
-	}
-	if err := temporary.Sync(); err != nil {
-		_ = temporary.Close()
-		return err
-	}
-	if err := temporary.Close(); err != nil {
-		return err
-	}
-	return os.Rename(temporaryName, path)
-}
-
-func (t runtimeTrust) gitEnvironment(environment []string, includeCredential bool) []string {
-	includeCA := strings.HasPrefix(t.giteaURL, "https://")
-	count := 0
-	if includeCredential {
-		count++
-	}
-	if includeCA {
-		count++
-	}
-	if count == 0 {
-		return environment
-	}
-	environment = append(environment, fmt.Sprintf("GIT_CONFIG_COUNT=%d", count))
-	index := 0
-	if includeCredential {
-		environment = append(environment, fmt.Sprintf("GIT_CONFIG_KEY_%d=credential.%s.helper", index, t.giteaURL), fmt.Sprintf("GIT_CONFIG_VALUE_%d=%s", index, gitCredentialCommand(runtimeGiteaTokenPath)))
-		index++
-	}
-	if includeCA {
-		environment = append(environment, fmt.Sprintf("GIT_CONFIG_KEY_%d=http.%s/.sslCAInfo", index, t.giteaURL), fmt.Sprintf("GIT_CONFIG_VALUE_%d=%s", index, t.caBundlePath))
-	}
-	return environment
 }
 
 func dockerRegistryHosts(cache *agentv1.RuntimeCache, giteaURL string) (map[string]struct{}, error) {

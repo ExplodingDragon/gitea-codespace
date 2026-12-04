@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"os/user"
@@ -100,7 +101,7 @@ func reservedRuntimeUser(name string) bool {
 	}
 }
 
-func runtimeLocalEnvironment(hostUser devcontainer.HostUser) map[string]string {
+func runtimeLocalEnvironment(hostUser devcontainer.HostUser, trust runtimeTrust) map[string]string {
 	environment := map[string]string{
 		"HOME":    hostUser.Home,
 		"LOGNAME": hostUser.Name,
@@ -116,6 +117,9 @@ func runtimeLocalEnvironment(hostUser devcontainer.HostUser) map[string]string {
 			environment[name] = value
 		}
 	}
+	// initializeCommand runs as the checkout user, outside the Dev Container.
+	// Pass paths rather than token contents, just as for Agent Git commands.
+	maps.Copy(environment, trust.gitAccessEnvironment())
 	return environment
 }
 

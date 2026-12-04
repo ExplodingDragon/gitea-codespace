@@ -4,6 +4,7 @@
 package agent
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"syscall"
 	"unicode/utf8"
 
 	codespacev1 "gitea.dev/codespace-proto-go/codespace/v1"
@@ -67,18 +69,37 @@ func (r *Runtime) prepareAccess(access *codespacev1.RuntimeAccessBundle, keyType
 	if err := os.Chmod(runtimeGitDirectory, 0o700); err != nil {
 		return nil, err
 	}
+	// The Dev Container may use a different UID from the checkout user.
+	// Keep its exported files separate so changing their owner cannot break Git
+	// operations in the Runtime.
+	if err := os.MkdirAll(devcontainerruntime.RuntimeGitExportDirectory, 0o700); err != nil {
+		return nil, err
+	}
+	if err := os.Chmod(devcontainerruntime.RuntimeGitExportDirectory, 0o700); err != nil {
+		return nil, err
+	}
+	var exportStat syscall.Stat_t
+	if err := syscall.Stat(devcontainerruntime.RuntimeGitExportDirectory, &exportStat); err != nil {
+		return nil, err
+	}
+	// Retain the resolved remote user's ownership when refreshing credentials.
+	exportOwner := devcontainer.HostUser{UID: exportStat.Uid, GID: exportStat.Gid}
 	files := []struct {
+		name string
 		path string
 		data []byte
 		mode os.FileMode
 	}{
-		{runtimeGiteaTokenPath, []byte(access.GiteaToken), 0o600},
-		{runtimeGitDirectory + "/id", privateKey, 0o600},
-		{runtimeGitDirectory + "/id.pub", ssh.MarshalAuthorizedKey(signer.PublicKey()), 0o644},
-		{runtimeGitDirectory + "/known_hosts", []byte(knownHosts), 0o600},
+		{"token", runtimeGiteaTokenPath, []byte(access.GiteaToken), 0o600},
+		{"id", runtimeGitDirectory + "/id", privateKey, 0o600},
+		{"id.pub", runtimeGitDirectory + "/id.pub", ssh.MarshalAuthorizedKey(signer.PublicKey()), 0o644},
+		{"known_hosts", runtimeGitDirectory + "/known_hosts", []byte(knownHosts), 0o600},
 	}
 	for _, file := range files {
 		if err := replaceFileAtomically(file.path, file.data, file.mode, &owner); err != nil {
+			return nil, err
+		}
+		if err := replaceFileAtomically(filepath.Join(devcontainerruntime.RuntimeGitExportDirectory, file.name), file.data, file.mode, &exportOwner); err != nil {
 			return nil, err
 		}
 	}
@@ -139,6 +160,14 @@ func writeAccessEnvironment(path string, environment map[string]string, owner de
 	if err := os.MkdirAll(directory, 0o711); err != nil {
 		return fmt.Errorf("prepare runtime authorization environment: %w", err)
 	}
+	// A completed startup may already have assigned the shell file to a remote
+	// user whose UID differs from the checkout user supplied on this request.
+	var current syscall.Stat_t
+	if err := syscall.Stat(path, &current); err == nil {
+		owner.UID, owner.GID = current.Uid, current.Gid
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("read runtime authorization environment owner: %w", err)
+	}
 	files := []struct {
 		name    string
 		content string
@@ -158,10 +187,31 @@ func writeAccessEnvironment(path string, environment map[string]string, owner de
 	return nil
 }
 
-func gitCredentialCommand(tokenPath string) string {
-	return `!f() { while IFS= read -r line; do [ -n "$line" ] || break; done; printf 'username=codespace\npassword=%s\n\n' "$(cat ` + tokenPath + `)"; }; f`
-}
-
-func gitSSHCommand(directory string) string {
-	return "ssh -i " + directory + "/id -o IdentitiesOnly=yes -o UserKnownHostsFile=" + directory + "/known_hosts -o StrictHostKeyChecking=yes"
+func replaceFileAtomically(path string, content []byte, mode os.FileMode, owner *devcontainer.HostUser) error {
+	temporary, err := os.CreateTemp(filepath.Dir(path), ".replace-*")
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = temporary.Close()
+		_ = os.Remove(temporary.Name())
+	}()
+	if _, err := temporary.Write(content); err != nil {
+		return err
+	}
+	if err := temporary.Chmod(mode); err != nil {
+		return err
+	}
+	if owner != nil {
+		if err := temporary.Chown(int(owner.UID), int(owner.GID)); err != nil {
+			return err
+		}
+	}
+	if err := temporary.Sync(); err != nil {
+		return err
+	}
+	if err := temporary.Close(); err != nil {
+		return err
+	}
+	return os.Rename(temporary.Name(), path)
 }
