@@ -98,11 +98,12 @@ collect_diagnostics() {
 		mkdir -p "$directory"
 		"$KUBECTL_BIN" get namespace "$namespace" -o yaml >"$directory/namespace.yaml" 2>&1
 		"$KUBECTL_BIN" get all,configmap,pvc,networkpolicy -n "$namespace" -o wide >"$directory/resources.txt" 2>&1
+		"$KUBECTL_BIN" get pods -n "$namespace" -o yaml >"$directory/pods.yaml" 2>&1
 		"$KUBECTL_BIN" get events -n "$namespace" --sort-by=.lastTimestamp >"$directory/events.txt" 2>&1
 		while IFS= read -r pod; do
 			[[ -n $pod ]] || continue
-			"$KUBECTL_BIN" logs -n "$namespace" "$pod" --all-containers --tail=200 >"$directory/${pod}.log" 2>&1
-			"$KUBECTL_BIN" logs -n "$namespace" "$pod" --all-containers --previous --tail=200 >"$directory/${pod}.previous.log" 2>&1
+			"$KUBECTL_BIN" logs -n "$namespace" "$pod" --all-containers --timestamps --tail=1000 >"$directory/${pod}.log" 2>&1
+			"$KUBECTL_BIN" logs -n "$namespace" "$pod" --all-containers --previous --timestamps --tail=1000 >"$directory/${pod}.previous.log" 2>&1
 		done < <("$KUBECTL_BIN" get pods -n "$namespace" -o name 2>/dev/null | sed 's#^pod/##')
 	done
 }
@@ -364,7 +365,7 @@ run_cluster_tests() {
 	pattern=$2
 	timeout=$3
 	echo "Running $stage"
-	"$GO_BIN" test -p 1 -count=1 -v -timeout "$timeout" -run "$pattern" ./internal/cluster
+	"$GO_BIN" test -p 1 -count=1 -v -timeout "$timeout" -run "$pattern" ./internal/cluster 2>&1 | tee "$ARTIFACTS/diagnostics/$stage.log"
 }
 
 run_cluster_tests "Kubernetes API integration" \

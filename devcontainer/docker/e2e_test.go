@@ -8,6 +8,7 @@ import (
 	"context"
 	"embed"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -51,8 +52,7 @@ func TestDockerE2EOfficialInterop(t *testing.T) {
 	workspace := t.TempDir()
 	copyE2EFixture(t, workspace, "official-interop")
 
-	var output bytes.Buffer
-	engine, err := New(ctx, &output, &output)
+	engine, err := New(ctx, os.Stdout, os.Stderr)
 	if err != nil {
 		t.Fatalf("create Docker engine: %v", err)
 	}
@@ -76,7 +76,7 @@ func TestDockerE2EOfficialInterop(t *testing.T) {
 		},
 	})
 	if err != nil {
-		t.Fatalf("create official interoperability environment: %v\n%s", err, output.String())
+		t.Fatalf("create official interoperability environment: %v", err)
 	}
 	defer func() {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), time.Minute)
@@ -127,7 +127,8 @@ func TestDockerE2EImageSource(t *testing.T) {
 	copyE2EFixture(t, workspace, "image-source")
 
 	var output bytes.Buffer
-	engine, err := New(ctx, &output, &output)
+	logOutput := io.MultiWriter(os.Stdout, &output)
+	engine, err := New(ctx, logOutput, logOutput)
 	if err != nil {
 		t.Fatalf("create Docker engine: %v", err)
 	}
@@ -142,7 +143,7 @@ func TestDockerE2EImageSource(t *testing.T) {
 		},
 	})
 	if err != nil {
-		t.Fatalf("create image-source environment: %v\n%s", err, output.String())
+		t.Fatalf("create image-source environment: %v", err)
 	}
 	defer func() {
 		if state == nil {
@@ -183,8 +184,7 @@ func TestDockerE2EBuildSource(t *testing.T) {
 	defer cancel()
 	workspace := t.TempDir()
 	copyE2EFixture(t, workspace, "build-source")
-	var output bytes.Buffer
-	engine, err := New(ctx, &output, &output)
+	engine, err := New(ctx, os.Stdout, os.Stderr)
 	if err != nil {
 		t.Fatalf("create Docker engine: %v", err)
 	}
@@ -195,7 +195,7 @@ func TestDockerE2EBuildSource(t *testing.T) {
 		HostUser: devcontainer.HostUser{Name: os.Getenv("USER"), UID: uint32(os.Getuid()), GID: uint32(os.Getgid()), Home: os.Getenv("HOME")},
 	})
 	if err != nil {
-		t.Fatalf("create build-source environment: %v\n%s", err, output.String())
+		t.Fatalf("create build-source environment: %v", err)
 	}
 	defer func() {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), time.Minute)
@@ -218,8 +218,7 @@ func TestDockerE2EDockerInDockerFeature(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
 	defer cancel()
 	workspace := t.TempDir()
-	var output bytes.Buffer
-	engine, err := New(ctx, &output, &output)
+	engine, err := New(ctx, os.Stdout, os.Stderr)
 	if err != nil {
 		t.Fatalf("create Docker engine: %v", err)
 	}
@@ -237,7 +236,7 @@ func TestDockerE2EDockerInDockerFeature(t *testing.T) {
 		HostUser: devcontainer.HostUser{Name: os.Getenv("USER"), UID: uint32(os.Getuid()), GID: uint32(os.Getgid()), Home: os.Getenv("HOME")},
 	})
 	if err != nil {
-		t.Fatalf("create Docker-in-Docker environment: %v\n%s", err, output.String())
+		t.Fatalf("create Docker-in-Docker environment: %v", err)
 	}
 	defer func() {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), time.Minute)

@@ -323,6 +323,9 @@ jobs:
           directory=.tmp/e2e/ci/diagnostics
           mkdir -p "$directory"
           sudo journalctl -u k3s --no-pager 2>&1 | tee "$directory/k3s.log" >/dev/null || true
+          sudo journalctl -k -b --no-pager >"$directory/kernel.log" 2>&1 || true
+          sudo journalctl -t kata -b --no-pager >"$directory/kata.log" 2>&1 || true
+          sudo cat /var/lib/rancher/k3s/agent/containerd/containerd.log >"$directory/containerd.log" 2>&1 || true
           sudo journalctl -u sysbox-mgr -u sysbox-fs --no-pager 2>&1 | tee "$directory/sysbox.log" >/dev/null || true
           kubectl get nodes,runtimeclasses,storageclasses,pods -A -o wide >"$directory/cluster.txt" 2>&1 || true
           kubectl get events -A --sort-by=.lastTimestamp >"$directory/events.txt" 2>&1 || true

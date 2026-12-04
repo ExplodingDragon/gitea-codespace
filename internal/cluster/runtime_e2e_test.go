@@ -5,6 +5,7 @@ package cluster
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -188,6 +189,22 @@ case "$E2E_FUSE_DEVICE_IDS" in fuse0|fuse1) ;; *) exit 1 ;; esac`)
 	command := exec.CommandContext(cluster.ctx, "kubectl", "cp", devContainerTest, ns.Name+"/docker:/devcontainer.test")
 	copyOutput, err := command.CombinedOutput()
 	require.NoError(t, err, "%s", copyOutput)
+	if runtime.isolation == "kata" {
+		// Guest OOM and panic messages disappear when the VM exits, so stream
+		// them before starting the nested builds rather than collecting on failure.
+		kernelCtx, cancel := context.WithCancel(cluster.ctx)
+		kernelLog := exec.CommandContext(kernelCtx, "kubectl", "exec", "-n", ns.Name, pod.Name, "--", "dmesg", "--follow")
+		kernelLog.Stdout, kernelLog.Stderr = os.Stdout, os.Stderr
+		if err := kernelLog.Start(); err != nil {
+			cancel()
+			t.Logf("start guest kernel log collection: %v", err)
+		} else {
+			defer func() {
+				cancel()
+				_ = kernelLog.Wait()
+			}()
+		}
+	}
 	command = exec.CommandContext(cluster.ctx, "kubectl", "exec", "-n", ns.Name, pod.Name, "--", "sh", "-ec", `
 mkdir -p /var/lib/codespace/e2e-home /var/lib/codespace/e2e-tmp
 chown -R 1000:1000 /var/lib/codespace/e2e-home /var/lib/codespace/e2e-tmp

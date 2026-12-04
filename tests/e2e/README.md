@@ -131,10 +131,15 @@ to verify the intended devices and application access.
 ## Diagnostics and cleanup
 
 The harness writes artifacts under `.tmp/e2e/<run-id>` by default; set
-`CODESPACE_E2E_ARTIFACTS` to choose another location. Inspect the test output,
-Pod events and logs, and worker diagnostics before attributing a failure to
-product behavior. Registry connectivity and runtime installation are test
-prerequisites.
+`CODESPACE_E2E_ARTIFACTS` to choose another location. Kubernetes test stages
+save their output under `diagnostics/`, including live nested Docker build
+output and, during the Kata Docker persistence test, guest kernel messages.
+Streaming preserves the last build step and guest errors if the VM exits.
+Before cleanup, failures also capture complete Pod status, events, and logs.
+CI adds host kernel, Kata, and containerd logs to distinguish an OOM kill,
+runtime exit, or test assertion failure. Inspect this evidence before
+attributing a failure to product behavior; registry connectivity and runtime
+installation are test prerequisites.
 
 On exit, the harness removes the resources it created and stops its local
 fixture and port-forward processes. The cluster and its runtime/storage
