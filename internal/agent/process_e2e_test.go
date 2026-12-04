@@ -15,8 +15,7 @@ import (
 	"time"
 
 	"gitea.dev/codespace/internal/cgroup"
-	"github.com/docker/docker/api/types/network"
-	"github.com/docker/docker/client"
+	"github.com/moby/moby/client"
 	"github.com/stretchr/testify/require"
 )
 
@@ -99,7 +98,7 @@ func TestAgentE2EDockerSupervision(t *testing.T) {
 	daemon, err := StartDocker(t.Context(), directory, "", isolation, hierarchy, defaultSystemCABundlePath, os.Stderr)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, daemon.Close()) })
-	docker, err := client.NewClientWithOpts(client.WithHost(DockerHost), client.WithAPIVersionNegotiation())
+	docker, err := client.New(client.WithHost(DockerHost))
 	require.NoError(t, err)
 	defer func() { _ = docker.Close() }()
 	interfaces, err := net.Interfaces()
@@ -116,12 +115,12 @@ func TestAgentE2EDockerSupervision(t *testing.T) {
 		{name: "explicit-mtu", options: map[string]string{mtuOption: "1400"}, mtu: "1400"},
 	} {
 		if test.name != "bridge" {
-			_, err := docker.NetworkCreate(t.Context(), test.name, network.CreateOptions{Driver: "bridge", Options: test.options})
+			_, err := docker.NetworkCreate(t.Context(), test.name, client.NetworkCreateOptions{Driver: "bridge", Options: test.options})
 			require.NoError(t, err)
 		}
-		info, err := docker.NetworkInspect(t.Context(), test.name, network.InspectOptions{})
+		info, err := docker.NetworkInspect(t.Context(), test.name, client.NetworkInspectOptions{})
 		require.NoError(t, err)
-		require.Equal(t, test.mtu, info.Options[mtuOption], test.name)
+		require.Equal(t, test.mtu, info.Network.Options[mtuOption], test.name)
 	}
 	require.NoError(t, daemon.Close())
 	select {

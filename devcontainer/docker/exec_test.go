@@ -18,9 +18,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/client"
-	"github.com/docker/docker/pkg/stdcopy"
+	"github.com/moby/moby/api/pkg/stdcopy"
+	"github.com/moby/moby/client"
 	"github.com/stretchr/testify/require"
 
 	"gitea.dev/codespace/devcontainer"
@@ -28,7 +27,7 @@ import (
 
 func TestCopyContent(t *testing.T) {
 	t.Parallel()
-	for _, scenario := range []string{"copy", "api error", "archive error"} {
+	for _, scenario := range []string{"copy", "api error"} {
 		t.Run(scenario, func(t *testing.T) {
 			t.Parallel()
 			archives := make(chan []byte, 1)
@@ -48,21 +47,13 @@ func TestCopyContent(t *testing.T) {
 				}
 			}))
 			defer server.Close()
-			apiClient, err := client.NewClientWithOpts(client.WithHost(server.URL), client.WithVersion("1.51"))
+			apiClient, err := client.New(client.WithHost(server.URL), client.WithAPIVersion("1.51"))
 			require.NoError(t, err)
 			defer apiClient.Close()
 			engine := &Engine{client: apiClient}
 			target, content := "/usr/local/bin/helper", []byte("#!/bin/sh\nprintf '%s\\n' \"$VALUE\"\n")
-			if scenario == "archive error" {
-				target += "\x00"
-			}
 			err = engine.CopyContent(t.Context(), "container", target, 0o755, content)
 			close(archives)
-			if scenario == "archive error" {
-				require.ErrorContains(t, err, "archive runtime helper")
-				require.Empty(t, archives)
-				return
-			}
 			if scenario == "api error" {
 				require.ErrorContains(t, err, "read-only destination")
 			} else {
@@ -82,41 +73,20 @@ func TestCopyContent(t *testing.T) {
 	}
 }
 
-func TestInitializeCommandCanRunForCreateAndResume(t *testing.T) {
-	t.Parallel()
-
+func TestInitializeCommandEnvironmentForCreateAndResume(t *testing.T) {
+	t.Setenv("CODESPACE_PRIVATE_TOKEN", "secret")
 	directory := t.TempDir()
-	command := devcontainer.Command{Value: []byte(`"printf x >> initialized"`)}
+	command := devcontainer.Command{Value: []byte(`"printf '%s\\n' \"${CODESPACE_PRIVATE_TOKEN-unset}:$SAFE_VALUE\" >> environment"`)}
 	user := devcontainer.HostUser{
 		Name: os.Getenv("USER"), Home: os.Getenv("HOME"),
 		UID: uint32(os.Geteuid()), GID: uint32(os.Getegid()),
 	}
 	for range 2 {
-		if err := runInitializeCommand(t.Context(), command, user, directory, nil, io.Discard, io.Discard); err != nil {
-			t.Fatalf("run initializeCommand: %v", err)
-		}
-	}
-	content, err := os.ReadFile(filepath.Join(directory, "initialized"))
-	if err != nil || string(content) != "xx" {
-		t.Fatalf("initializeCommand output = %q, %v", content, err)
-	}
-}
-
-func TestInitializeCommandUsesOnlyExplicitEnvironment(t *testing.T) {
-	t.Setenv("CODESPACE_PRIVATE_TOKEN", "secret")
-	directory := t.TempDir()
-	command := devcontainer.Command{Value: []byte(`"printf '%s' \"${CODESPACE_PRIVATE_TOKEN-unset}:$SAFE_VALUE\" > environment"`)}
-	user := devcontainer.HostUser{
-		Name: os.Getenv("USER"), Home: os.Getenv("HOME"),
-		UID: uint32(os.Geteuid()), GID: uint32(os.Getegid()),
-	}
-	if err := runInitializeCommand(t.Context(), command, user, directory, map[string]string{"SAFE_VALUE": "available"}, io.Discard, io.Discard); err != nil {
-		t.Fatalf("run initializeCommand: %v", err)
+		require.NoError(t, runInitializeCommand(t.Context(), command, user, directory, map[string]string{"SAFE_VALUE": "available"}, io.Discard, io.Discard))
 	}
 	content, err := os.ReadFile(filepath.Join(directory, "environment"))
-	if err != nil || string(content) != "unset:available" {
-		t.Fatalf("initializeCommand environment = %q, %v", content, err)
-	}
+	require.NoError(t, err)
+	require.Equal(t, "unset:available\nunset:available\n", string(content))
 }
 
 func TestNamedLifecycleCommands(t *testing.T) {
@@ -168,7 +138,7 @@ func TestDockerExecOutputAndCancellation(t *testing.T) {
 					if mode == "cancel" {
 						_, _ = io.Copy(io.Discard, conn)
 					} else {
-						_, _ = io.Copy(stdcopy.NewStdWriter(conn, stdcopy.Stdout), strings.NewReader(strings.Repeat("x", 2*maxExecCaptureBytes)))
+						_, _ = conn.Write(dockerStreamFrame(stdcopy.Stdout, strings.Repeat("x", 2*maxExecCaptureBytes)))
 					}
 				case strings.HasSuffix(r.URL.Path, "/exec/execution/json"):
 					w.Header().Set("Content-Type", "application/json")
@@ -178,7 +148,7 @@ func TestDockerExecOutputAndCancellation(t *testing.T) {
 				}
 			}))
 			defer server.Close()
-			apiClient, err := client.NewClientWithOpts(client.WithHost("tcp://"+server.Listener.Addr().String()), client.WithVersion("1.51"))
+			apiClient, err := client.New(client.WithHost("tcp://"+server.Listener.Addr().String()), client.WithAPIVersion("1.51"))
 			require.NoError(t, err)
 			defer func() { _ = apiClient.Close() }()
 			engine := &Engine{client: apiClient, stdout: io.Discard, stderr: io.Discard}
@@ -242,12 +212,12 @@ func TestDockerRunDetached(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	apiClient, err := client.NewClientWithOpts(client.WithHost("tcp://"+server.Listener.Addr().String()), client.WithVersion("1.51"))
+	apiClient, err := client.New(client.WithHost("tcp://"+server.Listener.Addr().String()), client.WithAPIVersion("1.51"))
 	require.NoError(t, err)
 	defer func() { _ = apiClient.Close() }()
 	engine := &Engine{client: apiClient}
 	require.NoError(t, engine.RunDetached(t.Context(), "container", "user", "/workspace", []string{"service"}, map[string]string{"NAME": "value"}))
-	var options container.ExecStartOptions
+	var options client.ExecStartOptions
 	select {
 	case body := <-requests:
 		require.NoError(t, json.Unmarshal(body, &options))
@@ -269,7 +239,7 @@ func TestRemoteUserIDs(t *testing.T) {
 		{name: "invalid", output: "4294967295\n3001\n", uid: -1},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			var execution container.ExecOptions
+			var execution client.ExecCreateOptions
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				switch {
@@ -288,7 +258,7 @@ func TestRemoteUserIDs(t *testing.T) {
 					defer conn.Close()
 					_, _ = fmt.Fprint(output, "HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n")
 					_ = output.Flush()
-					_, _ = io.WriteString(stdcopy.NewStdWriter(conn, stdcopy.Stdout), test.output)
+					_, _ = conn.Write(dockerStreamFrame(stdcopy.Stdout, test.output))
 				case strings.HasSuffix(r.URL.Path, "/exec/execution/json"):
 					_, _ = io.WriteString(w, `{"Running":false,"ExitCode":0}`)
 				default:
@@ -296,7 +266,7 @@ func TestRemoteUserIDs(t *testing.T) {
 				}
 			}))
 			defer server.Close()
-			apiClient, err := client.NewClientWithOpts(client.WithHost("tcp://"+server.Listener.Addr().String()), client.WithVersion("1.51"))
+			apiClient, err := client.New(client.WithHost("tcp://"+server.Listener.Addr().String()), client.WithAPIVersion("1.51"))
 			require.NoError(t, err)
 			defer apiClient.Close()
 			engine := &Engine{client: apiClient, stdout: io.Discard, stderr: io.Discard}

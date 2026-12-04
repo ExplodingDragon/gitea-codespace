@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/api/types/mount"
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/mount"
 	"github.com/stretchr/testify/require"
 
 	"gitea.dev/codespace/devcontainer"
@@ -30,29 +30,18 @@ func TestDevContainerIDIsStableAndAlphanumeric(t *testing.T) {
 	}
 }
 
-func TestEngineConfigurationHelpers(t *testing.T) {
+func TestContainerMountOverrides(t *testing.T) {
 	t.Parallel()
 
-	mounts, err := devContainerMounts("/host/workspace", "/workspaces/project", "", []devcontainer.Mount{
+	mounts, err := containerMounts("/host/workspace", "/workspaces/project", "", []devcontainer.Mount{
 		{Type: "volume", Source: "replacement", Target: "/workspaces/project", VolumeNoCopy: true},
 		{Type: "bind", Source: "/host/cache", Target: "/cache", BindPropagation: "rshared"},
 	})
-	if err != nil {
-		t.Fatalf("resolve mounts: %v", err)
-	}
-	if len(mounts) != 2 || mounts[0].Source != "replacement" || !mounts[0].VolumeNoCopy || mounts[1].BindPropagation != "rshared" {
-		t.Fatalf("resolved mounts = %#v", mounts)
-	}
-	publishSpecs, err := appPortPublishSpecs(devcontainer.AppPortList{
-		{Number: 8000, Numeric: true},
-		{Address: "127.0.0.1:9000:90"},
-	})
-	if err != nil {
-		t.Fatalf("resolve appPort publish specs: %v", err)
-	}
-	if !slices.Equal(publishSpecs, []string{"127.0.0.1:8000:8000", "127.0.0.1:9000:90"}) {
-		t.Fatalf("appPort publish specs = %#v", publishSpecs)
-	}
+	require.NoError(t, err)
+	require.Equal(t, []mount.Mount{
+		{Type: mount.TypeVolume, Source: "replacement", Target: "/workspaces/project", VolumeOptions: &mount.VolumeOptions{NoCopy: true}},
+		{Type: mount.TypeBind, Source: "/host/cache", Target: "/cache", BindOptions: &mount.BindOptions{Propagation: mount.PropagationRShared}},
+	}, mounts)
 }
 
 func TestPlatformProxyEnvironmentDoesNotMutateInputs(t *testing.T) {

@@ -6,13 +6,14 @@ package docker
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"io"
 	"strings"
 	"testing"
 
-	"github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/client"
-	"github.com/docker/docker/pkg/stdcopy"
+	"github.com/moby/moby/api/pkg/stdcopy"
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/client"
 	"github.com/stretchr/testify/require"
 )
 
@@ -22,22 +23,29 @@ type diagnosticClient struct {
 	logs string
 }
 
-func (*diagnosticClient) ContainerList(context.Context, container.ListOptions) ([]container.Summary, error) {
-	return []container.Summary{{ID: "primary"}, {ID: "sidecar"}}, nil
+func (*diagnosticClient) ContainerList(context.Context, client.ContainerListOptions) (client.ContainerListResult, error) {
+	return client.ContainerListResult{Items: []container.Summary{{ID: "primary"}, {ID: "sidecar"}}}, nil
 }
 
-func (c *diagnosticClient) ContainerInspect(context.Context, string) (container.InspectResponse, error) {
-	return container.InspectResponse{ContainerJSONBase: &container.ContainerJSONBase{State: &container.State{ExitCode: 255}}, Config: &container.Config{Tty: c.tty}}, nil
+func (c *diagnosticClient) ContainerInspect(context.Context, string, client.ContainerInspectOptions) (client.ContainerInspectResult, error) {
+	return client.ContainerInspectResult{Container: container.InspectResponse{State: &container.State{ExitCode: 255}, Config: &container.Config{Tty: c.tty}}}, nil
 }
 
-func (c *diagnosticClient) ContainerLogs(_ context.Context, _ string, _ container.LogsOptions) (io.ReadCloser, error) {
+func (c *diagnosticClient) ContainerLogs(_ context.Context, _ string, _ client.ContainerLogsOptions) (client.ContainerLogsResult, error) {
 	if c.tty {
 		return io.NopCloser(strings.NewReader(c.logs)), nil
 	}
 	var output bytes.Buffer
-	_, _ = io.WriteString(stdcopy.NewStdWriter(&output, stdcopy.Stdout), c.logs[:len(c.logs)/2])
-	_, _ = io.WriteString(stdcopy.NewStdWriter(&output, stdcopy.Stderr), c.logs[len(c.logs)/2:])
+	output.Write(dockerStreamFrame(stdcopy.Stdout, c.logs[:len(c.logs)/2]))
+	output.Write(dockerStreamFrame(stdcopy.Stderr, c.logs[len(c.logs)/2:]))
 	return io.NopCloser(&output), nil
+}
+
+func dockerStreamFrame(stream stdcopy.StdType, payload string) []byte {
+	frame := make([]byte, 8, 8+len(payload))
+	frame[0] = byte(stream)
+	binary.BigEndian.PutUint32(frame[4:], uint32(len(payload)))
+	return append(frame, payload...)
 }
 
 func TestDiagnosticsLogTail(t *testing.T) {

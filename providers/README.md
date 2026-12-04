@@ -36,7 +36,7 @@ pulls tags with `Always`; a running Pod keeps its mounted image. Explicit
 `@sha256:...` references use `IfNotPresent` and select fixed content.
 
 Official releases publish `latest` and the bundle version (for example,
-`0.2.2-rc.3` for DSH) to the same multi-platform image. A version tag can receive
+`0.2.2-rc.5` for DSH) to the same multi-platform image. A version tag can receive
 adapter or plugin fixes for that editor version, so use a digest when exact
 reproducibility is required. Nodes reuse cached layers when the content matches.
 

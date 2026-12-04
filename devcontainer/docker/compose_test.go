@@ -8,13 +8,11 @@ import (
 	"errors"
 	"io"
 	"maps"
-	"path/filepath"
 	"slices"
 	"testing"
 
-	composecli "github.com/compose-spec/compose-go/v2/cli"
 	composetypes "github.com/compose-spec/compose-go/v2/types"
-	composeapi "github.com/docker/compose/v2/pkg/api"
+	composeapi "github.com/docker/compose/v5/pkg/api"
 
 	"gitea.dev/codespace/devcontainer"
 )
@@ -74,35 +72,18 @@ func TestApplyPlatformDevicesToComposeService(t *testing.T) {
 func TestComposeProxyEnvironment(t *testing.T) {
 	t.Parallel()
 
-	composeFile, err := filepath.Abs(filepath.Join("testdata", "official-interop", ".devcontainer", "compose.yaml"))
-	if err != nil {
-		t.Fatalf("resolve Compose fixture: %v", err)
+	services := composetypes.Services{
+		"workspace": {Networks: map[string]*composetypes.ServiceNetworkConfig{
+			"internal": {Aliases: []string{"workspace-alias"}},
+		}},
+		"sidecar": {},
 	}
-	options, err := composecli.NewProjectOptions([]string{composeFile},
-		composecli.WithName("proxy-environment-test"),
-		composecli.WithWorkingDirectory(filepath.Dir(composeFile)),
-		composecli.WithResolvedPaths(true),
-	)
-	if err != nil {
-		t.Fatalf("prepare Compose fixture: %v", err)
-	}
-	project, err := options.LoadProject(t.Context())
-	if err != nil {
-		t.Fatalf("load Compose fixture: %v", err)
-	}
-	workspace := project.Services["workspace"]
-	workspace.Networks = maps.Clone(workspace.Networks)
-	if workspace.Networks == nil {
-		workspace.Networks = map[string]*composetypes.ServiceNetworkConfig{}
-	}
-	workspace.Networks["internal"] = &composetypes.ServiceNetworkConfig{Aliases: []string{"workspace-alias"}}
-	project.Services["workspace"] = workspace
 
 	withoutProxy := map[string]string{"NO_PROXY": "registry.internal"}
-	if result := composeProxyEnvironment(project.Services, withoutProxy); !maps.Equal(result, withoutProxy) {
+	if result := composeProxyEnvironment(services, withoutProxy); !maps.Equal(result, withoutProxy) {
 		t.Fatalf("environment without a proxy = %#v", result)
 	}
-	withProxy := composeProxyEnvironment(project.Services, map[string]string{
+	withProxy := composeProxyEnvironment(services, map[string]string{
 		"HTTPS_PROXY": "http://proxy.example:3128",
 		"NO_PROXY":    "registry.internal",
 	})

@@ -23,8 +23,8 @@ import (
 	cerrdefs "github.com/containerd/errdefs"
 	"github.com/distribution/reference"
 	"github.com/docker/cli/cli/command"
-	"github.com/docker/compose/v2/pkg/api"
-	"github.com/docker/docker/api/types/image"
+	"github.com/docker/compose/v5/pkg/api"
+	"github.com/moby/moby/client"
 
 	"gitea.dev/codespace/devcontainer"
 )
@@ -196,7 +196,7 @@ func (e *Engine) publishCachedImage(ctx context.Context, sourceImage, targetImag
 			_, _ = fmt.Fprintf(e.stdout, "[INFO] [build] Published %s image cache in %s\n", stage, time.Since(started).Round(time.Millisecond))
 		}
 	}()
-	if err = e.client.ImageTag(ctx, sourceImage, targetImage); err != nil {
+	if _, err = e.client.ImageTag(ctx, client.ImageTagOptions{Source: sourceImage, Target: targetImage}); err != nil {
 		err = fmt.Errorf("tag image: %w", err)
 		return
 	}
@@ -205,7 +205,7 @@ func (e *Engine) publishCachedImage(ctx context.Context, sourceImage, targetImag
 		err = fmt.Errorf("resolve registry credentials: %w", err)
 		return
 	}
-	reader, err := e.client.ImagePush(ctx, targetImage, image.PushOptions{RegistryAuth: registryAuth})
+	reader, err := e.client.ImagePush(ctx, targetImage, client.ImagePushOptions{RegistryAuth: registryAuth})
 	if err != nil {
 		err = fmt.Errorf("push image: %w", err)
 		return
@@ -311,7 +311,6 @@ func mergeBuildProxyArguments(arguments map[string]*string, environment map[stri
 	maps.Copy(result, arguments)
 	for _, name := range devcontainer.ProxyVariableNames() {
 		if value := environment[name]; value != "" {
-			value := value
 			result[name] = &value
 		}
 	}

@@ -14,19 +14,20 @@ import (
 	"connectrpc.com/connect/v2"
 	agentv1 "gitea.dev/codespace/internal/rpc/agent/v1"
 	"github.com/containernetworking/plugins/pkg/ns"
-	"github.com/docker/docker/client"
+	"github.com/moby/moby/client"
 )
 
 func containerNetworkNamespace(ctx context.Context, containerID string) (ns.NetNS, error) {
-	api, err := client.NewClientWithOpts(client.WithHost(DockerHost), client.WithAPIVersionNegotiation())
+	api, err := client.New(client.WithHost(DockerHost))
 	if err != nil {
 		return nil, err
 	}
 	defer api.Close()
-	info, err := api.ContainerInspect(ctx, containerID)
+	infoResult, err := api.ContainerInspect(ctx, containerID, client.ContainerInspectOptions{})
 	if err != nil {
 		return nil, err
 	}
+	info := infoResult.Container
 	if info.State == nil || !info.State.Running || info.State.Pid <= 0 {
 		return nil, connect.NewError(connect.CodeFailedPrecondition, "target container is not running")
 	}

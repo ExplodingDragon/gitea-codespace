@@ -12,9 +12,8 @@ import (
 	"io"
 	"time"
 
-	"github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/api/types/filters"
-	"github.com/docker/docker/pkg/stdcopy"
+	"github.com/moby/moby/api/pkg/stdcopy"
+	"github.com/moby/moby/client"
 )
 
 // WriteDiagnostics records container state before rollback removes the evidence.
@@ -23,15 +22,16 @@ import (
 func (e *Engine) WriteDiagnostics(ctx context.Context, ownerID string) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 	defer cancel()
-	query := filters.NewArgs(filters.Arg("label", labelOwnerID+"="+ownerID))
-	containers, err := e.client.ContainerList(ctx, container.ListOptions{All: true, Filters: query})
+	query := client.Filters{}.Add("label", labelOwnerID+"="+ownerID)
+	containers, err := e.client.ContainerList(ctx, client.ContainerListOptions{All: true, Filters: query})
 	if err != nil {
 		_, _ = fmt.Fprintf(e.stderr, "[DEBUG] [container] Dev Container diagnostics unavailable: %v\n", err)
 		return
 	}
 	remaining := 64 * 1024
-	for _, item := range containers {
-		inspect, err := e.client.ContainerInspect(ctx, item.ID)
+	for _, item := range containers.Items {
+		inspectResult, err := e.client.ContainerInspect(ctx, item.ID, client.ContainerInspectOptions{})
+		inspect := inspectResult.Container
 		if err != nil || inspect.State == nil {
 			_, _ = fmt.Fprintf(e.stderr, "[DEBUG] [container] container=%s state unavailable: %v\n", item.ID, err)
 			continue
@@ -45,7 +45,7 @@ func (e *Engine) WriteDiagnostics(ctx context.Context, ownerID string) {
 			Error      string `json:"error"`
 			StartedAt  string `json:"startedAt"`
 			FinishedAt string `json:"finishedAt"`
-		}{ID: item.ID, Status: inspect.State.Status, Running: inspect.State.Running, OOMKilled: inspect.State.OOMKilled, ExitCode: inspect.State.ExitCode, Error: inspect.State.Error, StartedAt: inspect.State.StartedAt, FinishedAt: inspect.State.FinishedAt})
+		}{ID: item.ID, Status: string(inspect.State.Status), Running: inspect.State.Running, OOMKilled: inspect.State.OOMKilled, ExitCode: inspect.State.ExitCode, Error: inspect.State.Error, StartedAt: inspect.State.StartedAt, FinishedAt: inspect.State.FinishedAt})
 		if err == nil {
 			_, _ = fmt.Fprintf(e.stderr, "[DEBUG] [container] Dev Container %s\n", data)
 		}
@@ -55,7 +55,7 @@ func (e *Engine) WriteDiagnostics(ctx context.Context, ownerID string) {
 		if remaining == 0 {
 			continue
 		}
-		logs, err := e.client.ContainerLogs(ctx, item.ID, container.LogsOptions{ShowStdout: true, ShowStderr: true, Tail: "200"})
+		logs, err := e.client.ContainerLogs(ctx, item.ID, client.ContainerLogsOptions{ShowStdout: true, ShowStderr: true, Tail: "200"})
 		if err != nil {
 			_, _ = fmt.Fprintf(e.stderr, "[DEBUG] [container] container=%s logs unavailable: %v\n", item.ID, err)
 			continue

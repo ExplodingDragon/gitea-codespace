@@ -18,9 +18,9 @@ import (
 
 	"gitea.dev/codespace/devcontainer"
 	containerdocker "gitea.dev/codespace/devcontainer/docker"
-	"github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/api/types/mount"
-	volumemounts "github.com/docker/docker/volume/mounts"
+	"github.com/compose-spec/compose-go/v2/format"
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/mount"
 )
 
 const defaultContainerShmSize = 64 * 1024 * 1024
@@ -34,13 +34,12 @@ func usbIPContainerMutator(configuration USBIPContainerConfiguration) containerd
 		for _, item := range host.Mounts {
 			targets[path.Clean(item.Target)] = struct{}{}
 		}
-		parser := volumemounts.NewParser()
 		for _, item := range host.Binds {
-			parsed, err := parser.ParseMountRaw(item, host.VolumeDriver)
+			parsed, err := format.ParseVolume(item)
 			if err != nil {
 				return fmt.Errorf("parse Dev Container bind mount: %w", err)
 			}
-			targets[path.Clean(parsed.Destination)] = struct{}{}
+			targets[path.Clean(parsed.Target)] = struct{}{}
 		}
 		for target := range host.Tmpfs {
 			targets[path.Clean(target)] = struct{}{}

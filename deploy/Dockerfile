@@ -1,4 +1,4 @@
-FROM docker:28.5.1-dind
+FROM docker:29.10.1-dind
 
 RUN apk add --no-cache \
     bash \

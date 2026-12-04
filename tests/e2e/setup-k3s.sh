@@ -2,14 +2,14 @@
 
 set -euo pipefail
 
-K3S_VERSION=v1.36.5+k3s1
+K3S_VERSION=v1.36.7+k3s1
 K3S_INSTALL_COMMIT=3461a87f36257bee62fafc980e43ef8b23514145
 source "$(dirname "${BASH_SOURCE[0]}")/kata-kernel.version"
 KATA_USBIP_RUNTIME_CLASS=kata-qemu-usbip-runtime-rs
 KATA_USBIP_KERNEL_PATH=/opt/kata/share/kernels/codespace-usbip-vmlinuz
 RAWFILE_VERSION=0.15.3
-SYSBOX_VERSION=0.7.1
-SYSBOX_SHA256=9d6d5484f980d0a17f86c492c1262015c2afb66280bdb97215b79fde6a0261c5
+SYSBOX_VERSION=0.7.2
+SYSBOX_SHA256=50cde0e1124c2f028792ca66ab6b3949730ec38768dca1ef93d669802275ddd9
 
 runtime=${1:-}
 if [[ $runtime != kata && $runtime != sysbox && $runtime != native ]]; then

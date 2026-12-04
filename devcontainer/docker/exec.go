@@ -21,8 +21,8 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/pkg/stdcopy"
+	"github.com/moby/moby/api/pkg/stdcopy"
+	"github.com/moby/moby/client"
 	"golang.org/x/sync/errgroup"
 
 	"gitea.dev/codespace/devcontainer"
@@ -182,13 +182,13 @@ func (e *Engine) Run(ctx context.Context, containerID, user, workdir string, com
 // RunDetached starts a long-running command without attaching its streams to
 // the lifecycle operation that launched it.
 func (e *Engine) RunDetached(ctx context.Context, containerID, user, workdir string, command []string, environment map[string]string) error {
-	created, err := e.client.ContainerExecCreate(ctx, containerID, container.ExecOptions{
+	created, err := e.client.ExecCreate(ctx, containerID, client.ExecCreateOptions{
 		User: user, WorkingDir: workdir, Cmd: command, Env: devcontainer.EnvironmentList(environment),
 	})
 	if err != nil {
 		return fmt.Errorf("create detached container exec: %w", err)
 	}
-	if err := e.client.ContainerExecStart(ctx, created.ID, container.ExecStartOptions{Detach: true}); err != nil {
+	if _, err := e.client.ExecStart(ctx, created.ID, client.ExecStartOptions{Detach: true}); err != nil {
 		return fmt.Errorf("start detached container exec: %w", err)
 	}
 	return nil
@@ -219,7 +219,7 @@ func (o *execOutput) Write(data []byte) (int, error) {
 }
 
 func (e *Engine) exec(ctx context.Context, containerID, user, workdir string, command []string, environment map[string]string, stdin io.Reader, streamStdout, streamStderr io.Writer, capture bool) ([]byte, []byte, error) {
-	created, err := e.client.ContainerExecCreate(ctx, containerID, container.ExecOptions{
+	created, err := e.client.ExecCreate(ctx, containerID, client.ExecCreateOptions{
 		User:         user,
 		WorkingDir:   workdir,
 		Cmd:          command,
@@ -231,7 +231,7 @@ func (e *Engine) exec(ctx context.Context, containerID, user, workdir string, co
 	if err != nil {
 		return nil, nil, fmt.Errorf("create container exec: %w", err)
 	}
-	attached, err := e.client.ContainerExecAttach(ctx, created.ID, container.ExecAttachOptions{})
+	attached, err := e.client.ExecAttach(ctx, created.ID, client.ExecAttachOptions{})
 	if err != nil {
 		return nil, nil, fmt.Errorf("attach container exec: %w", err)
 	}
@@ -264,7 +264,7 @@ func (e *Engine) exec(ctx context.Context, containerID, user, workdir string, co
 			return stdout.buffer.Bytes(), stderr.buffer.Bytes(), fmt.Errorf("terminate container stderr log line: %w", err)
 		}
 	}
-	result, err := e.client.ContainerExecInspect(ctx, created.ID)
+	result, err := e.client.ExecInspect(ctx, created.ID, client.ExecInspectOptions{})
 	if err != nil {
 		return stdout.buffer.Bytes(), stderr.buffer.Bytes(), fmt.Errorf("inspect container exec: %w", err)
 	}
@@ -287,7 +287,7 @@ func (e *Engine) CopyContent(ctx context.Context, containerID, target string, mo
 	if err := archive.Close(); err != nil {
 		return fmt.Errorf("archive runtime helper: %w", err)
 	}
-	if err := e.client.CopyToContainer(ctx, containerID, filepath.Dir(target), &buffer, container.CopyToContainerOptions{}); err != nil {
+	if _, err := e.client.CopyToContainer(ctx, containerID, client.CopyToContainerOptions{DestinationPath: filepath.Dir(target), Content: &buffer}); err != nil {
 		return fmt.Errorf("install runtime helper in Dev Container: %w", err)
 	}
 	return nil

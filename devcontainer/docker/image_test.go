@@ -19,7 +19,7 @@ import (
 
 	"github.com/docker/cli/cli/command"
 	"github.com/docker/cli/cli/flags"
-	"github.com/docker/docker/client"
+	"github.com/moby/moby/client"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/stretchr/testify/require"
 
@@ -88,7 +88,7 @@ func TestResolveAndPullImage(t *testing.T) {
 					}
 					return response, nil
 				})
-				apiClient, err := client.NewClientWithOpts(client.WithVersion("1.51"), client.WithHTTPClient(&http.Client{Transport: transport}))
+				apiClient, err := client.New(client.WithAPIVersion("1.51"), client.WithHTTPClient(&http.Client{Transport: transport}))
 				require.NoError(t, err)
 				defer apiClient.Close()
 				cli, err := command.NewDockerCli(command.WithAPIClient(apiClient))
@@ -194,7 +194,7 @@ func TestResolveDigestImage(t *testing.T) {
 				}
 				return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
 			})
-			apiClient, err := client.NewClientWithOpts(client.WithVersion("1.51"), client.WithHTTPClient(&http.Client{Transport: transport}))
+			apiClient, err := client.New(client.WithAPIVersion("1.51"), client.WithHTTPClient(&http.Client{Transport: transport}))
 			require.NoError(t, err)
 			defer apiClient.Close()
 			cli, err := command.NewDockerCli(command.WithAPIClient(apiClient))
@@ -259,7 +259,7 @@ func TestPrepareImage(t *testing.T) {
 		}}}`)
 			}))
 			defer server.Close()
-			apiClient, err := client.NewClientWithOpts(client.WithHost(server.URL), client.WithVersion("1.51"))
+			apiClient, err := client.New(client.WithHost(server.URL), client.WithAPIVersion("1.51"))
 			require.NoError(t, err)
 			defer apiClient.Close()
 			compose := &recordingBuildCompose{}
@@ -309,7 +309,7 @@ func TestInspectImageSelectsDockerServerPlatform(t *testing.T) {
 		_, _ = response.Write([]byte(`{"Id":"sha256:child","Os":"linux","Architecture":"amd64","Config":{"Env":["PATH=/usr/bin"]}}`))
 	}))
 	defer server.Close()
-	apiClient, err := client.NewClientWithOpts(client.WithHost(server.URL), client.WithVersion("1.51"))
+	apiClient, err := client.New(client.WithHost(server.URL), client.WithAPIVersion("1.51"))
 	if err != nil {
 		t.Fatalf("create Docker client: %v", err)
 	}

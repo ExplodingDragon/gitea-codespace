@@ -9,6 +9,8 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/moby/moby/client"
+
 	dockerunits "github.com/docker/go-units"
 	"golang.org/x/sys/unix"
 
@@ -97,11 +99,11 @@ func (e *Engine) resolveGPURequest(ctx context.Context, requirement []byte, plat
 	if platformProvidesGPU {
 		return false, nil
 	}
-	info, err := e.client.Info(ctx)
+	info, err := e.client.Info(ctx, client.InfoOptions{})
 	if err != nil {
 		return false, fmt.Errorf("inspect Docker GPU runtime: %w", err)
 	}
-	_, available := info.Runtimes["nvidia"]
+	_, available := info.Info.Runtimes["nvidia"]
 	if !available && value != `"optional"` {
 		return false, fmt.Errorf("dev container requires a GPU but the Docker nvidia runtime is unavailable")
 	}

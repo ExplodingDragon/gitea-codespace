@@ -245,13 +245,13 @@ function remove(site: Resource<Site>) {
     <div class="form-grid">
       <NFormItem :label="t('site.displayName')">
         <NInput
-          v-model:value="form.displayName"
+          v-model:value="form!.displayName"
           required
         />
       </NFormItem>
       <NFormItem :label="t('site.url')">
         <NInput
-          v-model:value="form.url"
+          v-model:value="form!.url"
           placeholder="https://gitea.example.com"
           required
         />
@@ -262,7 +262,7 @@ function remove(site: Resource<Site>) {
         :feedback="siteUsesHTTPS ? t('site.caBundleHelp') : t('site.caBundleHTTPS')"
       >
         <NInput
-          v-model:value="form.caBundle"
+          v-model:value="form!.caBundle"
           type="textarea"
           :autosize="{minRows: 5, maxRows: 14}"
           :disabled="!siteUsesHTTPS"
@@ -289,7 +289,7 @@ function remove(site: Resource<Site>) {
       <NFormItem :label="t('site.templates')">
         <NSelect
           multiple
-          :value="form.templates.map((item) => item.uid)"
+          :value="form!.templates.map((item) => item.uid)"
           :options="
             environments.map((item) => ({
               label: item.spec.description ? `${item.name} — ${item.spec.description}` : item.name,
@@ -308,7 +308,7 @@ function remove(site: Resource<Site>) {
       </NFormItem>
       <NFormItem :label="t('site.gateway')">
         <NSelect
-          :value="form.gateway.uid || null"
+          :value="form!.gateway.uid || null"
           :options="
             components
               .filter((item) => item.spec.role === 'gateway')
@@ -328,7 +328,7 @@ function remove(site: Resource<Site>) {
       >
         <NSelect
           multiple
-          :value="form.caches.map((item) => item.uid)"
+          :value="form!.caches.map((item) => item.uid)"
           :options="
             components
               .filter((item) => item.spec.role === 'cache')
@@ -350,20 +350,20 @@ function remove(site: Resource<Site>) {
         :feedback="t('site.lifecycleHelp')"
       >
         <div class="checkboxes">
-          <NCheckbox v-model:checked="form.enabled">{{ t('site.enabled') }}</NCheckbox>
-          <NCheckbox v-model:checked="form.acceptCreates">{{ t('site.acceptCreates') }}</NCheckbox>
+          <NCheckbox v-model:checked="form!.enabled">{{ t('site.enabled') }}</NCheckbox>
+          <NCheckbox v-model:checked="form!.acceptCreates">{{ t('site.acceptCreates') }}</NCheckbox>
         </div>
       </NFormItem>
       <NFormItem :label="t('site.startups')">
         <NInputNumber
-          v-model:value="form.startupConcurrency"
+          v-model:value="form!.startupConcurrency"
           :min="1"
           :max="64"
         />
       </NFormItem>
       <NFormItem :label="t('site.cleanups')">
         <NInputNumber
-          v-model:value="form.cleanupConcurrency"
+          v-model:value="form!.cleanupConcurrency"
           :min="1"
           :max="64"
         />
@@ -403,7 +403,7 @@ function remove(site: Resource<Site>) {
         </div>
       </NFormItem>
     </div>
-    <SiteNetworkFields v-model="form.network" />
+    <SiteNetworkFields v-model="form!.network" />
     <div class="form-actions">
       <NButton
         :disabled="saving"

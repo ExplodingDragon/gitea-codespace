@@ -16,7 +16,7 @@ import (
 	"time"
 
 	"gitea.dev/codespace/internal/cgroup"
-	"github.com/docker/docker/client"
+	"github.com/moby/moby/client"
 	"golang.org/x/sys/unix"
 )
 
@@ -140,7 +140,7 @@ func StartDocker(ctx context.Context, directory, cdiSpecDirectory, isolation str
 	}
 	daemon := &DockerDaemon{command: command, done: make(chan struct{})}
 	go func() { daemon.err = command.Wait(); close(daemon.done) }()
-	docker, err := client.NewClientWithOpts(client.WithHost(DockerHost), client.WithAPIVersionNegotiation())
+	docker, err := client.New(client.WithHost(DockerHost))
 	if err != nil {
 		_ = daemon.Close()
 		return nil, err
@@ -148,7 +148,7 @@ func StartDocker(ctx context.Context, directory, cdiSpecDirectory, isolation str
 	defer func() { _ = docker.Close() }()
 	for {
 		pingCtx, pingCancel := context.WithTimeout(readyCtx, time.Second)
-		_, err := docker.Ping(pingCtx)
+		_, err := docker.Ping(pingCtx, client.PingOptions{})
 		pingCancel()
 		if err == nil {
 			return daemon, nil

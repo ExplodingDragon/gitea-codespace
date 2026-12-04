@@ -8,8 +8,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/client"
+	"github.com/moby/moby/client"
 	"github.com/stretchr/testify/require"
 )
 
@@ -18,9 +17,9 @@ type startAPIClient struct {
 	started []string
 }
 
-func (c *startAPIClient) ContainerStart(_ context.Context, id string, _ container.StartOptions) error {
+func (c *startAPIClient) ContainerStart(_ context.Context, id string, _ client.ContainerStartOptions) (client.ContainerStartResult, error) {
 	c.started = append(c.started, id)
-	return nil
+	return client.ContainerStartResult{}, nil
 }
 
 func TestContainerStartPreparesFilesBeforeStartingProcess(t *testing.T) {
@@ -38,7 +37,9 @@ func TestContainerStartPreparesFilesBeforeStartingProcess(t *testing.T) {
 	wrapped := &startingAPIClient{APIClient: api, engine: engine}
 	// Docker CLI and Compose decorate this same client for container creation.
 	decorated := &mutatingAPIClient{APIClient: wrapped}
-	require.NoError(t, decorated.ContainerStart(t.Context(), "primary", container.StartOptions{}))
-	require.ErrorIs(t, decorated.ContainerStart(t.Context(), "failed", container.StartOptions{}), preparationErr)
+	_, err := decorated.ContainerStart(t.Context(), "primary", client.ContainerStartOptions{})
+	require.NoError(t, err)
+	_, err = decorated.ContainerStart(t.Context(), "failed", client.ContainerStartOptions{})
+	require.ErrorIs(t, err, preparationErr)
 	require.Equal(t, []string{"primary"}, api.started)
 }

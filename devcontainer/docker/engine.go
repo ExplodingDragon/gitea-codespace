@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net/netip"
 	"path"
 	"path/filepath"
 	"slices"
@@ -22,17 +23,17 @@ import (
 
 	cerrdefs "github.com/containerd/errdefs"
 	"github.com/docker/cli/cli/command"
-	containercommand "github.com/docker/cli/cli/command/container"
+	"github.com/docker/cli/cli/command/commands"
 	"github.com/docker/cli/cli/flags"
-	"github.com/docker/compose/v2/pkg/api"
-	compose "github.com/docker/compose/v2/pkg/compose"
-	"github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/api/types/filters"
-	"github.com/docker/docker/api/types/mount"
-	"github.com/docker/docker/api/types/network"
-	"github.com/docker/docker/client"
+	"github.com/docker/compose/v5/pkg/api"
+	compose "github.com/docker/compose/v5/pkg/compose"
 	"github.com/docker/go-connections/nat"
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/mount"
+	"github.com/moby/moby/api/types/network"
+	"github.com/moby/moby/client"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
+	"github.com/spf13/cobra"
 
 	"gitea.dev/codespace/devcontainer"
 	"gitea.dev/codespace/internal/cgroup"
@@ -140,7 +141,7 @@ func appendUniqueCapabilities(base []string, additions ...[]string) []string {
 }
 
 // New connects an Engine to the Docker endpoint selected by the standard Docker client configuration.
-func New(ctx context.Context, stdout, stderr io.Writer) (*Engine, error) {
+func New(ctx context.Context, stdout, stderr io.Writer) (_ *Engine, returnErr error) {
 	if stdout == nil {
 		stdout = io.Discard
 	}
@@ -160,7 +161,12 @@ func New(ctx context.Context, stdout, stderr io.Writer) (*Engine, error) {
 		return nil, fmt.Errorf("initialize Docker client: %w", err)
 	}
 	dockerClient := cli.Client()
-	version, err := dockerClient.ServerVersion(ctx)
+	defer func() {
+		if returnErr != nil {
+			_ = dockerClient.Close()
+		}
+	}()
+	version, err := dockerClient.ServerVersion(ctx, client.ServerVersionOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("inspect Docker server: %w", err)
 	}
@@ -175,10 +181,12 @@ func New(ctx context.Context, stdout, stderr io.Writer) (*Engine, error) {
 	}
 	engine.client = &startingAPIClient{APIClient: dockerClient, engine: engine}
 	if err := command.WithAPIClient(engine.client)(cli); err != nil {
-		_ = dockerClient.Close()
 		return nil, err
 	}
-	engine.compose = compose.NewComposeService(cli, compose.WithPrompt(func(string, bool) (bool, error) { return true, nil }))
+	engine.compose, err = compose.NewComposeService(cli, compose.WithPrompt(func(string, bool) (bool, error) { return true, nil }))
+	if err != nil {
+		return nil, fmt.Errorf("create Compose service: %w", err)
+	}
 	return engine, nil
 }
 
@@ -187,10 +195,10 @@ type startingAPIClient struct {
 	engine *Engine
 }
 
-func (c *startingAPIClient) ContainerStart(ctx context.Context, id string, options container.StartOptions) error {
+func (c *startingAPIClient) ContainerStart(ctx context.Context, id string, options client.ContainerStartOptions) (client.ContainerStartResult, error) {
 	if prepare := c.engine.BeforeContainerStart; prepare != nil {
 		if err := prepare(ctx, c.APIClient, id); err != nil {
-			return fmt.Errorf("prepare container %s before start: %w", id, err)
+			return client.ContainerStartResult{}, fmt.Errorf("prepare container %s before start: %w", id, err)
 		}
 	}
 	return c.APIClient.ContainerStart(ctx, id, options)
@@ -204,10 +212,11 @@ func (e *Engine) Close() error {
 // ContainerProcess returns the live process and IPC mode needed by
 // platform-owned namespace preparation.
 func (e *Engine) ContainerProcess(ctx context.Context, containerID string) (int, string, error) {
-	inspect, err := e.client.ContainerInspect(ctx, containerID)
+	inspectResult, err := e.client.ContainerInspect(ctx, containerID, client.ContainerInspectOptions{})
 	if err != nil {
 		return 0, "", err
 	}
+	inspect := inspectResult.Container
 	if inspect.State == nil || inspect.State.Pid <= 0 || inspect.HostConfig == nil {
 		return 0, "", fmt.Errorf("dev container process is not running")
 	}
@@ -444,14 +453,6 @@ func (e *Engine) createContainer(ctx context.Context, resolved *devcontainer.Res
 	if err != nil {
 		return "", nil, err
 	}
-	publishSpecs, err := appPortPublishSpecs(resolved.AppPort)
-	if err != nil {
-		return "", nil, err
-	}
-	exposedPorts, portBindings, err := nat.ParsePortSpecs(publishSpecs)
-	if err != nil {
-		return "", nil, fmt.Errorf("appPort: %w", err)
-	}
 	useGPU, err := e.resolveGPURequest(ctx, resolved.HostRequirements.GPU, platformDevices.ProvidesGPU)
 	if err != nil {
 		return "", nil, err
@@ -489,38 +490,77 @@ func (e *Engine) createContainer(ctx context.Context, resolved *devcontainer.Res
 		config.Cmd = append([]string{"-c", containerStartupScript(resolved.FeatureEntrypoints), "-"}, arguments...)
 	}
 	hostConfig := &container.HostConfig{
-		Mounts:       mounts,
-		Privileged:   resolved.Privileged,
-		CapAdd:       appendUniqueCapabilities(resolved.CapAdd, platformDevices.Capabilities),
-		SecurityOpt:  slices.Clone(resolved.SecurityOpt),
-		Init:         &resolved.Init,
-		PortBindings: portBindings,
+		Mounts:      mounts,
+		Privileged:  resolved.Privileged,
+		CapAdd:      appendUniqueCapabilities(resolved.CapAdd, platformDevices.Capabilities),
+		SecurityOpt: slices.Clone(resolved.SecurityOpt),
+		Init:        &resolved.Init,
 	}
 	if len(platformDevices.CDI) > 0 {
 		hostConfig.DeviceRequests = append(hostConfig.DeviceRequests, container.DeviceRequest{Driver: "cdi", DeviceIDs: slices.Clone(platformDevices.CDI)})
 	}
-	config.ExposedPorts = exposedPorts
 	if useGPU {
 		hostConfig.DeviceRequests = append(hostConfig.DeviceRequests, container.DeviceRequest{Count: -1, Capabilities: [][]string{{"gpu"}}})
 	}
-	if len(resolved.RunArgs) > 0 {
-		containerID, err := e.createContainerWithRunArgs(ctx, resolved, config, hostConfig, publishSpecs, mutate)
-		return containerID, featureDigests, err
-	}
-	if mutate != nil {
-		if err := mutate(config, hostConfig); err != nil {
-			return "", nil, err
+	publishSpecs := make([]string, 0, len(resolved.AppPort))
+	for _, port := range resolved.AppPort {
+		if port.Numeric || port.Number != 0 {
+			if port.Number != 0 {
+				value := strconv.Itoa(int(port.Number))
+				publishSpecs = append(publishSpecs, "127.0.0.1:"+value+":"+value)
+			}
+		} else if value := strings.TrimSpace(port.Address); value != "" {
+			publishSpecs = append(publishSpecs, value)
 		}
 	}
 	_, _ = fmt.Fprintln(e.stdout, "[INFO] [container] Creating and starting Dev Container")
-	response, err := e.client.ContainerCreate(ctx, config, hostConfig, &network.NetworkingConfig{}, nil, "devcontainer-"+resolved.DevContainerID)
-	if err != nil {
-		return "", nil, fmt.Errorf("create Dev Container: %w", err)
+	var containerID string
+	if len(resolved.RunArgs) > 0 {
+		containerID, err = e.createContainerWithRunArgs(ctx, resolved, config, hostConfig, publishSpecs, mutate)
+		if err != nil {
+			return "", nil, err
+		}
+	} else {
+		_, portBindings, err := nat.ParsePortSpecs(publishSpecs)
+		if err != nil {
+			return "", nil, fmt.Errorf("appPort: %w", err)
+		}
+		config.ExposedPorts = make(network.PortSet, len(portBindings))
+		hostConfig.PortBindings = make(network.PortMap, len(portBindings))
+		for port, bindings := range portBindings {
+			parsed, err := network.ParsePort(string(port))
+			if err != nil {
+				return "", nil, fmt.Errorf("appPort: %w", err)
+			}
+			config.ExposedPorts[parsed] = struct{}{}
+			for _, binding := range bindings {
+				var hostIP netip.Addr
+				if binding.HostIP != "" {
+					hostIP, err = netip.ParseAddr(binding.HostIP)
+					if err != nil {
+						return "", nil, fmt.Errorf("appPort host IP: %w", err)
+					}
+				}
+				hostConfig.PortBindings[parsed] = append(hostConfig.PortBindings[parsed], network.PortBinding{HostIP: hostIP, HostPort: binding.HostPort})
+			}
+		}
+		if mutate != nil {
+			if err := mutate(config, hostConfig); err != nil {
+				return "", nil, err
+			}
+		}
+		response, err := e.client.ContainerCreate(ctx, client.ContainerCreateOptions{
+			Config: config, HostConfig: hostConfig, Name: "devcontainer-" + resolved.DevContainerID,
+		})
+		if err != nil {
+			return "", nil, fmt.Errorf("create Dev Container: %w", err)
+		}
+		containerID = response.ID
 	}
-	if err := e.client.ContainerStart(ctx, response.ID, container.StartOptions{}); err != nil {
+	if _, err := e.client.ContainerStart(ctx, containerID, client.ContainerStartOptions{}); err != nil {
 		return "", nil, fmt.Errorf("start Dev Container: %w", err)
 	}
-	return response.ID, featureDigests, nil
+	return containerID, featureDigests, nil
 }
 
 func platformGPUArgs(arguments []string) ([]string, error) {
@@ -546,7 +586,6 @@ func platformGPUArgs(arguments []string) ([]string, error) {
 }
 
 func (e *Engine) createContainerWithRunArgs(ctx context.Context, resolved *devcontainer.ResolvedConfiguration, config *container.Config, hostConfig *container.HostConfig, publishSpecs []string, mutate MutateContainerCreateFunc) (string, error) {
-	_, _ = fmt.Fprintln(e.stdout, "[INFO] [container] Creating and starting Dev Container with runArgs")
 	arguments, err := dockerCreateArguments(resolved, config, hostConfig, publishSpecs)
 	if err != nil {
 		return "", err
@@ -569,9 +608,9 @@ func (e *Engine) createContainerWithRunArgs(ctx context.Context, resolved *devco
 	if err := cli.Initialize(flags.NewClientOptions(), command.WithAPIClient(apiClient)); err != nil {
 		return "", fmt.Errorf("initialize Docker command client: %w", err)
 	}
-	//lint:ignore SA1019 The Docker CLI parser is required to preserve docker create semantics for devcontainer runArgs.
-	createCommand := containercommand.NewCreateCommand(cli)
-	createCommand.SetArgs(arguments)
+	createCommand := &cobra.Command{Use: "docker"}
+	commands.AddCommands(createCommand, cli)
+	createCommand.SetArgs(append([]string{"container", "create"}, arguments...))
 	createCommand.SetContext(ctx)
 	createCommand.SilenceUsage = true
 	createCommand.SilenceErrors = true
@@ -581,9 +620,6 @@ func (e *Engine) createContainerWithRunArgs(ctx context.Context, resolved *devco
 	containerID := strings.TrimSpace(output.String())
 	if containerID == "" {
 		return "", errors.New("create Dev Container with runArgs returned no container ID")
-	}
-	if err := e.client.ContainerStart(ctx, containerID, container.StartOptions{}); err != nil {
-		return "", fmt.Errorf("start Dev Container: %w", err)
 	}
 	return containerID, nil
 }
@@ -597,11 +633,11 @@ type mutatingAPIClient struct {
 // close the shared API client after one container create.
 func (*mutatingAPIClient) Close() error { return nil }
 
-func (c *mutatingAPIClient) ContainerCreate(ctx context.Context, config *container.Config, hostConfig *container.HostConfig, networkingConfig *network.NetworkingConfig, platform *ocispec.Platform, name string) (container.CreateResponse, error) {
-	if err := c.mutate(config, hostConfig); err != nil {
-		return container.CreateResponse{}, err
+func (c *mutatingAPIClient) ContainerCreate(ctx context.Context, options client.ContainerCreateOptions) (client.ContainerCreateResult, error) {
+	if err := c.mutate(options.Config, options.HostConfig); err != nil {
+		return client.ContainerCreateResult{}, err
 	}
-	return c.APIClient.ContainerCreate(ctx, config, hostConfig, networkingConfig, platform, name)
+	return c.APIClient.ContainerCreate(ctx, options)
 }
 
 func dockerCreateArguments(resolved *devcontainer.ResolvedConfiguration, config *container.Config, hostConfig *container.HostConfig, publishSpecs []string) ([]string, error) {
@@ -740,40 +776,17 @@ func (e *Engine) cleanupIncompleteCreate(ctx context.Context, ownerID, composePr
 	if composeProject != "" {
 		result = errors.Join(result, e.downComposeProject(ctx, composeProject))
 	}
-	query := filters.NewArgs(filters.Arg("label", labelOwnerID+"="+ownerID))
-	containers, err := e.client.ContainerList(ctx, container.ListOptions{All: true, Filters: query})
+	query := client.Filters{}.Add("label", labelOwnerID+"="+ownerID)
+	containers, err := e.client.ContainerList(ctx, client.ContainerListOptions{All: true, Filters: query})
 	if err != nil {
 		return errors.Join(result, err)
 	}
-	for _, item := range containers {
-		if err := e.client.ContainerRemove(ctx, item.ID, container.RemoveOptions{Force: true}); err != nil && !cerrdefs.IsNotFound(err) {
+	for _, item := range containers.Items {
+		if _, err := e.client.ContainerRemove(ctx, item.ID, client.ContainerRemoveOptions{Force: true}); err != nil && !cerrdefs.IsNotFound(err) {
 			result = errors.Join(result, err)
 		}
 	}
 	return result
-}
-
-func appPortPublishSpecs(ports devcontainer.AppPortList) ([]string, error) {
-	result := make([]string, 0, len(ports))
-	for _, port := range ports {
-		if port.Numeric || port.Number != 0 {
-			if port.Number == 0 {
-				continue
-			}
-			value := strconv.Itoa(int(port.Number))
-			result = append(result, "127.0.0.1:"+value+":"+value)
-			continue
-		}
-		value := strings.TrimSpace(port.Address)
-		if value == "" {
-			continue
-		}
-		result = append(result, value)
-	}
-	if _, _, err := nat.ParsePortSpecs(result); err != nil {
-		return nil, fmt.Errorf("parse Docker port publish specs: %w", err)
-	}
-	return result, nil
 }
 
 func containerStartupScript(entrypoints []string) string {

@@ -19,10 +19,11 @@ import (
 	"time"
 
 	composetypes "github.com/compose-spec/compose-go/v2/types"
-	composeapi "github.com/docker/compose/v2/pkg/api"
-	"github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/client"
-	"github.com/docker/docker/pkg/stdcopy"
+	composeapi "github.com/docker/compose/v5/pkg/api"
+	"github.com/moby/moby/api/pkg/stdcopy"
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/client"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"gitea.dev/codespace/devcontainer"
@@ -35,7 +36,7 @@ type creationCleanupClient struct {
 	removeCall int
 }
 
-func (c *creationCleanupClient) ContainerRemove(ctx context.Context, id string, options container.RemoveOptions) error {
+func (c *creationCleanupClient) ContainerRemove(ctx context.Context, id string, options client.ContainerRemoveOptions) (client.ContainerRemoveResult, error) {
 	c.removeCall++
 	require.NoError(c.t, ctx.Err())
 	deadline, ok := ctx.Deadline()
@@ -43,7 +44,7 @@ func (c *creationCleanupClient) ContainerRemove(ctx context.Context, id string, 
 	require.Positive(c.t, time.Until(deadline))
 	require.LessOrEqual(c.t, time.Until(deadline), time.Minute)
 	if c.removeErr != nil {
-		return c.removeErr
+		return client.ContainerRemoveResult{}, c.removeErr
 	}
 	return c.APIClient.ContainerRemove(ctx, id, options)
 }
@@ -59,7 +60,7 @@ type creationCompose struct {
 
 func (c *creationCompose) Up(ctx context.Context, project *composetypes.Project, _ composeapi.UpOptions) error {
 	c.project = project
-	_, err := c.client.ContainerCreate(ctx, &container.Config{Labels: project.Services["workspace"].Labels}, nil, nil, nil, "workspace")
+	_, err := c.client.ContainerCreate(ctx, client.ContainerCreateOptions{Config: &container.Config{Image: project.Services["workspace"].Image, Labels: project.Services["workspace"].Labels}, Name: "workspace"})
 	return errors.Join(err, c.upErr)
 }
 
@@ -72,7 +73,8 @@ func (c *creationCompose) Down(ctx context.Context, _ string, options composeapi
 	if options.Volumes {
 		return errors.New("creation cleanup must preserve volumes")
 	}
-	return c.client.ContainerRemove(ctx, "container", container.RemoveOptions{Force: true})
+	_, err := c.client.ContainerRemove(ctx, "container", client.ContainerRemoveOptions{Force: true})
+	return err
 }
 
 func TestCreateResourceCleanup(t *testing.T) {
@@ -101,6 +103,9 @@ func TestCreateResourceCleanup(t *testing.T) {
 				require.NoError(t, os.WriteFile(filepath.Join(workspace, "compose.yaml"), []byte(composeFile), 0o600))
 			} else if scenario == "runArgs" {
 				configuration["runArgs"] = []string{"--hostname", "workspace"}
+			}
+			if scenario == "success" || scenario == "runArgs" {
+				configuration["appPort"] = []any{8000, "127.0.0.1:9000:90", "[::1]:9001:90"}
 			}
 			data, err := json.Marshal(configuration)
 			require.NoError(t, err)
@@ -134,6 +139,19 @@ func TestCreateResourceCleanup(t *testing.T) {
 				case strings.Contains(r.URL.Path, "/images/") && strings.HasSuffix(r.URL.Path, "/json"):
 					_, _ = io.WriteString(w, `{"Id":"image","Os":"linux","Architecture":"amd64","Config":{"User":"root","Labels":{"devcontainer.metadata":"{\"containerUser\":\"image-user\"}"}}}`)
 				case strings.HasSuffix(r.URL.Path, "/containers/create"):
+					if scenario == "success" || scenario == "runArgs" {
+						var request struct {
+							ExposedPorts json.RawMessage
+							HostConfig   struct{ PortBindings json.RawMessage }
+						}
+						if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+							t.Error(err)
+							w.WriteHeader(http.StatusBadRequest)
+							return
+						}
+						assert.JSONEq(t, `{"8000/tcp":{},"90/tcp":{}}`, string(request.ExposedPorts))
+						assert.JSONEq(t, `{"8000/tcp":[{"HostIp":"127.0.0.1","HostPort":"8000"}],"90/tcp":[{"HostIp":"127.0.0.1","HostPort":"9000"},{"HostIp":"::1","HostPort":"9001"}]}`, string(request.HostConfig.PortBindings))
+					}
 					exists = true
 					_, _ = io.WriteString(w, `{"Id":"container"}`)
 				case strings.HasSuffix(r.URL.Path, "/containers/container/start"):
@@ -156,7 +174,7 @@ func TestCreateResourceCleanup(t *testing.T) {
 						_, _ = io.WriteString(w, `{"message":"log driver does not support reading"}`)
 						return
 					}
-					_, _ = io.WriteString(stdcopy.NewStdWriter(w, stdcopy.Stderr), "systemd: Failed to create /init.scope control group\n")
+					_, _ = w.Write(dockerStreamFrame(stdcopy.Stderr, "systemd: Failed to create /init.scope control group\n"))
 				case r.Method == http.MethodDelete && strings.HasSuffix(r.URL.Path, "/containers/container"):
 					exists = false
 					w.WriteHeader(http.StatusNoContent)

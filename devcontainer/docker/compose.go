@@ -19,12 +19,10 @@ import (
 	composetypes "github.com/compose-spec/compose-go/v2/types"
 	"github.com/docker/cli/cli/command"
 	"github.com/docker/cli/cli/flags"
-	"github.com/docker/compose/v2/pkg/api"
-	compose "github.com/docker/compose/v2/pkg/compose"
-	"github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/api/types/filters"
-	"github.com/docker/docker/api/types/network"
-	"github.com/docker/docker/api/types/volume"
+	"github.com/docker/compose/v5/pkg/api"
+	compose "github.com/docker/compose/v5/pkg/compose"
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/client"
 
 	"gitea.dev/codespace/devcontainer"
 )
@@ -204,7 +202,6 @@ func (e *Engine) createCompose(ctx context.Context, resolved *devcontainer.Resol
 			servicePlatformEnvironment = platformEnvironment
 		}
 		for environmentName, value := range mergePlatformEnvironment(relatedEnvironment, servicePlatformEnvironment) {
-			value := value
 			relatedService.Environment[environmentName] = &value
 		}
 		project.Services[name] = relatedService
@@ -262,11 +259,14 @@ func (e *Engine) createCompose(ctx context.Context, resolved *devcontainer.Resol
 		if err := cli.Initialize(flags.NewClientOptions(), command.WithAPIClient(&mutatingAPIClient{APIClient: e.client, mutate: mutatePrimary})); err != nil {
 			return "", nil, nil, nil, fmt.Errorf("initialize platform Docker Compose client: %w", err)
 		}
-		composeService = compose.NewComposeService(cli, compose.WithPrompt(func(string, bool) (bool, error) { return true, nil }))
+		composeService, err = compose.NewComposeService(cli, compose.WithPrompt(func(string, bool) (bool, error) { return true, nil }))
+		if err != nil {
+			return "", nil, nil, nil, fmt.Errorf("create Compose service: %w", err)
+		}
 	}
 	_, _ = fmt.Fprintln(e.stdout, "[INFO] [container] Creating and starting Docker Compose services")
 	if err := composeService.Up(ctx, project, api.UpOptions{
-		Create: api.CreateOptions{Services: services, RemoveOrphans: true, AssumeYes: true},
+		Create: api.CreateOptions{Services: services, RemoveOrphans: true},
 		Start:  api.StartOptions{Project: project, Services: services, Wait: true, WaitTimeout: 2 * time.Minute},
 	}); err != nil {
 		return "", nil, nil, nil, fmt.Errorf("start Docker Compose Dev Container: %w", err)
@@ -356,25 +356,25 @@ func composeProxyEnvironment(services composetypes.Services, platform map[string
 }
 
 func (e *Engine) downComposeProject(ctx context.Context, projectName string) error {
-	query := filters.NewArgs(filters.Arg("label", api.ProjectLabel+"="+projectName))
-	containers, err := e.client.ContainerList(ctx, container.ListOptions{All: true, Filters: query})
+	query := client.Filters{}.Add("label", api.ProjectLabel+"="+projectName)
+	containers, err := e.client.ContainerList(ctx, client.ContainerListOptions{All: true, Filters: query})
 	if err != nil {
 		return err
 	}
-	hasResources := len(containers) > 0
+	hasResources := len(containers.Items) > 0
 	if !hasResources {
-		networks, err := e.client.NetworkList(ctx, network.ListOptions{Filters: query})
+		networks, err := e.client.NetworkList(ctx, client.NetworkListOptions{Filters: query})
 		if err != nil {
 			return err
 		}
-		hasResources = len(networks) > 0
+		hasResources = len(networks.Items) > 0
 	}
 	if !hasResources {
-		volumes, err := e.client.VolumeList(ctx, volume.ListOptions{Filters: query})
+		volumes, err := e.client.VolumeList(ctx, client.VolumeListOptions{Filters: query})
 		if err != nil {
 			return err
 		}
-		hasResources = len(volumes.Volumes) > 0
+		hasResources = len(volumes.Items) > 0
 	}
 	if !hasResources {
 		return nil

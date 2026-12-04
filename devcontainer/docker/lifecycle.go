@@ -12,17 +12,18 @@ import (
 	"time"
 
 	cerrdefs "github.com/containerd/errdefs"
-	"github.com/docker/compose/v2/pkg/api"
-	"github.com/docker/docker/api/types/container"
+	"github.com/docker/compose/v5/pkg/api"
+	"github.com/moby/moby/client"
 
 	"gitea.dev/codespace/devcontainer"
 )
 
 func (e *Engine) initializeContainer(ctx context.Context, environment *devcontainer.State, secrets map[string]string, prepareLifecycle PrepareLifecycleFunc, runLifecycle RunLifecycleFunc, ready ReadyFunc) error {
-	inspect, err := e.client.ContainerInspect(ctx, environment.PrimaryContainerID)
+	inspectResult, err := e.client.ContainerInspect(ctx, environment.PrimaryContainerID, client.ContainerInspectOptions{})
 	if err != nil {
 		return fmt.Errorf("inspect Dev Container: %w", err)
 	}
+	inspect := inspectResult.Container
 	if environment.RemoteUser == "" {
 		environment.RemoteUser = strings.TrimSpace(inspect.Config.User)
 		if environment.RemoteUser == "" {
@@ -105,7 +106,7 @@ func (e *Engine) Start(ctx context.Context, environment *devcontainer.State, hos
 				return nil, fmt.Errorf("inspect Dev Container %s: %w", id, err)
 			}
 			if !running {
-				if err := e.client.ContainerStart(ctx, id, container.StartOptions{}); err != nil {
+				if _, err := e.client.ContainerStart(ctx, id, client.ContainerStartOptions{}); err != nil {
 					return nil, fmt.Errorf("resume Dev Container %s: %w", id, err)
 				}
 			}
@@ -137,10 +138,11 @@ func (e *Engine) Start(ctx context.Context, environment *devcontainer.State, hos
 
 // ContainerRunning reports whether a container currently has a running process.
 func (e *Engine) ContainerRunning(ctx context.Context, containerID string) (bool, error) {
-	inspect, err := e.client.ContainerInspect(ctx, containerID)
+	inspectResult, err := e.client.ContainerInspect(ctx, containerID, client.ContainerInspectOptions{})
 	if err != nil {
 		return false, err
 	}
+	inspect := inspectResult.Container
 	return inspect.State != nil && inspect.State.Running, nil
 }
 
@@ -159,7 +161,7 @@ func (e *Engine) Stop(ctx context.Context, environment *devcontainer.State) (*de
 	}
 	timeoutSeconds := int(timeout.Seconds())
 	for _, id := range environmentContainerIDs(environment) {
-		if err := e.client.ContainerStop(ctx, id, container.StopOptions{Timeout: &timeoutSeconds}); err != nil && !cerrdefs.IsNotFound(err) {
+		if _, err := e.client.ContainerStop(ctx, id, client.ContainerStopOptions{Timeout: &timeoutSeconds}); err != nil && !cerrdefs.IsNotFound(err) {
 			return nil, fmt.Errorf("stop Dev Container %s: %w", id, err)
 		}
 	}
@@ -169,10 +171,11 @@ func (e *Engine) Stop(ctx context.Context, environment *devcontainer.State) (*de
 // Inspect verifies resource identity and requires the primary container to be running.
 func (e *Engine) Inspect(ctx context.Context, environment *devcontainer.State) (*devcontainer.State, error) {
 	for _, id := range environmentContainerIDs(environment) {
-		inspect, err := e.client.ContainerInspect(ctx, id)
+		inspectResult, err := e.client.ContainerInspect(ctx, id, client.ContainerInspectOptions{})
 		if err != nil {
 			return nil, fmt.Errorf("inspect Dev Container %s: %w", id, err)
 		}
+		inspect := inspectResult.Container
 		if id == environment.PrimaryContainerID && !inspect.State.Running {
 			return nil, fmt.Errorf("dev container %s is not running", id)
 		}
@@ -193,7 +196,7 @@ func (e *Engine) Delete(ctx context.Context, environment *devcontainer.State) er
 		if id == "" {
 			continue
 		}
-		if err := e.client.ContainerRemove(ctx, id, container.RemoveOptions{Force: true}); err != nil && !cerrdefs.IsNotFound(err) {
+		if _, err := e.client.ContainerRemove(ctx, id, client.ContainerRemoveOptions{Force: true}); err != nil && !cerrdefs.IsNotFound(err) {
 			result = errors.Join(result, err)
 		}
 	}

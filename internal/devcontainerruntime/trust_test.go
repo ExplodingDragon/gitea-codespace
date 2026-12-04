@@ -18,8 +18,8 @@ import (
 	"gitea.dev/codespace/internal/certificates"
 	"gitea.dev/codespace/internal/identity"
 	cerrdefs "github.com/containerd/errdefs"
-	"github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/client"
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/client"
 	"github.com/stretchr/testify/require"
 )
 
@@ -34,44 +34,44 @@ type trustAPIClient struct {
 	files  map[string]trustFile
 }
 
-func (c *trustAPIClient) ContainerInspect(context.Context, string) (container.InspectResponse, error) {
-	return container.InspectResponse{Mounts: c.mounts}, nil
+func (c *trustAPIClient) ContainerInspect(context.Context, string, client.ContainerInspectOptions) (client.ContainerInspectResult, error) {
+	return client.ContainerInspectResult{Container: container.InspectResponse{Mounts: c.mounts}}, nil
 }
 
-func (c *trustAPIClient) CopyFromContainer(_ context.Context, _, filename string) (io.ReadCloser, container.PathStat, error) {
-	file, exists := c.files[filename]
+func (c *trustAPIClient) CopyFromContainer(_ context.Context, _ string, options client.CopyFromContainerOptions) (client.CopyFromContainerResult, error) {
+	file, exists := c.files[options.SourcePath]
 	if !exists {
-		return nil, container.PathStat{}, cerrdefs.ErrNotFound
+		return client.CopyFromContainerResult{}, cerrdefs.ErrNotFound
 	}
 	var buffer bytes.Buffer
 	writer := tar.NewWriter(&buffer)
 	if err := writer.WriteHeader(&file.header); err != nil {
-		return nil, container.PathStat{}, err
+		return client.CopyFromContainerResult{}, err
 	}
 	if _, err := writer.Write(file.data); err != nil {
-		return nil, container.PathStat{}, err
+		return client.CopyFromContainerResult{}, err
 	}
 	if err := writer.Close(); err != nil {
-		return nil, container.PathStat{}, err
+		return client.CopyFromContainerResult{}, err
 	}
-	return io.NopCloser(&buffer), container.PathStat{}, nil
+	return client.CopyFromContainerResult{Content: io.NopCloser(&buffer)}, nil
 }
 
-func (c *trustAPIClient) CopyToContainer(_ context.Context, _, directory string, content io.Reader, _ container.CopyToContainerOptions) error {
-	reader := tar.NewReader(content)
+func (c *trustAPIClient) CopyToContainer(_ context.Context, _ string, options client.CopyToContainerOptions) (client.CopyToContainerResult, error) {
+	reader := tar.NewReader(options.Content)
 	for {
 		header, err := reader.Next()
 		if err == io.EOF {
-			return nil
+			return client.CopyToContainerResult{}, nil
 		}
 		if err != nil {
-			return err
+			return client.CopyToContainerResult{}, err
 		}
 		data, err := io.ReadAll(reader)
 		if err != nil {
-			return err
+			return client.CopyToContainerResult{}, err
 		}
-		c.files[path.Join(directory, header.Name)] = trustFile{header: *header, data: data}
+		c.files[path.Join(options.DestinationPath, header.Name)] = trustFile{header: *header, data: data}
 	}
 }
 

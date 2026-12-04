@@ -18,8 +18,7 @@ import (
 
 	"gitea.dev/codespace/internal/certificates"
 	cerrdefs "github.com/containerd/errdefs"
-	"github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/client"
+	"github.com/moby/moby/client"
 )
 
 const (
@@ -30,10 +29,11 @@ const (
 // prepareContainerTrust runs against the stopped container, so systemd and
 // image entrypoints see the combined trust before their first HTTPS request.
 func prepareContainerTrust(ctx context.Context, api client.APIClient, id string) error {
-	inspect, err := api.ContainerInspect(ctx, id)
+	inspectResult, err := api.ContainerInspect(ctx, id, client.ContainerInspectOptions{})
 	if err != nil {
 		return err
 	}
+	inspect := inspectResult.Container
 	var platformBundle []byte
 	for _, mount := range inspect.Mounts {
 		if mount.Destination == path.Dir(containerPlatformCAPath) {
@@ -88,7 +88,7 @@ func prepareContainerTrust(ctx context.Context, api client.APIClient, id string)
 		}
 		// Preserve archive ownership; CopyUIDGID would chown CA files to the
 		// container's configured user instead of retaining system ownership.
-		if err := api.CopyToContainer(ctx, id, "/", &archive, container.CopyToContainerOptions{}); err != nil {
+		if _, err := api.CopyToContainer(ctx, id, client.CopyToContainerOptions{DestinationPath: "/", Content: &archive}); err != nil {
 			return fmt.Errorf("install Dev Container CA bundle before start: %w", err)
 		}
 		return nil
@@ -98,10 +98,11 @@ func prepareContainerTrust(ctx context.Context, api client.APIClient, id string)
 
 func readContainerCABundle(ctx context.Context, api client.APIClient, id, filename string) ([]byte, *tar.Header, error) {
 	for range 40 { // Match Linux's symlink traversal limit.
-		stream, _, err := api.CopyFromContainer(ctx, id, filename)
+		copied, err := api.CopyFromContainer(ctx, id, client.CopyFromContainerOptions{SourcePath: filename})
 		if err != nil {
 			return nil, nil, err
 		}
+		stream := copied.Content
 		reader := tar.NewReader(stream)
 		header, err := reader.Next()
 		if err != nil {

@@ -17,7 +17,7 @@ import (
 	containerdocker "gitea.dev/codespace/devcontainer/docker"
 	"gitea.dev/codespace/internal/runtimeendpoint"
 	"gitea.dev/codespace/internal/webide"
-	"github.com/docker/docker/api/types/container"
+	"github.com/moby/moby/api/types/container"
 )
 
 const (

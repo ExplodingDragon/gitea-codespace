@@ -18,9 +18,10 @@ import (
 	cerrdefs "github.com/containerd/errdefs"
 	"github.com/distribution/reference"
 	"github.com/docker/cli/cli/command"
-	"github.com/docker/docker/api/types/image"
-	"github.com/docker/docker/client"
 	dockerunits "github.com/docker/go-units"
+	"github.com/moby/moby/api/types/image"
+	"github.com/moby/moby/client"
+	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 
 	"gitea.dev/codespace/devcontainer"
 )
@@ -142,10 +143,11 @@ func (e *Engine) pullImageReference(ctx context.Context, imageName string, repor
 	if err != nil {
 		return fmt.Errorf("resolve registry credentials for %s: %w", imageName, err)
 	}
-	reader, err := e.client.ImagePull(ctx, imageName, image.PullOptions{
-		RegistryAuth: registryAuth,
-		Platform:     e.imagePlatform(),
-	})
+	options := client.ImagePullOptions{RegistryAuth: registryAuth}
+	if e.platform != nil {
+		options.Platforms = []ocispec.Platform{*e.platform}
+	}
+	reader, err := e.client.ImagePull(ctx, imageName, options)
 	if err != nil {
 		return fmt.Errorf("pull Dev Container image %s: %w", imageName, err)
 	}
@@ -407,25 +409,25 @@ func (e *Engine) localImageAvailable(ctx context.Context, imageName string) (boo
 	return inspect.Config != nil && e.matchesImagePlatform(inspect.Os, inspect.Architecture, inspect.Variant), nil
 }
 
-func (e *Engine) inspectImage(ctx context.Context, imageName string) (image.InspectResponse, error) {
+func (e *Engine) inspectImage(ctx context.Context, imageName string) (client.ImageInspectResult, error) {
 	inspect, err := e.client.ImageInspect(ctx, imageName, client.ImageInspectWithManifests(true))
 	if err != nil || inspect.Config != nil && inspect.Os != "" && inspect.Architecture != "" {
 		return inspect, err
 	}
 	if e.platform == nil {
-		return image.InspectResponse{}, fmt.Errorf("inspect image %s: docker server platform is unavailable", imageName)
+		return client.ImageInspectResult{}, fmt.Errorf("inspect image %s: docker server platform is unavailable", imageName)
 	}
 	if manifestID := e.availableImageManifestID(inspect.Manifests); manifestID != "" {
 		resolved, err := e.client.ImageInspect(ctx, manifestID)
 		if err != nil {
-			return image.InspectResponse{}, fmt.Errorf("inspect %s image manifest %s: %w", imageName, manifestID, err)
+			return client.ImageInspectResult{}, fmt.Errorf("inspect %s image manifest %s: %w", imageName, manifestID, err)
 		}
 		if resolved.Config == nil {
-			return image.InspectResponse{}, fmt.Errorf("inspect %s image manifest %s: configuration is missing", imageName, manifestID)
+			return client.ImageInspectResult{}, fmt.Errorf("inspect %s image manifest %s: configuration is missing", imageName, manifestID)
 		}
 		return resolved, nil
 	}
-	return image.InspectResponse{}, fmt.Errorf("image %s does not provide an available %s configuration", imageName, e.imagePlatform())
+	return client.ImageInspectResult{}, fmt.Errorf("image %s does not provide an available %s configuration", imageName, e.imagePlatform())
 }
 
 func parseImageMetadata(raw []byte) (imageMetadata, error) {

@@ -27,10 +27,8 @@ import (
 	"gitea.dev/codespace/internal/devcontainerruntime"
 	agentv1 "gitea.dev/codespace/internal/rpc/agent/v1"
 	"gitea.dev/codespace/internal/rpc/agent/v1/agentv1connect"
-	dockertypes "github.com/docker/docker/api/types"
-	"github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/client"
-	"github.com/docker/docker/pkg/stdcopy"
+	"github.com/moby/moby/api/pkg/stdcopy"
+	"github.com/moby/moby/client"
 	"golang.org/x/sys/unix"
 	"google.golang.org/protobuf/proto"
 )
@@ -158,7 +156,7 @@ func accessCapability(open *agentv1.OpenAccess) agentv1.AccessCapability {
 	}
 }
 
-func prepareAccessExec(ctx context.Context, state *devcontainer.State, secrets map[string]string, target *agentv1.AccessTarget, capability agentv1.AccessCapability, open *agentv1.OpenAccess) (string, container.ExecOptions, error) {
+func prepareAccessExec(ctx context.Context, state *devcontainer.State, secrets map[string]string, target *agentv1.AccessTarget, capability agentv1.AccessCapability, open *agentv1.OpenAccess) (string, client.ExecCreateOptions, error) {
 	var command []string
 	var terminal *agentv1.Terminal
 	commandValue := ""
@@ -166,32 +164,32 @@ func prepareAccessExec(ctx context.Context, state *devcontainer.State, secrets m
 	case agentv1.AccessCapability_ACCESS_CAPABILITY_SHELL:
 		requestedShell := open.GetShell()
 		if requestedShell == nil {
-			return "", container.ExecOptions{}, connect.NewError(connect.CodeInvalidArgument, "shell request is invalid")
+			return "", client.ExecCreateOptions{}, connect.NewError(connect.CodeInvalidArgument, "shell request is invalid")
 		}
 		terminal = requestedShell.Terminal
 	case agentv1.AccessCapability_ACCESS_CAPABILITY_COMMAND:
 		requestedCommand := open.GetCommand()
 		if requestedCommand == nil {
-			return "", container.ExecOptions{}, connect.NewError(connect.CodeInvalidArgument, "command is invalid")
+			return "", client.ExecCreateOptions{}, connect.NewError(connect.CodeInvalidArgument, "command is invalid")
 		}
 		commandValue = requestedCommand.GetCommand()
 		if commandValue == "" || len(commandValue) > 32*1024 || strings.ContainsRune(commandValue, 0) {
-			return "", container.ExecOptions{}, connect.NewError(connect.CodeInvalidArgument, "command is invalid")
+			return "", client.ExecCreateOptions{}, connect.NewError(connect.CodeInvalidArgument, "command is invalid")
 		}
 		terminal = requestedCommand.Terminal
 	case agentv1.AccessCapability_ACCESS_CAPABILITY_SFTP:
 		command = []string{devcontainerruntime.ContainerRuntimeBinary, "runtime", "sftp", "--workdir", state.RemoteWorkdir}
 	default:
-		return "", container.ExecOptions{}, connect.NewError(connect.CodeInvalidArgument, "access capability is invalid")
+		return "", client.ExecCreateOptions{}, connect.NewError(connect.CodeInvalidArgument, "access capability is invalid")
 	}
 	if terminal != nil {
 		if terminal.Term == "" || len(terminal.Term) > 64 || strings.ContainsFunc(terminal.Term, func(r rune) bool { return r <= ' ' || r == 0x7f }) {
-			return "", container.ExecOptions{}, connect.NewError(connect.CodeInvalidArgument, "terminal type is invalid")
+			return "", client.ExecCreateOptions{}, connect.NewError(connect.CodeInvalidArgument, "terminal type is invalid")
 		}
 	}
 	engine, err := containerdocker.New(ctx, io.Discard, io.Discard)
 	if err != nil {
-		return "", container.ExecOptions{}, err
+		return "", client.ExecCreateOptions{}, err
 	}
 	if capability != agentv1.AccessCapability_ACCESS_CAPABILITY_SFTP {
 		var loginShell string
@@ -203,16 +201,16 @@ func prepareAccessExec(ctx context.Context, state *devcontainer.State, secrets m
 		}
 	}
 	if err = errors.Join(err, engine.Close()); err != nil {
-		return "", container.ExecOptions{}, err
+		return "", client.ExecCreateOptions{}, err
 	}
 	values := devcontainer.ProcessEnvironment(state.RemoteEnvironment, secrets)
 	if terminal != nil {
 		values["TERM"] = terminal.Term
 		values["COLORTERM"] = "truecolor"
 	}
-	options := container.ExecOptions{User: state.RemoteUser, WorkingDir: state.RemoteWorkdir, Env: devcontainer.EnvironmentList(values), Cmd: command, AttachStdin: true, AttachStdout: true, AttachStderr: true, Tty: terminal != nil}
+	options := client.ExecCreateOptions{User: state.RemoteUser, WorkingDir: state.RemoteWorkdir, Env: devcontainer.EnvironmentList(values), Cmd: command, AttachStdin: true, AttachStdout: true, AttachStderr: true, TTY: terminal != nil}
 	if terminal != nil && terminal.Size != nil && terminal.Size.Columns > 0 && terminal.Size.Rows > 0 {
-		options.ConsoleSize = &[2]uint{uint(terminal.Size.Rows), uint(terminal.Size.Columns)}
+		options.ConsoleSize = client.ConsoleSize{Height: uint(terminal.Size.Rows), Width: uint(terminal.Size.Columns)}
 	}
 	return target.PrimaryContainerId, options, nil
 }
@@ -255,16 +253,16 @@ func runAccess(ctx context.Context, stream agentv1connect.AgentAccessServiceAcce
 	if err != nil {
 		return err
 	}
-	apiClient, err := client.NewClientWithOpts(client.WithHost(DockerHost), client.WithAPIVersionNegotiation())
+	apiClient, err := client.New(client.WithHost(DockerHost))
 	if err != nil {
 		return err
 	}
 	defer func() { _ = apiClient.Close() }()
-	created, err := apiClient.ContainerExecCreate(ctx, containerID, options)
+	created, err := apiClient.ExecCreate(ctx, containerID, options)
 	if err != nil {
 		return err
 	}
-	attached, err := apiClient.ContainerExecAttach(ctx, created.ID, container.ExecAttachOptions{Tty: options.Tty, ConsoleSize: options.ConsoleSize})
+	attached, err := apiClient.ExecAttach(ctx, created.ID, client.ExecAttachOptions{TTY: options.TTY, ConsoleSize: options.ConsoleSize})
 	if err != nil {
 		return err
 	}
@@ -279,12 +277,12 @@ func runAccess(ctx context.Context, stream agentv1connect.AgentAccessServiceAcce
 	runtime.startPostAttach(attachCtx, state, secrets, target.Version)
 	writeErr := make(chan error, 1)
 	go func() {
-		writeErr <- receiveAccessInput(ctx, stream, apiClient, created.ID, &attached, options.Tty)
+		writeErr <- receiveAccessInput(ctx, stream, apiClient, created.ID, &attached, options.TTY)
 	}()
-	if err := sendAccessOutput(stream, attached.Reader, options.Tty); err != nil {
+	if err := sendAccessOutput(stream, attached.Reader, options.TTY); err != nil {
 		return err
 	}
-	result, inspectErr := apiClient.ContainerExecInspect(ctx, created.ID)
+	result, inspectErr := apiClient.ExecInspect(ctx, created.ID, client.ExecInspectOptions{})
 	if inspectErr == nil {
 		inspectErr = stream.Send(&agentv1.AccessResponse{Frame: &agentv1.AccessResponse_ExitStatus{ExitStatus: int32(result.ExitCode)}})
 	}
@@ -336,7 +334,7 @@ func (r *Runtime) startPostAttach(ctx context.Context, state *devcontainer.State
 	}()
 }
 
-func receiveAccessInput(ctx context.Context, stream agentv1connect.AgentAccessServiceAccessServerStream, apiClient *client.Client, execID string, attached *dockertypes.HijackedResponse, tty bool) error {
+func receiveAccessInput(ctx context.Context, stream agentv1connect.AgentAccessServiceAccessServerStream, apiClient *client.Client, execID string, attached *client.ExecAttachResult, tty bool) error {
 	for {
 		frame, err := stream.Receive()
 		if err != nil {
@@ -354,15 +352,15 @@ func receiveAccessInput(ctx context.Context, stream agentv1connect.AgentAccessSe
 			if !tty || value.Resize == nil || value.Resize.Columns == 0 || value.Resize.Rows == 0 {
 				err = fmt.Errorf("terminal resize is invalid")
 			} else {
-				err = apiClient.ContainerExecResize(ctx, execID, container.ResizeOptions{Height: uint(value.Resize.Rows), Width: uint(value.Resize.Columns)})
+				_, err = apiClient.ExecResize(ctx, execID, client.ExecResizeOptions{Height: uint(value.Resize.Rows), Width: uint(value.Resize.Columns)})
 			}
 		case *agentv1.AccessRequest_Signal:
 			if value.Signal <= 0 || value.Signal > 64 {
 				err = fmt.Errorf("process signal is invalid")
-			} else if inspect, inspectErr := apiClient.ContainerExecInspect(ctx, execID); inspectErr != nil || inspect.Pid <= 0 {
+			} else if inspect, inspectErr := apiClient.ExecInspect(ctx, execID, client.ExecInspectOptions{}); inspectErr != nil || inspect.PID <= 0 {
 				err = errors.Join(inspectErr, fmt.Errorf("workspace process is not running"))
 			} else {
-				err = unix.Kill(inspect.Pid, syscall.Signal(value.Signal))
+				err = unix.Kill(inspect.PID, syscall.Signal(value.Signal))
 			}
 		case *agentv1.AccessRequest_StdinEof:
 			switch {
@@ -374,7 +372,7 @@ func receiveAccessInput(ctx context.Context, stream agentv1connect.AgentAccessSe
 				_, _ = attached.Conn.Write([]byte{0x04})
 				deadline := time.Now().Add(time.Second)
 				for time.Now().Before(deadline) {
-					inspect, inspectErr := apiClient.ContainerExecInspect(ctx, execID)
+					inspect, inspectErr := apiClient.ExecInspect(ctx, execID, client.ExecInspectOptions{})
 					if inspectErr != nil || !inspect.Running {
 						break
 					}
