@@ -39,8 +39,7 @@ func (s *RuntimeEndpointServer) Set(_ context.Context, request *agentv1.RuntimeE
 	if request.Endpoint == nil || s.Runtime == nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, "invalid runtime endpoint request")
 	}
-	_, err := s.Runtime.setEndpoint(request.Endpoint)
-	if err != nil {
+	if err := s.Runtime.setEndpoint(request.Endpoint); err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, err.Error()).WithCause(err)
 	}
 	return &agentv1.RuntimeEndpointServiceSetResponse{}, nil
@@ -50,8 +49,7 @@ func (s *RuntimeEndpointServer) Delete(_ context.Context, request *agentv1.Runti
 	if s.Runtime == nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, "invalid runtime endpoint request")
 	}
-	_, err := s.Runtime.deleteEndpoint(request.EndpointId)
-	if err != nil {
+	if err := s.Runtime.deleteEndpoint(request.EndpointId); err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, err.Error()).WithCause(err)
 	}
 	return &agentv1.RuntimeEndpointServiceDeleteResponse{}, nil
@@ -81,75 +79,62 @@ func (r *Runtime) listEndpoints() ([]*codespacev1.RuntimeEndpoint, error) {
 	if err := r.loadEndpointsLocked(); err != nil {
 		return nil, err
 	}
-	return cloneEndpoints(r.endpoints), nil
+	endpoints := cloneEndpoints(r.endpoints)
+	if workspaceURL := r.ConnectionEnvironment[runtimeendpoint.WebURLEnvironment]; workspaceURL != "" {
+		for _, endpoint := range endpoints {
+			address, err := runtimeendpoint.EndpointURL(workspaceURL, endpoint.EndpointId)
+			if err != nil {
+				return nil, err
+			}
+			endpoint.Url = address
+		}
+	}
+	return endpoints, nil
 }
 
-func (r *Runtime) setEndpoint(endpoint *codespacev1.RuntimeEndpoint) ([]*codespacev1.RuntimeEndpoint, error) {
+func (r *Runtime) setEndpoint(endpoint *codespacev1.RuntimeEndpoint) error {
 	if err := validateRuntimeEndpoint(endpoint); err != nil {
-		return nil, err
+		return err
 	}
 	r.mu.Lock()
+	defer r.mu.Unlock()
 	if err := r.loadEndpointsLocked(); err != nil {
-		r.mu.Unlock()
-		return nil, err
+		return err
 	}
 	updated := slices.DeleteFunc(cloneEndpoints(r.endpoints), func(item *codespacev1.RuntimeEndpoint) bool {
 		return item.EndpointId == endpoint.EndpointId
 	})
-	updated = append(updated, proto.Clone(endpoint).(*codespacev1.RuntimeEndpoint))
+	updated = append(updated, &codespacev1.RuntimeEndpoint{EndpointId: endpoint.EndpointId, Port: endpoint.Port, Label: endpoint.Label, Public: endpoint.Public})
 	sortRuntimeEndpoints(updated)
 	if len(updated) > runtimeendpoint.MaxDeclaredEndpointCount {
-		r.mu.Unlock()
-		return nil, fmt.Errorf("endpoint count exceeds %d", runtimeendpoint.MaxDeclaredEndpointCount)
+		return fmt.Errorf("endpoint count exceeds %d", runtimeendpoint.MaxDeclaredEndpointCount)
 	}
 	if err := r.persistEndpointsLocked(updated); err != nil {
-		r.mu.Unlock()
-		return nil, err
+		return err
 	}
-	target, changed, err := r.updateTargetEndpointsLocked()
-	result := cloneEndpoints(r.endpoints)
-	r.mu.Unlock()
-	if err != nil {
-		return nil, err
-	}
-	if changed {
-		r.notifyTargetChanged(target)
-	}
-	return result, nil
+	return r.updateTargetEndpointsLocked()
 }
 
-func (r *Runtime) deleteEndpoint(endpointID string) ([]*codespacev1.RuntimeEndpoint, error) {
+func (r *Runtime) deleteEndpoint(endpointID string) error {
 	endpointID = strings.TrimSpace(endpointID)
 	if endpointID == "" || endpointID == runtimeendpoint.WorkspaceEndpointID {
-		return nil, fmt.Errorf("endpoint ID is invalid")
+		return fmt.Errorf("endpoint ID is invalid")
 	}
 	r.mu.Lock()
+	defer r.mu.Unlock()
 	if err := r.loadEndpointsLocked(); err != nil {
-		r.mu.Unlock()
-		return nil, err
+		return err
 	}
 	updated := slices.DeleteFunc(cloneEndpoints(r.endpoints), func(item *codespacev1.RuntimeEndpoint) bool {
 		return item.EndpointId == endpointID
 	})
 	if len(updated) == len(r.endpoints) {
-		result := cloneEndpoints(r.endpoints)
-		r.mu.Unlock()
-		return result, nil
+		return nil
 	}
 	if err := r.persistEndpointsLocked(updated); err != nil {
-		r.mu.Unlock()
-		return nil, err
+		return err
 	}
-	target, changed, err := r.updateTargetEndpointsLocked()
-	result := cloneEndpoints(r.endpoints)
-	r.mu.Unlock()
-	if err != nil {
-		return nil, err
-	}
-	if changed {
-		r.notifyTargetChanged(target)
-	}
-	return result, nil
+	return r.updateTargetEndpointsLocked()
 }
 
 func (r *Runtime) replaceConfiguredEndpoints(endpoints []*codespacev1.RuntimeEndpoint) error {
@@ -208,12 +193,12 @@ func (r *Runtime) persistEndpointsLocked(endpoints []*codespacev1.RuntimeEndpoin
 	return nil
 }
 
-func (r *Runtime) updateTargetEndpointsLocked() (*agentv1.AccessTarget, bool, error) {
+func (r *Runtime) updateTargetEndpointsLocked() error {
 	if r.target == nil || !r.target.Ready || r.target.PrimaryContainerId == "" {
-		return nil, false, nil
+		return nil
 	}
 	if r.target.Version == int64(^uint64(0)>>1) {
-		return nil, false, fmt.Errorf("runtime endpoint target version is exhausted")
+		return fmt.Errorf("runtime endpoint target version is exhausted")
 	}
 	containers := make(map[string]string, len(r.target.Endpoints))
 	publishWebIDEEndpoint := false
@@ -225,22 +210,12 @@ func (r *Runtime) updateTargetEndpointsLocked() (*agentv1.AccessTarget, bool, er
 		}
 		containers[endpointID] = endpoint.GetContainerId()
 	}
-	target := accessTargetForContainer(r.target.Version+1, r.target.PrimaryContainerId, r.target.WorkspaceFolder, publishWebIDEEndpoint, r.endpoints, containers)
-	r.target = proto.Clone(target).(*agentv1.AccessTarget)
-	return target, true, nil
-}
-
-func (r *Runtime) notifyTargetChanged(target *agentv1.AccessTarget) {
-	r.mu.Lock()
-	changed := r.targetChanged
-	r.mu.Unlock()
-	if changed == nil || target == nil {
-		return
-	}
+	r.target = accessTargetForContainer(r.target.Version+1, r.target.PrimaryContainerId, r.target.WorkspaceFolder, publishWebIDEEndpoint, r.endpoints, containers)
 	select {
-	case changed <- struct{}{}:
+	case r.targetChanged <- struct{}{}:
 	default:
 	}
+	return nil
 }
 
 func validateRuntimeEndpoint(endpoint *codespacev1.RuntimeEndpoint) error {

@@ -6,17 +6,13 @@ package runtimecmd
 
 import (
 	"context"
-	"fmt"
 	"net/http"
-	"strconv"
-	"strings"
 
 	"connectrpc.com/connect/v2"
 	"connectrpc.com/connect/v2/connecthttp"
 	codespacev1 "gitea.dev/codespace-proto-go/codespace/v1"
 	agentv1 "gitea.dev/codespace/internal/rpc/agent/v1"
 	"gitea.dev/codespace/internal/rpc/agent/v1/agentv1connect"
-	"gitea.dev/codespace/internal/runtimeendpoint"
 )
 
 func endpointClient() (agentv1connect.RuntimeEndpointServiceClient, *http.Client) {
@@ -25,33 +21,20 @@ func endpointClient() (agentv1connect.RuntimeEndpointServiceClient, *http.Client
 }
 
 // SetEndpoint adds or replaces a runtime endpoint declaration.
-func SetEndpoint(ctx context.Context, port uint16, label string, public bool) error {
-	if port == 0 {
-		return fmt.Errorf("endpoint port is invalid")
-	}
-	label = strings.TrimSpace(label)
-	if label == "" {
-		label = "Port " + strconv.Itoa(int(port))
-	}
-	if err := runtimeendpoint.ValidateLabel(label); err != nil {
-		return fmt.Errorf("endpoint label is invalid")
-	}
+func SetEndpoint(ctx context.Context, endpoint *codespacev1.RuntimeEndpoint) error {
 	remote, client := endpointClient()
 	defer client.CloseIdleConnections()
 	_, err := remote.Set(ctx, &agentv1.RuntimeEndpointServiceSetRequest{
-		Endpoint: &codespacev1.RuntimeEndpoint{EndpointId: runtimeendpoint.PortEndpointID(port), Label: label, Public: public, Port: uint32(port)},
+		Endpoint: endpoint,
 	})
 	return err
 }
 
 // DeleteEndpoint removes a runtime endpoint declaration.
-func DeleteEndpoint(ctx context.Context, port uint16) error {
-	if port == 0 {
-		return fmt.Errorf("endpoint port is invalid")
-	}
+func DeleteEndpoint(ctx context.Context, endpointID string) error {
 	remote, client := endpointClient()
 	defer client.CloseIdleConnections()
-	_, err := remote.Delete(ctx, &agentv1.RuntimeEndpointServiceDeleteRequest{EndpointId: runtimeendpoint.PortEndpointID(port)})
+	_, err := remote.Delete(ctx, &agentv1.RuntimeEndpointServiceDeleteRequest{EndpointId: endpointID})
 	return err
 }
 

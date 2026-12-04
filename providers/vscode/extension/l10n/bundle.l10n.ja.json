@@ -9,7 +9,6 @@
   "Rename port": "ポート名を変更",
   "Change visibility": "公開範囲を変更",
   "Codespace port operation failed": "Codespace のポート操作に失敗しました",
-  "Enter a label between 1 and 128 bytes": "1 から 128 バイトのポート名を入力してください",
   "Attach USB device": "USB デバイスを接続",
   "Detach USB device": "USB デバイスを切断",
   "USB port {0}: {1}": "USB ポート {0}: {1}",
@@ -41,5 +40,9 @@
   "Loading USB devices...": "USB デバイスを読み込み中...",
   "No imported USB devices": "インポートされた USB デバイスはありません",
   "USB operation failed": "USB 操作に失敗しました",
-  "The USB device changed. Refresh and select it again.": "USB デバイスが変更されています。更新して選び直してください。"
+  "The USB device changed. Refresh and select it again.": "USB デバイスが変更されています。更新して選び直してください。",
+  "This port is private": "このポートは非公開です",
+  "Port address is not available": "ポートのアドレスはまだ利用できません",
+  "Could not open or copy port address": "ポートのアドレスを開くかコピーできませんでした",
+  "Enter a label of 1 to 64 characters without control characters or angle brackets": "制御文字や山括弧を含まない 1～64 文字のラベルを入力してください"
 }

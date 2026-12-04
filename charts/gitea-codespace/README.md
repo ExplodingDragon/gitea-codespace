@@ -81,14 +81,14 @@ permit the required capabilities shown in the template editor.
 
 ### Verify
 
-- A workspace Pod starts with the selected isolation mode and StorageClass.
-- Workspace data remains available after a normal stop and start.
-- Dev Container builds can run nested containers with Kata or Sysbox.
-- Native environments receive the selected extended resources, CDI devices,
-  capabilities, and mounts.
-- Device access works as the configured remote user through SSH, Web IDE, and
-  lifecycle commands, including after a stop and start on a different allocation.
-- Containers with a non-root main process start and support TCP forwarding.
+- Create a workspace for each isolation mode and StorageClass in use. Write a
+  file, then stop and resume the workspace to check that its data persists.
+- Run a nested container build in Kata and Sysbox environments.
+- In Native environments, inspect the allocated devices and mounts, then access
+  the device as the remote user through SSH, Web IDE, and a lifecycle command.
+  Repeat after stop and resume to check access after reallocation.
+- Publish a TCP port from a container with a non-root main process and connect
+  through Gateway.
 
 ## Install
 
@@ -193,18 +193,20 @@ Workspace HTTP requests renew the browser session; active WebSocket and SSE
 connections keep it valid, with the idle timeout starting when the last request
 ends. Authenticated application ports retain a fixed session lifetime and their
 own idle timeout; their traffic does not renew the Workspace session. Reopen an
-expired session from Gitea so Gateway can authenticate it again.
+expired application port session from the IDE's Ports view or its opening link
+to reuse the workspace session. If the workspace session has also expired, the
+opening link returns to Gitea for authentication. See
+[Publish application ports](../../README.md#publish-application-ports) for the
+CLI and browser workflow.
 
 ### Verify
 
-- The published HTTP address supports browser navigation and WebSocket
-  upgrades through the same Gateway Service.
-- The published SSH address supports both SSH and SFTP on the configured host
-  and port.
-- Gateway Services remain reachable inside the cluster when public publishing
-  is managed by separate infrastructure.
-- An active Workspace remains accessible across its ticket lifetime; ordinary
-  application port traffic does not extend an idle Workspace session.
+- Open a workspace through the published HTTP address and use an IDE terminal
+  to check WebSocket forwarding through the reverse proxy.
+- Connect with SSH and SFTP using the configured public host and port.
+- Open a private application port from the IDE, then open a public port's
+  direct address in a browser without a Codespace session to check both access
+  modes.
 
 ## Configure network access
 

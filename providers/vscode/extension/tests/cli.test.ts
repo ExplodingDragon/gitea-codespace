@@ -6,18 +6,24 @@ import { describe, it } from "node:test";
 import { parseEndpointList, RuntimeCommand } from "../src/cli.js";
 
 describe("Codespace endpoint CLI adapter", () => {
-  it("validates the versioned endpoint list and unique ports", () => {
+  it("preserves endpoint identities and opening addresses for shared ports", () => {
+    const endpoints = ["app-3000", "docs-3000"].map((id) => ({
+      id,
+      port: 3000,
+      label: id,
+      visibility: "public",
+      url: `https://${id}-workspace.example.test/`,
+      open_url: `https://workspace.example.test/.gitea-codespace/ports/${id}`,
+    }));
     assert.deepEqual(
-      parseEndpointList(
-        '{"version":1,"endpoints":[{"port":3000,"label":"Application","visibility":"public"}]}',
-      ),
-      [{ port: 3000, label: "Application", visibility: "public" }],
+      parseEndpointList(JSON.stringify({ version: 1, endpoints })),
+      endpoints,
     );
     assert.throws(() => parseEndpointList("null"), /unsupported response/);
     assert.throws(() => parseEndpointList('{"version":2,"endpoints":[]}'));
     assert.throws(() =>
       parseEndpointList(
-        '{"version":1,"endpoints":[{"port":3000,"label":"a","visibility":"public"},{"port":3000,"label":"b","visibility":"authenticated"}]}',
+        JSON.stringify({ version: 1, endpoints: [endpoints[0], endpoints[0]] }),
       ),
     );
   });

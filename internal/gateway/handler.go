@@ -30,6 +30,10 @@ func newHandler(
 		panic("gateway route store is required")
 	}
 	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if strings.HasPrefix(request.URL.Path, runtimeendpoint.OpenPathPrefix) || request.URL.Path == runtimeendpoint.SessionPath {
+			handleGatewayPortOpen(writer, request, sessions, routeStore, access, controlPlane, originPolicy)
+			return
+		}
 		if request.URL.Path == "/.gitea-codespace/open" {
 			handleGatewayOpen(writer, request, sessions, routeStore, access, controlPlane, originPolicy)
 			return

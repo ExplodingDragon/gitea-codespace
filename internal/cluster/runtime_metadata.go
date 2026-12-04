@@ -8,7 +8,6 @@ import (
 	"net"
 	"net/url"
 	"strconv"
-	"strings"
 
 	codespacev1 "gitea.dev/codespace-proto-go/codespace/v1"
 	"gitea.dev/codespace/devcontainer"
@@ -67,21 +66,20 @@ func runtimeMetadata(cs *api.Codespace) (*codespacev1.RuntimeMetadata, error) {
 		return nil, fmt.Errorf("ready Runtime target has an invalid workspace folder")
 	}
 	metadata.WorkspaceFolder = cs.Status.Target.WorkspaceFolder
-	gateway, err := url.Parse(cs.Status.Access.GatewayURL)
-	if err != nil || gateway.Host == "" {
-		return nil, fmt.Errorf("runtime gateway address is unavailable")
+	workspaceURL, err := runtimeendpoint.WorkspaceURL(cs.Status.Access.GatewayURL, string(cs.UID))
+	if err != nil {
+		return nil, err
 	}
-	alias := strings.ReplaceAll(string(cs.UID), "-", "")
 	for _, endpoint := range cs.Status.Target.Endpoints {
 		port := uint32(endpoint.Port)
-		host := alias + "." + gateway.Host
 		if endpoint.ID == runtimeendpoint.WorkspaceEndpointID {
 			port = 0
-		} else {
-			host = endpoint.ID + "-" + host
 		}
-		address := &url.URL{Scheme: gateway.Scheme, Host: host, Path: "/"}
-		metadata.Endpoints = append(metadata.Endpoints, &codespacev1.RuntimeEndpoint{EndpointId: endpoint.ID, Label: endpoint.Label, Port: port, Public: endpoint.Public, Url: address.String()})
+		address, err := runtimeendpoint.EndpointURL(workspaceURL, endpoint.ID)
+		if err != nil {
+			return nil, err
+		}
+		metadata.Endpoints = append(metadata.Endpoints, &codespacev1.RuntimeEndpoint{EndpointId: endpoint.ID, Label: endpoint.Label, Port: port, Public: endpoint.Public, Url: address})
 	}
 	host, port, err := net.SplitHostPort(cs.Status.Access.SSHAddress)
 	if err != nil {

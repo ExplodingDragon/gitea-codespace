@@ -166,16 +166,22 @@ following environment:
 | `CODESPACE_WEB_IDE_DATA_DIR`     | Persistent, writable provider data directory            |
 | `CODESPACE_WEB_IDE_WORKSPACE`    | Repository workspace inside the Dev Container           |
 | `CODESPACE_WEB_IDE_ADDRESS`      | Required loopback listen address in `host:port` form     |
+| `CODESPACE_WEB_URL`             | Public workspace origin for this Runtime Pod            |
 | `CODESPACE_SSH_HOST`            | Public Gateway DNS name for this Runtime Pod             |
 | `CODESPACE_SSH_PORT`            | Public SSH port as a decimal number                      |
 | `CODESPACE_SSH_USER`            | Platform-assigned Gateway SSH username for the workspace |
 
 The normal Dev Container remote environment and the secrets selected for this
 instance are also available. Provider state belongs in `CODESPACE_WEB_IDE_DATA_DIR`.
-The SSH variables let providers generate local connection instructions; their
-refresh behavior and usage examples are documented in the [SSH guide](../docs/ssh.md).
-Expose only these public fields to a browser interface; the complete process
-environment also contains credentials.
+Use `CODESPACE_WEB_URL` and `CODESPACE_SSH_HOST`, `CODESPACE_SSH_PORT`, and
+`CODESPACE_SSH_USER` for browser connection help. These are public connection
+fields; the complete process environment also contains credentials. SSH refresh
+behavior and usage examples are documented in the [SSH guide](../docs/ssh.md).
+For application ports, read `gitea-codespace-endpoint list --format json` as
+described in [Publish application ports](../README.md#publish-application-ports).
+Open the returned `open_url` in a new tab directly from the user's click so
+browser popup blocking does not interrupt navigation. Gateway handles browser
+authentication; the returned addresses contain no credentials.
 Because the adapter intentionally receives the development environment and its
 secrets, selecting a provider image is equivalent to trusting another
 development tool. A tag trusts future content published under that tag; an

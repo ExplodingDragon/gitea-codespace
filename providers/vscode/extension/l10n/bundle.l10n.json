@@ -9,7 +9,6 @@
   "Rename port": "Rename port",
   "Change visibility": "Change visibility",
   "Codespace port operation failed": "Codespace port operation failed",
-  "Enter a label between 1 and 128 bytes": "Enter a label between 1 and 128 bytes",
   "Attach USB device": "Attach USB device",
   "Detach USB device": "Detach USB device",
   "USB port {0}: {1}": "USB port {0}: {1}",
@@ -41,5 +40,9 @@
   "Loading USB devices...": "Loading USB devices...",
   "No imported USB devices": "No imported USB devices",
   "USB operation failed": "USB operation failed",
-  "The USB device changed. Refresh and select it again.": "The USB device changed. Refresh and select it again."
+  "The USB device changed. Refresh and select it again.": "The USB device changed. Refresh and select it again.",
+  "This port is private": "This port is private",
+  "Port address is not available": "Port address is not available",
+  "Could not open or copy port address": "Could not open or copy port address",
+  "Enter a label of 1 to 64 characters without control characters or angle brackets": "Enter a label of 1 to 64 characters without control characters or angle brackets"
 }

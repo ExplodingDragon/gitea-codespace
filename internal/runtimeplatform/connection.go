@@ -3,6 +3,8 @@
 
 package runtimeplatform
 
+import "gitea.dev/codespace/internal/runtimeendpoint"
+
 const SSHUserPrefix = "cs-"
 
-var SSHEnvironmentNames = [...]string{"CODESPACE_SSH_HOST", "CODESPACE_SSH_PORT", "CODESPACE_SSH_USER"}
+var ConnectionEnvironmentNames = [...]string{"CODESPACE_SSH_HOST", "CODESPACE_SSH_PORT", "CODESPACE_SSH_USER", runtimeendpoint.WebURLEnvironment}

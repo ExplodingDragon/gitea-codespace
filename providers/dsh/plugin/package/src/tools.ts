@@ -6,9 +6,12 @@ const endpointSchema = {
   type: 'object',
   additionalProperties: false,
   properties: {
+    id: { type: 'string', required: true },
     port: { type: 'integer', required: true },
     label: { type: 'string', required: true },
     visibility: { type: 'string', required: true, enum: ['authenticated', 'public'] },
+    url: { type: 'string', required: true },
+    open_url: { type: 'string', required: true },
   },
 } as const
 
@@ -30,6 +33,7 @@ export function endpointTools(endpointClient: EndpointClient): ToolDefinition[] 
       name: 'codespace_publish_port',
       description: 'Publish or update a port from this Codespace. Authenticated visibility is used unless public access is explicitly requested.',
       parameters: {
+        id: { type: 'string', description: 'Existing endpoint ID when editing a specific service.' },
         port: { type: 'integer', required: true, description: 'Container port from 1 through 65535.' },
         label: { type: 'string', required: true, description: 'Short service label.' },
         visibility: {
@@ -39,13 +43,14 @@ export function endpointTools(endpointClient: EndpointClient): ToolDefinition[] 
         },
       },
       output: {
-        schema: endpointSchema,
-        render: (_args, endpoint) => [{
+        schema: { type: 'array', items: endpointSchema },
+        render: (_args, endpoints) => [{
           type: 'text',
-          text: `Published ${endpoint.port} (${endpoint.visibility}): ${endpoint.label}`,
+          text: formatEndpoints(endpoints),
         }],
       },
       execute: (args, exec) => endpointClient.publish({
+        id: args.id,
         port: args.port,
         label: args.label,
         visibility: args.visibility ?? 'authenticated',
@@ -55,17 +60,13 @@ export function endpointTools(endpointClient: EndpointClient): ToolDefinition[] 
       name: 'codespace_unpublish_port',
       description: 'Remove a published Codespace port without stopping the application that listens on it.',
       parameters: {
-        port: { type: 'integer', required: true, description: 'Published container port to remove.' },
+        id: { type: 'string', required: true, description: 'Endpoint ID returned by codespace_list_ports.' },
       },
       output: {
-        schema: {
-          type: 'object',
-          additionalProperties: false,
-          properties: { port: { type: 'integer', required: true } },
-        },
-        render: (_args, result) => [{ type: 'text', text: `Unpublished port ${result.port}.` }],
+        schema: { type: 'array', items: endpointSchema },
+        render: (_args, endpoints) => [{ type: 'text', text: formatEndpoints(endpoints) }],
       },
-      execute: async (args, exec) => ({ port: await endpointClient.unpublish(args.port, exec.signal) }),
+      execute: (args, exec) => endpointClient.unpublish(args.id, exec.signal),
     }),
   ]
 }

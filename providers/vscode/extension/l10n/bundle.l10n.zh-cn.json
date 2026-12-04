@@ -9,7 +9,6 @@
   "Rename port": "重命名端口",
   "Change visibility": "更改访问权限",
   "Codespace port operation failed": "Codespace 端口操作失败",
-  "Enter a label between 1 and 128 bytes": "请输入 1 到 128 字节的端口名称",
   "Attach USB device": "连接 USB 设备",
   "Detach USB device": "断开 USB 设备",
   "USB port {0}: {1}": "USB 端口 {0}：{1}",
@@ -41,5 +40,9 @@
   "Loading USB devices...": "正在加载 USB 设备...",
   "No imported USB devices": "没有已导入的 USB 设备",
   "USB operation failed": "USB 操作失败",
-  "The USB device changed. Refresh and select it again.": "USB 设备已发生变化，请刷新后重新选择。"
+  "The USB device changed. Refresh and select it again.": "USB 设备已发生变化，请刷新后重新选择。",
+  "This port is private": "此端口为私有端口",
+  "Port address is not available": "端口地址尚不可用",
+  "Could not open or copy port address": "无法打开或复制端口地址",
+  "Enter a label of 1 to 64 characters without control characters or angle brackets": "请输入 1 到 64 个字符的名称，不含控制字符或尖括号"
 }

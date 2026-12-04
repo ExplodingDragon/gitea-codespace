@@ -136,12 +136,24 @@ useful for scripts and other editors:
 gitea-codespace-endpoint list
 gitea-codespace-endpoint set 3000 --label "Web application"
 gitea-codespace-endpoint set 8080 --label "Public preview" --public
+gitea-codespace-endpoint url 3000
 gitea-codespace-endpoint delete 8080
 ```
 
-Open authenticated ports from the Gitea Codespace page to establish a Gateway
-session. Use `--public` only for services intended to be accessible without a
-Gateway session. The Codespace page shows the Gateway URL for each published port.
+Open or copy a port address from the IDE's Ports view, or use `url` in the CLI.
+The opening address reuses the browser's current workspace session for private
+ports. A browser without that session follows the normal Gitea sign-in flow.
+Public ports redirect directly to the application; use `--public` only for
+services intended to be accessible without a Gateway session. `url --direct`
+prints the application's direct address, which can be shared for public ports.
+
+`list --format json` returns each endpoint's `id`, `port`, `label`, `visibility`,
+`url`, and `open_url`. `set` and `delete` also accept the ID from this list, so
+Compose services using the same port can be managed separately. An ambiguous
+port number returns an error. When editing, omitted flags retain their current
+values; use `--public=false` to make a port private. Newly published routes may
+take a moment to reach the Gateway; retry the opening address if it reports
+that the port is not available yet.
 
 ## Connect a remote USB device
 

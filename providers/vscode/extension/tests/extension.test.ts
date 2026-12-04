@@ -134,6 +134,7 @@ it("keeps port and USB actions synchronized with runtime state", async (t) => {
     device: { source: string; busId: string; port?: number };
   }[][] = [];
   let copied = "";
+  let opened = "";
   const environment = { ...process.env };
   Object.assign(process.env, {
     CODESPACE_SSH_HOST: "ssh.example.com",
@@ -166,7 +167,12 @@ it("keeps port and USB actions synchronized with runtime state", async (t) => {
   let onInput = () => {};
   let onPick = () => {};
   const api = {
+    Uri: { parse: (value: string) => value },
     env: {
+      openExternal: async (value: string) => {
+        opened = value;
+        return true;
+      },
       clipboard: {
         writeText: async (value: string) => {
           copied = value;
@@ -392,9 +398,15 @@ it("keeps port and USB actions synchronized with runtime state", async (t) => {
 
   commands.clear();
   t.mock.method(USBClient.prototype, "available", async () => false);
-  let endpoints: Endpoint[] = [
-    { port: 3000, label: "App", visibility: "public" },
-  ];
+  const endpoint: Endpoint = {
+    id: "app-3000",
+    port: 3000,
+    label: "App",
+    visibility: "public",
+    url: "https://app-3000-workspace.example.test/",
+    open_url: "https://workspace.example.test/.gitea-codespace/ports/app-3000",
+  };
+  let endpoints: Endpoint[] = [{ ...endpoint }];
   let portsFail = false;
   let writeFails = false;
   const list = t.mock.method(EndpointClient.prototype, "list", async () => {
@@ -407,6 +419,7 @@ it("keeps port and USB actions synchronized with runtime state", async (t) => {
     async (endpoint: Endpoint) => {
       endpoints = [endpoint];
       if (writeFails) throw new Error("Reply timed out");
+      return endpoints;
     },
   );
   const unpublish = t.mock.method(
@@ -414,6 +427,7 @@ it("keeps port and USB actions synchronized with runtime state", async (t) => {
     "delete",
     async () => {
       endpoints = [];
+      return endpoints;
     },
   );
   const { activate } = await import("../src/extension.js");
@@ -432,6 +446,12 @@ it("keeps port and USB actions synchronized with runtime state", async (t) => {
   );
 
   const oldItems = await portTree!.getChildren!();
+  await commands.get("giteaCodespace.ports.open")!(oldItems![0]);
+  assert.equal(opened, endpoint.open_url);
+  await commands.get("giteaCodespace.ports.copy")!(oldItems![0]);
+  assert.equal(copied, endpoint.open_url);
+  await commands.get("giteaCodespace.ports.copyPublic")!(oldItems![0]);
+  assert.equal(copied, endpoint.url);
   portsFail = true;
   await commands.get("giteaCodespace.ports.refresh")!();
   assert.equal(await portTree!.getChildren!(), oldItems);
@@ -443,7 +463,7 @@ it("keeps port and USB actions synchronized with runtime state", async (t) => {
   };
   await commands.get("giteaCodespace.ports.rename")!();
   assert.deepEqual(endpoints[0], {
-    port: 3000,
+    ...endpoint,
     label: "Renamed",
     visibility: "authenticated",
   });
@@ -473,9 +493,10 @@ it("keeps port and USB actions synchronized with runtime state", async (t) => {
   const writesBeforeDeletion = set.mock.callCount();
   await commands.get("giteaCodespace.ports.rename")!();
   assert.equal(set.mock.callCount(), writesBeforeDeletion);
-  endpoints = [{ port: 3000, label: "App", visibility: "public" }];
+  endpoints = [{ ...endpoint }];
   await commands.get("giteaCodespace.ports.remove")!();
   assert.equal(unpublish.mock.callCount(), 1);
+  assert.deepEqual(unpublish.mock.calls[0].arguments, ["app-3000"]);
   assert.deepEqual(await portTree!.getChildren!(), []);
   assert.equal(portView.message, undefined);
 });

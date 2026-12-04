@@ -13,5 +13,8 @@
   "usb.attach": "Attach USB device",
   "usb.detach": "Detach USB device",
   "ssh.copy": "Codespace: Copy SSH Command",
-  "usb.copyTunnel": "Copy USB tunnel command"
+  "usb.copyTunnel": "Copy USB tunnel command",
+  "command.open": "Codespace: Open Port in Browser",
+  "command.copy": "Codespace: Copy Port Opening Address",
+  "command.copyPublic": "Codespace: Copy Public Address"
 }

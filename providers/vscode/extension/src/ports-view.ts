@@ -16,11 +16,15 @@ class PortItem extends vscode.TreeItem {
       vscode.TreeItemCollapsibleState.None,
     );
     this.description = `${endpoint.port} · ${visibilityLabel(endpoint.visibility)}`;
-    this.contextValue = "codespacePort";
+    this.id = endpoint.id;
+    this.contextValue =
+      endpoint.visibility === "public"
+        ? "codespacePortPublic"
+        : "codespacePort";
     this.iconPath = new vscode.ThemeIcon(
       endpoint.visibility === "public" ? "globe" : "lock",
     );
-    this.tooltip = `${endpoint.label || endpoint.port} (${endpoint.port})`;
+    this.tooltip = `${endpoint.label} (${endpoint.id})\n${endpoint.open_url}`;
   }
 }
 
@@ -43,17 +47,21 @@ export function registerPorts(
   });
   view.message = vscode.l10n.t("Loading ports...");
 
+  const display = (endpoints: Endpoint[]) => {
+    items = endpoints
+      .sort((a, b) => a.port - b.port || a.id.localeCompare(b.id))
+      .map((endpoint) => new PortItem(endpoint));
+    view.message = undefined;
+    changes.fire();
+  };
+
   const load = (): Promise<void> => {
     if (loading) return loading;
     loading = (async () => {
       try {
         const endpoints = await client.list();
         if (disposed) return;
-        items = endpoints
-          .sort((a, b) => a.port - b.port)
-          .map((endpoint) => new PortItem(endpoint));
-        view.message = undefined;
-        changes.fire();
+        display(endpoints);
       } catch (error) {
         if (disposed) return;
         view.message = vscode.l10n.t(
@@ -82,19 +90,15 @@ export function registerPorts(
     }
   };
 
-  const selectEndpoint = async (
-    port?: number,
-  ): Promise<Endpoint | undefined> => {
+  const selectEndpoint = async (id?: string): Promise<Endpoint | undefined> => {
     await load();
-    if (port !== undefined) {
-      const endpoint = items.find(
-        (item) => item.endpoint.port === port,
-      )?.endpoint;
+    if (id !== undefined) {
+      const endpoint = items.find((item) => item.endpoint.id === id)?.endpoint;
       if (!endpoint)
         throw new Error(
           vscode.l10n.t(
             "Port {0} is no longer published. Refresh and select it again.",
-            port,
+            id,
           ),
         );
       return endpoint;
@@ -110,6 +114,7 @@ export function registerPorts(
         items.map(({ endpoint }) => ({
           label: endpoint.label,
           description: `${endpoint.port} · ${visibilityLabel(endpoint.visibility)}`,
+          detail: endpoint.id,
           endpoint,
         })),
         { title: vscode.l10n.t("Select a port") },
@@ -118,7 +123,7 @@ export function registerPorts(
   };
 
   const run =
-    (operation: (item?: PortItem) => Promise<void>) =>
+    (operation: (item?: PortItem) => Promise<Endpoint[] | undefined>) =>
     async (item?: PortItem) => {
       if (busy || disposed) return;
       busy = true;
@@ -128,7 +133,9 @@ export function registerPorts(
         true,
       );
       try {
-        await operation(item);
+        await loading;
+        const updated = await operation(item);
+        if (updated && !disposed) display(updated);
       } catch (error) {
         if (!disposed)
           showOperationError(
@@ -136,13 +143,13 @@ export function registerPorts(
             vscode.l10n.t("Codespace port operation failed"),
             error,
           );
-      } finally {
         // A failed reply does not prove the endpoint declaration was unchanged.
         try {
           await load();
         } catch (error) {
           output.appendLine(String(error));
         }
+      } finally {
         busy = false;
         await vscode.commands.executeCommand(
           "setContext",
@@ -184,13 +191,13 @@ export function registerPorts(
         if (label === undefined) return;
         const visibility = await selectVisibility();
         if (visibility)
-          await client.set({ port, label: label.trim(), visibility });
+          return client.set({ port, label: label.trim(), visibility });
       }),
     ),
     vscode.commands.registerCommand(
       "giteaCodespace.ports.remove",
       run(async (item) => {
-        const endpoint = await selectEndpoint(item?.endpoint.port);
+        const endpoint = await selectEndpoint(item?.endpoint.id);
         if (!endpoint) return;
         const confirmed = await vscode.window.showWarningMessage(
           vscode.l10n.t(
@@ -200,7 +207,7 @@ export function registerPorts(
           { modal: true },
           vscode.l10n.t("Unpublish port"),
         );
-        if (confirmed) await client.delete(endpoint.port);
+        if (confirmed) return client.delete(endpoint.id);
       }),
     ),
   );
@@ -209,7 +216,7 @@ export function registerPorts(
       vscode.commands.registerCommand(
         `giteaCodespace.ports.${field === "label" ? "rename" : "visibility"}`,
         run(async (item) => {
-          const endpoint = await selectEndpoint(item?.endpoint.port);
+          const endpoint = await selectEndpoint(item?.endpoint.id);
           if (!endpoint) return;
           const value =
             field === "label"
@@ -222,14 +229,43 @@ export function registerPorts(
               : await selectVisibility(endpoint.visibility);
           if (value === undefined) return;
           // Preserve fields that may have changed while the input was open.
-          const current = await selectEndpoint(endpoint.port);
+          const current = await selectEndpoint(endpoint.id);
           if (current)
-            await client.set(
+            return client.set(
               field === "label"
                 ? { ...current, label: value.trim() }
                 : { ...current, visibility: value as EndpointVisibility },
             );
         }),
+      ),
+    );
+  }
+  for (const action of ["open", "copy", "copyPublic"] as const) {
+    context.subscriptions.push(
+      vscode.commands.registerCommand(
+        `giteaCodespace.ports.${action}`,
+        async (item?: PortItem) => {
+          try {
+            const endpoint = item?.endpoint ?? (await selectEndpoint());
+            if (!endpoint) return;
+            if (action === "copyPublic" && endpoint.visibility !== "public") {
+              throw new Error(vscode.l10n.t("This port is private"));
+            }
+            const address =
+              action === "copyPublic" ? endpoint.url : endpoint.open_url;
+            if (!address)
+              throw new Error(vscode.l10n.t("Port address is not available"));
+            if (action === "open")
+              await vscode.env.openExternal(vscode.Uri.parse(address));
+            else await vscode.env.clipboard.writeText(address);
+          } catch (error) {
+            showOperationError(
+              output,
+              vscode.l10n.t("Could not open or copy port address"),
+              error,
+            );
+          }
+        },
       ),
     );
   }
@@ -275,8 +311,10 @@ function visibilityLabel(visibility: EndpointVisibility): string {
 }
 
 function validateLabel(value: string): string | undefined {
-  const length = new TextEncoder().encode(value.trim()).length;
-  if (length < 1 || length > 128)
-    return vscode.l10n.t("Enter a label between 1 and 128 bytes");
+  const label = value.trim();
+  if (!label || [...label].length > 64 || /[\p{Cc}<>]/u.test(label))
+    return vscode.l10n.t(
+      "Enter a label of 1 to 64 characters without control characters or angle brackets",
+    );
   return undefined;
 }

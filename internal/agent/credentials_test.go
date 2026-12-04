@@ -50,6 +50,7 @@ func TestAccessEnvironmentFileRoundTripAndReplacement(t *testing.T) {
 		{Name: "MULTILINE", Value: "first\\\nsecond\n"},
 		{Name: "UNICODE", Value: "\u4e2d\u6587"},
 	}, "https://gitea.example.com", "first-token", map[string]string{
+		"CODESPACE_WEB_URL":  "https://workspace.example.com/",
 		"CODESPACE_SSH_HOST": "ssh.example.com", "CODESPACE_SSH_PORT": "2222", "CODESPACE_SSH_USER": "cs-933ef4a9-54c7-4f36-aad9-32ea72c4c986",
 	})
 	require.NoError(t, err)
@@ -91,6 +92,7 @@ func TestAccessEnvironmentFileRoundTripAndReplacement(t *testing.T) {
 		expected := "CODESPACE_SSH_HOST=\"" + environment["CODESPACE_SSH_HOST"] + "\"\n" +
 			"CODESPACE_SSH_PORT=\"2222\"\n" +
 			"CODESPACE_SSH_USER=\"cs-933ef4a9-54c7-4f36-aad9-32ea72c4c986\"\n" +
+			"CODESPACE_WEB_URL=\"https://workspace.example.com/\"\n" +
 			"EMPTY_VALUE=\"\"\n" +
 			"GITEA_INSTANCE_URL=\"https://gitea.example.com\"\n" +
 			"GITEA_TOKEN=\"" + token + "\"\n" +

@@ -12,10 +12,17 @@ const endpointCLI = "/usr/local/bin/gitea-codespace-endpoint";
 export type EndpointVisibility = "authenticated" | "public";
 
 export interface Endpoint {
+  id: string;
   port: number;
   label: string;
   visibility: EndpointVisibility;
+  url: string;
+  open_url: string;
 }
+
+export type EndpointInput = Pick<Endpoint, "port" | "label" | "visibility"> & {
+  id?: string;
+};
 
 interface EndpointList {
   version: number;
@@ -38,7 +45,7 @@ export function parseEndpointList(output: string): Endpoint[] {
       "The Codespace endpoint command returned an unsupported response",
     );
   }
-  const ports = new Set<number>();
+  const ids = new Set<string>();
   return document.endpoints.map((value) => {
     if (!value || typeof value !== "object") {
       throw new Error(
@@ -52,7 +59,11 @@ export function parseEndpointList(output: string): Endpoint[] {
       !Number.isInteger(port) ||
       port < 1 ||
       port > 65535 ||
+      typeof endpoint.id !== "string" ||
+      !endpoint.id ||
       typeof endpoint.label !== "string" ||
+      !validAddress(endpoint.url) ||
+      !validAddress(endpoint.open_url) ||
       (endpoint.visibility !== "authenticated" &&
         endpoint.visibility !== "public")
     ) {
@@ -60,14 +71,29 @@ export function parseEndpointList(output: string): Endpoint[] {
         "The Codespace endpoint command returned an invalid endpoint",
       );
     }
-    if (ports.has(port)) {
+    if (ids.has(endpoint.id)) {
       throw new Error(
-        `The Codespace endpoint command returned duplicate port ${port}`,
+        `The Codespace endpoint command returned duplicate ID ${endpoint.id}`,
       );
     }
-    ports.add(port);
+    ids.add(endpoint.id);
     return endpoint as Endpoint;
   });
+}
+
+function validAddress(value: unknown): value is string {
+  if (value === "") return true;
+  if (typeof value !== "string") return false;
+  try {
+    const url = new URL(value);
+    return (
+      (url.protocol === "https:" || url.protocol === "http:") &&
+      !url.username &&
+      !url.password
+    );
+  } catch {
+    return false;
+  }
 }
 
 export class RuntimeCommand {
@@ -132,19 +158,23 @@ export class EndpointClient extends RuntimeCommand {
     return parseEndpointList(stdout);
   }
 
-  async set(endpoint: Endpoint): Promise<void> {
+  async set(endpoint: EndpointInput): Promise<Endpoint[]> {
     const arguments_ = [
       "set",
-      String(endpoint.port),
+      endpoint.id ?? String(endpoint.port),
       "--label",
       endpoint.label,
+      `--public=${endpoint.visibility === "public"}`,
+      "--format",
+      "json",
     ];
-    if (endpoint.visibility === "public") arguments_.push("--public");
-    await this.run(arguments_);
+    return parseEndpointList((await this.run(arguments_)).stdout);
   }
 
-  async delete(port: number): Promise<void> {
-    await this.run(["delete", String(port)]);
+  async delete(id: string): Promise<Endpoint[]> {
+    return parseEndpointList(
+      (await this.run(["delete", id, "--format", "json"])).stdout,
+    );
   }
 }
 

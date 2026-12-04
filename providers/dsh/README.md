@@ -104,15 +104,16 @@ adjust an existing codespace.
 ## Codespace ports
 
 The bundled Codespace plugin provides a **Codespace → Ports** tab for listing,
-publishing, editing, and removing Gateway endpoints. Changes are shared with
-the Dev Container command and other Codespace IDE plugins.
+publishing, opening, copying, editing, and removing Gateway endpoints. Changes
+are shared with the Dev Container command and other Codespace IDE plugins.
 
-The `/ports` command exposes the same operations in a DSH conversation:
+Use `/ports` in a DSH conversation to manage ports or print their opening addresses:
 
 ```text
 /ports
 /ports publish 3000 authenticated Web application
 /ports publish 8080 public Public preview
+/ports url 3000
 /ports remove 8080
 ```
 
@@ -120,6 +121,12 @@ The model can use `codespace_list_ports`, `codespace_publish_port`, and
 `codespace_unpublish_port` when a task needs to inspect or change published
 ports. Authenticated access is the default; public access must be selected
 explicitly because it allows requests without a Codespace user session.
+Opening a private port reuses the current browser's workspace session. The
+normal copy action returns this opening address; public ports also offer
+**Copy public address** for sharing the application directly. Command and model
+output includes the opening address and endpoint ID. Use the ID for removal or
+URL lookup when Compose services share a port number. The CLI's JSON output
+provides both addresses; see [Publish application ports](../../README.md#publish-application-ports).
 
 ## SSH access
 

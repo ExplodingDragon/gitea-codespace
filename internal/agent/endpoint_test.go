@@ -29,7 +29,7 @@ func TestRuntimeEndpointStateUpdatesPublishedTarget(t *testing.T) {
 	identity := VolumeIdentity{SiteUID: "site", ResourceUID: "resource", CodespaceID: 1}
 	journal, err := OpenJournal(directory, identity)
 	require.NoError(t, err)
-	runtime := &Runtime{Journal: journal}
+	runtime := &Runtime{Journal: journal, ConnectionEnvironment: map[string]string{runtimeendpoint.WebURLEnvironment: "https://workspace.example.test:8443/"}}
 	require.NoError(t, runtime.replaceConfiguredEndpoints([]*codespacev1.RuntimeEndpoint{{EndpointId: "port-3000", Label: "API", Port: 3000}}))
 	state := &devcontainer.State{
 		Version: devcontainer.StateFormatVersion, ID: "environment", OwnerID: "resource",
@@ -55,20 +55,30 @@ func TestRuntimeEndpointStateUpdatesPublishedTarget(t *testing.T) {
 	defer release()
 	t.Cleanup(runtime.closeNetworkAccess)
 
-	endpoints, err := runtime.setEndpoint(&codespacev1.RuntimeEndpoint{EndpointId: "port-8080", Label: "Preview", Public: true, Port: 8080})
+	changes := runtime.TargetChanges()
+	err = runtime.setEndpoint(&codespacev1.RuntimeEndpoint{EndpointId: "port-8080", Label: "Preview", Public: true, Port: 8080, Url: "https://untrusted.example.test/"})
 	require.NoError(t, err)
-	require.Len(t, endpoints, 2)
+	listed, err := runtime.listEndpoints()
+	require.NoError(t, err)
+	require.Len(t, listed, 2)
+	select {
+	case <-changes:
+	default:
+		t.Fatal("endpoint update did not notify the access target publisher")
+	}
+	require.Equal(t, "https://port-8080-workspace.example.test:8443/", listed[1].Url)
 	updated := runtime.CurrentAccessTarget()
 	require.EqualValues(t, 2, updated.Version)
 	require.Equal(t, "/workspaces/project", updated.WorkspaceFolder)
 	require.Len(t, updated.Endpoints, 3)
 	require.True(t, updated.Endpoints[2].Endpoint.Public)
+	require.Empty(t, updated.Endpoints[2].Endpoint.Url)
 	require.Equal(t, runtimeendpoint.WorkspaceEndpointID, updated.Endpoints[0].Endpoint.EndpointId)
 	require.NoError(t, accessCtx.Err(), "endpoint publication preserves existing network streams")
 	require.Empty(t, accessTargetForContainer(1, "container", "/workspaces/project", false, nil, nil).Endpoints)
 
 	runtime.setAccessState(accessTargetForContainer(3, "container", "/workspaces/project", false, runtime.endpoints, nil), nil)
-	_, err = runtime.setEndpoint(&codespacev1.RuntimeEndpoint{EndpointId: "port-9090", Label: "Metrics", Port: 9090})
+	err = runtime.setEndpoint(&codespacev1.RuntimeEndpoint{EndpointId: "port-9090", Label: "Metrics", Port: 9090})
 	require.NoError(t, err)
 	updated = runtime.CurrentAccessTarget()
 	require.Len(t, updated.Endpoints, 3)
@@ -87,10 +97,11 @@ func TestRuntimeEndpointStateUpdatesPublishedTarget(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, journal.Close()) })
 	recovered := &Runtime{Journal: journal}
-	endpoints, err = recovered.listEndpoints()
+	endpoints, err := recovered.listEndpoints()
 	require.NoError(t, err)
 	require.Len(t, endpoints, 3)
 	require.EqualValues(t, 9090, endpoints[2].Port)
+	require.Empty(t, endpoints[1].Url)
 }
 
 func TestRuntimeEndpointServiceOverUnixSocket(t *testing.T) {

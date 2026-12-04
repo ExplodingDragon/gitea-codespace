@@ -2,6 +2,8 @@ import { useCallback, useEffect, useId, useState } from 'react'
 import {
   Button,
   IconEditOutlineRegular,
+  IconCopyOutlineRegular,
+  IconCheckOutlineRegular,
   IconChevronDownOutlineRegular,
   IconGlobeOutlineRegular,
   IconLinkOutlineRegular,
@@ -11,9 +13,10 @@ import {
   Input,
   Menu,
   Tooltip,
+  writeClipboard,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
-import type { Endpoint, EndpointVisibility } from '../types.ts'
+import type { Endpoint, EndpointInput, EndpointVisibility } from '../types.ts'
 import type { CodespacePortsKey } from './locales.ts'
 import css from './PortsPanel.module.css'
 import page from './CodespacePanel.module.css'
@@ -28,14 +31,14 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
 /** Browser operations injected into the Ports panel. */
 export interface PortsPanelInjected {
   list: () => Promise<Endpoint[]>
-  publish: (endpoint: Endpoint) => Promise<Endpoint[]>
-  unpublish: (port: number) => Promise<Endpoint[]>
+  publish: (endpoint: EndpointInput) => Promise<Endpoint[]>
+  unpublish: (id: string) => Promise<Endpoint[]>
 }
 
 export type PortsPanelProps = PortsPanelInjected & PropsLocale<'codespace.ports'>
 
 interface EditorState {
-  originalPort?: number
+  id?: string
   port: string
   label: string
   visibility: EndpointVisibility
@@ -52,6 +55,9 @@ export function PortsPanel({ list, publish, unpublish, t }: PortsPanelProps) {
   const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading')
   const [error, setError] = useState('')
   const [pending, setPending] = useState(false)
+  const [menuID, setMenuID] = useState<string | null>(null)
+  const [copiedID, setCopiedID] = useState('')
+  const [manualCopy, setManualCopy] = useState('')
   const busy = pending || status === 'loading'
 
   const refresh = useCallback(async (): Promise<void> => {
@@ -68,6 +74,14 @@ export function PortsPanel({ list, publish, unpublish, t }: PortsPanelProps) {
 
   useEffect(() => { void refresh() }, [refresh])
 
+  const copy = async (endpoint: Endpoint, direct = false): Promise<void> => {
+    const address = direct ? endpoint.url : endpoint.open_url
+    const success = await writeClipboard(address)
+    setCopiedID(success ? endpoint.id : '')
+    setManualCopy(success ? '' : address)
+    setError(success ? '' : t('copyManually'))
+  }
+
   const mutate = async (operation: () => Promise<Endpoint[]>, closeEditor: boolean): Promise<void> => {
     if (busy) return
     setPending(true)
@@ -78,6 +92,7 @@ export function PortsPanel({ list, publish, unpublish, t }: PortsPanelProps) {
       setStatus('ready')
     } catch (problem: unknown) {
       setError(problem instanceof Error ? problem.message : String(problem))
+      setStatus('error')
     } finally {
       setPending(false)
     }
@@ -91,12 +106,11 @@ export function PortsPanel({ list, publish, unpublish, t }: PortsPanelProps) {
       return
     }
     const label = editor.label.trim()
-    const bytes = new TextEncoder().encode(label).length
-    if (bytes < 1 || bytes > 128) {
+    if (!label || Array.from(label).length > 64 || /[\p{Cc}<>]/u.test(label)) {
       setError(t('invalidLabel'))
       return
     }
-    await mutate(() => publish({ port, label, visibility: editor.visibility }), true)
+    await mutate(() => publish({ id: editor.id, port, label, visibility: editor.visibility }), true)
   }
 
   return <section aria-label={t('title')}>
@@ -117,7 +131,7 @@ export function PortsPanel({ list, publish, unpublish, t }: PortsPanelProps) {
     {editor !== null && <div className={css.editor}>
       <label>
         <span>{t('port')}</span>
-        <Input type="number" min={1} max={65535} value={editor.port} disabled={editor.originalPort !== undefined || pending}
+        <Input type="number" min={1} max={65535} value={editor.port} disabled={editor.id !== undefined || pending}
           onChange={(event) => { setEditor({ ...editor, port: event.target.value }) }} />
       </label>
       <label>
@@ -145,16 +159,17 @@ export function PortsPanel({ list, publish, unpublish, t }: PortsPanelProps) {
       <span>{error}</span>
       {status === 'error' && <Button size="sm" variant="outline" disabled={pending} onClick={() => { void refresh() }}>{t('retry')}</Button>}
     </div>}
+    {manualCopy && <Input aria-label={t('copyAddress')} value={manualCopy} readOnly onFocus={(event) => { event.currentTarget.select() }} />}
 
     {status === 'loading' && endpoints.length === 0
       ? <p className={page.feedback}>{t('loading')}</p>
       : endpoints.length === 0
         ? status === 'ready' && <p className={page.feedback}>{t('empty')}</p>
         : <div className={css.list}>
-          {endpoints.map(endpoint => <div className={css.row} key={endpoint.port}>
+          {endpoints.map(endpoint => <div className={css.row} key={endpoint.id}>
             <div className={css.portIcon} aria-hidden><IconLinkOutlineRegular size={18} /></div>
             <div className={css.endpoint}>
-              <strong>{endpoint.label}</strong>
+              <strong title={endpoint.id}>{endpoint.label}</strong>
               <span>:{endpoint.port}</span>
             </div>
             <span className={css.visibility}>
@@ -162,18 +177,35 @@ export function PortsPanel({ list, publish, unpublish, t }: PortsPanelProps) {
               {t(endpoint.visibility)}
             </span>
             <div className={css.rowActions}>
-              <Tooltip label={t('edit')} portal>
-                <Button className={page.iconButton} size="sm" variant="ghost" aria-label={t('edit')} disabled={busy}
-                  onClick={() => { setEditor({ originalPort: endpoint.port, port: String(endpoint.port), label: endpoint.label, visibility: endpoint.visibility }); setVisibilityMenu(false); setError('') }}>
-                  <IconEditOutlineRegular size={16} />
+              <Tooltip label={t('open')} portal>
+                <Button className={page.iconButton} size="sm" variant="ghost" aria-label={t('open')} disabled={!endpoint.open_url}
+                  onClick={() => { window.open(endpoint.open_url, '_blank', 'noopener,noreferrer') }}>
+                  <IconLinkOutlineRegular size={16} />
                 </Button>
               </Tooltip>
-              <Tooltip label={t('unpublish')} portal>
-                <Button className={page.iconButton} size="sm" variant="ghost" aria-label={t('unpublish')} disabled={busy}
-                  onClick={() => { void mutate(() => unpublish(endpoint.port), editor?.originalPort === endpoint.port) }}>
-                  <IconTrashOutlineRegular size={16} />
+              <Tooltip label={t(copiedID === endpoint.id ? 'copied' : 'copyAddress')} portal>
+                <Button className={page.iconButton} size="sm" variant="ghost" aria-label={t('copyAddress')} disabled={!endpoint.open_url}
+                  onClick={() => { void copy(endpoint) }}>
+                  {copiedID === endpoint.id ? <IconCheckOutlineRegular size={16} /> : <IconCopyOutlineRegular size={16} />}
                 </Button>
               </Tooltip>
+              <Menu open={menuID === endpoint.id} onClose={() => { setMenuID(null) }} align="end" portal
+                items={[
+                  { id: 'edit', label: t('edit'), icon: <IconEditOutlineRegular size={16} /> },
+                  ...(endpoint.visibility === 'public' && endpoint.url ? [{ id: 'copyPublic', label: t('copyPublic'), icon: <IconCopyOutlineRegular size={16} /> }] : []),
+                  { id: 'remove', label: t('unpublish'), icon: <IconTrashOutlineRegular size={16} /> },
+                ]}
+                onSelect={(action) => {
+                  setMenuID(null)
+                  if (action === 'edit') {
+                    setEditor({ id: endpoint.id, port: String(endpoint.port), label: endpoint.label, visibility: endpoint.visibility }); setVisibilityMenu(false); setError('')
+                  } else if (action === 'copyPublic') void copy(endpoint, true)
+                  else void mutate(() => unpublish(endpoint.id), editor?.id === endpoint.id)
+                }}
+                anchor={<Button className={page.iconButton} size="sm" variant="ghost" aria-label={t('more')} disabled={busy}
+                  aria-haspopup="menu" aria-expanded={menuID === endpoint.id} onClick={() => { setMenuID(menuID === endpoint.id ? null : endpoint.id) }}>
+                  <IconChevronDownOutlineRegular size={16} />
+                </Button>} />
             </div>
           </div>)}
         </div>}

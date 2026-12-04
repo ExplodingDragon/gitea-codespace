@@ -7,7 +7,7 @@ import { EndpointClient } from './endpoint.ts'
 import { endpointTools } from './tools.ts'
 import { USBClient } from './usb.ts'
 import { registerUSBCommands } from './usb-commands.ts'
-import type { Endpoint, SSHConnection, USBList, USBStatus } from './types.ts'
+import type { Endpoint, EndpointInput, SSHConnection, USBList, USBStatus } from './types.ts'
 import { readSSHConnection } from './connection.ts'
 
 export type * from './types.ts'
@@ -42,18 +42,14 @@ export class CodespaceEndpointService extends TypertRemoteService {
 
   /** Add or replace a runtime endpoint, then return the authoritative set. */
   @Remote
-  async publish(endpoint: Endpoint): Promise<Endpoint[]> {
-    const signal = this.ctx.invocation?.signal
-    await this.endpoints.publish(endpoint, signal)
-    return this.endpoints.list(signal)
+  publish(endpoint: EndpointInput): Promise<Endpoint[]> {
+    return this.endpoints.publish(endpoint, this.ctx.invocation?.signal)
   }
 
   /** Remove a runtime endpoint, then return the authoritative set. */
   @Remote
-  async unpublish(port: number): Promise<Endpoint[]> {
-    const signal = this.ctx.invocation?.signal
-    await this.endpoints.unpublish(port, signal)
-    return this.endpoints.list(signal)
+  unpublish(id: string): Promise<Endpoint[]> {
+    return this.endpoints.unpublish(id, this.ctx.invocation?.signal)
   }
 
   @Remote

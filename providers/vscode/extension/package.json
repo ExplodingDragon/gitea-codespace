@@ -31,6 +31,20 @@
   "contributes": {
     "commands": [
       {
+        "command": "giteaCodespace.ports.open",
+        "title": "%command.open%",
+        "icon": "$(link-external)"
+      },
+      {
+        "command": "giteaCodespace.ports.copy",
+        "title": "%command.copy%",
+        "icon": "$(copy)"
+      },
+      {
+        "command": "giteaCodespace.ports.copyPublic",
+        "title": "%command.copyPublic%"
+      },
+      {
         "command": "giteaCodespace.ports.add",
         "title": "%command.add%",
         "icon": "$(add)",
@@ -146,19 +160,34 @@
       ],
       "view/item/context": [
         {
-          "command": "giteaCodespace.ports.rename",
-          "when": "view == giteaCodespace.ports && viewItem == codespacePort",
+          "command": "giteaCodespace.ports.open",
+          "when": "view == giteaCodespace.ports",
           "group": "inline@1"
         },
         {
-          "command": "giteaCodespace.ports.visibility",
-          "when": "view == giteaCodespace.ports && viewItem == codespacePort",
+          "command": "giteaCodespace.ports.copy",
+          "when": "view == giteaCodespace.ports",
           "group": "inline@2"
         },
         {
+          "command": "giteaCodespace.ports.copyPublic",
+          "when": "view == giteaCodespace.ports && viewItem == codespacePortPublic",
+          "group": "1_address"
+        },
+        {
+          "command": "giteaCodespace.ports.rename",
+          "when": "view == giteaCodespace.ports",
+          "group": "2_edit@1"
+        },
+        {
+          "command": "giteaCodespace.ports.visibility",
+          "when": "view == giteaCodespace.ports",
+          "group": "2_edit@2"
+        },
+        {
           "command": "giteaCodespace.ports.remove",
-          "when": "view == giteaCodespace.ports && viewItem == codespacePort",
-          "group": "inline@3"
+          "when": "view == giteaCodespace.ports",
+          "group": "3_remove"
         },
         {
           "command": "giteaCodespace.usb.detach",

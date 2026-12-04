@@ -13,5 +13,8 @@
   "usb.attach": "USB デバイスを接続",
   "usb.detach": "USB デバイスを切断",
   "ssh.copy": "Codespace: SSH コマンドをコピー",
-  "usb.copyTunnel": "USB トンネルコマンドをコピー"
+  "usb.copyTunnel": "USB トンネルコマンドをコピー",
+  "command.open": "Codespace: ブラウザーでポートを開く",
+  "command.copy": "Codespace: ポートを開くアドレスをコピー",
+  "command.copyPublic": "Codespace: 公開アドレスをコピー"
 }

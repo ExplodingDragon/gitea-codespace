@@ -3,55 +3,43 @@ import type { CommandResult } from '@deepseek-ai/dsh-commands'
 import type { EndpointClient } from './endpoint.ts'
 import type { Endpoint, EndpointVisibility } from './types.ts'
 
-const USAGE = 'Usage: /ports [list | publish <port> <authenticated|public> <label> | remove <port>]'
+const USAGE = 'Usage: /ports [list | publish <port> <authenticated|public> <label> | remove <id> | url <id>]'
 
-/** Parsed `/ports` operation. */
-export type PortsCommand =
-  | { kind: 'list' }
-  | { kind: 'publish'; endpoint: Endpoint }
-  | { kind: 'remove'; port: number }
-
-/** Parse the complete argument tail of `/ports`. */
-export function parsePortsCommand(rawInput: string): PortsCommand {
-  const input = rawInput.trim()
-  if (input === '' || input === 'list') return { kind: 'list' }
-
-  const remove = /^remove\s+(\d+)$/u.exec(input)
-  if (remove !== null) return { kind: 'remove', port: parsePort(remove[1]) }
-
-  const publish = /^publish\s+(\d+)\s+(authenticated|public)\s+(.+)$/u.exec(input)
-  if (publish !== null) {
-    return {
-      kind: 'publish',
-      endpoint: {
-        port: parsePort(publish[1]),
-        visibility: publish[2] as EndpointVisibility,
-        label: publish[3]?.trim() ?? '',
-      },
-    }
-  }
-  throw new Error(USAGE)
-}
-
-/** Run one parsed command through the shared endpoint client. */
+/** Execute `/ports` through the same endpoint client as Remote and model tools. */
 export async function executePortsCommand(
   endpointClient: EndpointClient,
   rawInput: string,
   signal?: AbortSignal,
 ): Promise<CommandResult> {
   try {
-    const command = parsePortsCommand(rawInput)
-    switch (command.kind) {
-      case 'list':
-        return { kind: 'success', text: formatEndpoints(await endpointClient.list(signal)) }
-      case 'publish': {
-        const endpoint = await endpointClient.publish(command.endpoint, signal)
-        return { kind: 'success', text: `Published ${formatEndpoint(endpoint)}.` }
-      }
-      case 'remove':
-        await endpointClient.unpublish(command.port, signal)
-        return { kind: 'success', text: `Unpublished port ${command.port}.` }
+    const input = rawInput.trim()
+    if (input === '' || input === 'list') {
+      return { kind: 'success', text: formatEndpoints(await endpointClient.list(signal)) }
     }
+    const selected = /^(remove|url)\s+(\S+)$/u.exec(input)
+    if (selected?.[2]) {
+      const id = selected[2]
+      if (selected[1] === 'remove') {
+        await endpointClient.unpublish(id, signal)
+        return { kind: 'success', text: `Unpublished ${id}.` }
+      }
+      const endpoints = await endpointClient.list(signal)
+      const matches = endpoints.filter(endpoint => endpoint.id === id || String(endpoint.port) === id)
+      const endpoint = matches[0]
+      if (matches.length !== 1 || !endpoint) throw new Error('Select one endpoint ID from /ports list')
+      if (!endpoint.open_url) throw new Error('Port address is not available')
+      return { kind: 'success', text: endpoint.open_url }
+    }
+    const publish = /^publish\s+(\d+)\s+(authenticated|public)\s+(.+)$/u.exec(input)
+    if (publish !== null) {
+      const endpoints = await endpointClient.publish({
+        port: Number(publish[1]),
+        visibility: publish[2] as EndpointVisibility,
+        label: publish[3]?.trim() ?? '',
+      }, signal)
+      return { kind: 'success', text: `Port publication updated.\n${formatEndpoints(endpoints)}` }
+    }
+    throw new Error(USAGE)
   } catch (error: unknown) {
     return { kind: 'error', text: error instanceof Error ? error.message : String(error) }
   }
@@ -62,7 +50,7 @@ export function registerPortsCommand(ctx: Context, endpointClient: EndpointClien
   ctx.commands.register({
     name: 'ports',
     description: 'List and manage ports published from this Codespace',
-    input: { hint: '[list | publish <port> <authenticated|public> <label> | remove <port>]' },
+    input: { hint: '[list | publish <port> <authenticated|public> <label> | remove <id> | url <id>]' },
     handler: invocation => executePortsCommand(endpointClient, invocation.rawInput, invocation.signal),
   })
 }
@@ -70,17 +58,5 @@ export function registerPortsCommand(ctx: Context, endpointClient: EndpointClien
 /** Render the endpoint set for direct human and model output. */
 export function formatEndpoints(endpoints: readonly Endpoint[]): string {
   if (endpoints.length === 0) return 'No ports are published.'
-  return endpoints.map(formatEndpoint).join('\n')
-}
-
-function formatEndpoint(endpoint: Endpoint): string {
-  return `${endpoint.port} (${endpoint.visibility}): ${endpoint.label}`
-}
-
-function parsePort(value: string | undefined): number {
-  const port = Number(value)
-  if (!Number.isSafeInteger(port) || port < 1 || port > 65535) {
-    throw new Error('Port must be an integer between 1 and 65535')
-  }
-  return port
+  return endpoints.map(endpoint => `${endpoint.id} (${endpoint.port}, ${endpoint.visibility}): ${endpoint.label}\n${endpoint.open_url}`).join('\n')
 }

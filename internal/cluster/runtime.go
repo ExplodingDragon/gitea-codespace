@@ -17,6 +17,7 @@ import (
 	"gitea.dev/codespace/internal/certificates"
 	api "gitea.dev/codespace/internal/cluster/api/v1alpha1"
 	identitypkg "gitea.dev/codespace/internal/identity"
+	"gitea.dev/codespace/internal/runtimeendpoint"
 	"gitea.dev/codespace/internal/runtimeplatform"
 	"gitea.dev/codespace/internal/webide"
 	corev1 "k8s.io/api/core/v1"
@@ -175,7 +176,12 @@ func (r *RuntimeReconciler) Reconcile(ctx context.Context, request ctrl.Request)
 		if err != nil {
 			return r.condition(ctx, &cs, "InvalidRuntimeConfiguration", err)
 		}
+		workspaceURL, err := runtimeendpoint.WorkspaceURL(gatewayConfig.HTTP.PublicURL, string(cs.UID))
+		if err != nil {
+			return r.condition(ctx, &cs, "GatewayUnavailable", err)
+		}
 		created.Spec.Containers[0].Env = append(created.Spec.Containers[0].Env,
+			corev1.EnvVar{Name: runtimeendpoint.WebURLEnvironment, Value: workspaceURL},
 			corev1.EnvVar{Name: "CODESPACE_SSH_HOST", Value: strings.ToLower(strings.TrimSpace(host))},
 			corev1.EnvVar{Name: "CODESPACE_SSH_PORT", Value: strconv.Itoa(portNumber)},
 			corev1.EnvVar{Name: "CODESPACE_SSH_USER", Value: runtimeplatform.SSHUserPrefix + string(cs.UID)},

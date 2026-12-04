@@ -7,23 +7,21 @@ import { runtimeCommand, type CommandRunner } from '../src/cli.ts'
 
 describe('Codespace endpoint client', () => {
   it('parses, validates, sorts, and rejects duplicate versioned endpoints', () => {
-    expect(parseEndpointList(JSON.stringify({ version: 1, endpoints: [
-      { port: 8080, label: 'Docs', visibility: 'public' },
-      { port: 3000, label: 'App', visibility: 'authenticated' },
-    ] }))).toEqual([
-      { port: 3000, label: 'App', visibility: 'authenticated' },
-      { port: 8080, label: 'Docs', visibility: 'public' },
-    ])
-    expect(() => parseEndpointList('{')).toThrow(/invalid JSON/)
+    const endpoints = ['docs-3000', 'app-3000'].map(id => ({
+      id, port: 3000, label: id, visibility: 'authenticated',
+      url: `https://${id}-workspace.example.test/`,
+      open_url: `https://workspace.example.test/.gitea-codespace/ports/${id}`,
+    }))
+    expect(parseEndpointList(JSON.stringify({ version: 1, endpoints }))).toEqual([...endpoints].reverse())
+    expect(() => parseEndpointList('{')).toThrow(SyntaxError)
     expect(() => parseEndpointList('null')).toThrow(/unsupported response/)
     expect(() => parseEndpointList(JSON.stringify({ version: 2, endpoints: [] }))).toThrow(/unsupported response/)
     expect(() => parseEndpointList(JSON.stringify({ version: 1, endpoints: [
-      { port: 3000, label: '', visibility: 'authenticated' },
+      { ...endpoints[0], label: '' },
     ] }))).toThrow(/label/)
     expect(() => parseEndpointList(JSON.stringify({ version: 1, endpoints: [
-      { port: 3000, label: 'A', visibility: 'public' },
-      { port: 3000, label: 'B', visibility: 'authenticated' },
-    ] }))).toThrow(/duplicate port 3000/)
+      endpoints[0], endpoints[0],
+    ] }))).toThrow(/ID/)
   })
 
   it('builds exact mutation arguments and forwards cancellation', async () => {
@@ -34,11 +32,13 @@ describe('Codespace endpoint client', () => {
     const controller = new AbortController()
     await client.list(controller.signal)
     await client.publish({ port: 3000, label: ' App ', visibility: 'public' }, controller.signal)
-    await client.unpublish(3000, controller.signal)
+    await client.publish({ id: 'docs-3000', port: 3000, label: 'Docs', visibility: 'authenticated' }, controller.signal)
+    await client.unpublish('docs-3000', controller.signal)
     expect(runner.mock.calls).toEqual([
       [['list', '--format', 'json'], controller.signal],
-      [['set', '3000', '--label', 'App', '--public'], controller.signal],
-      [['delete', '3000'], controller.signal],
+      [['set', '3000', '--label', 'App', '--public=true', '--format', 'json'], controller.signal],
+      [['set', 'docs-3000', '--label', 'Docs', '--public=false', '--format', 'json'], controller.signal],
+      [['delete', 'docs-3000', '--format', 'json'], controller.signal],
     ])
     await expect(client.publish({ port: 0, label: 'App', visibility: 'authenticated' })).rejects.toThrow(/port/)
     await expect(client.publish({ port: 3000, label: '', visibility: 'authenticated' })).rejects.toThrow(/label/)
