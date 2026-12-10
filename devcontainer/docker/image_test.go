@@ -263,7 +263,8 @@ func TestPrepareImage(t *testing.T) {
 			require.NoError(t, err)
 			defer apiClient.Close()
 			compose := &recordingBuildCompose{}
-			engine := &Engine{client: apiClient, compose: compose, platform: &ocispec.Platform{OS: "linux", Architecture: "amd64"}, stdout: io.Discard, stderr: io.Discard}
+			var warnings bytes.Buffer
+			engine := &Engine{client: apiClient, compose: compose, platform: &ocispec.Platform{OS: "linux", Architecture: "amd64"}, stdout: io.Discard, stderr: &warnings}
 			image, digests, err := engine.prepareImage(t.Context(), "base", resolved, devcontainer.HostUser{UID: 1001, GID: 1001}, func(image ImageCustomization) error {
 				require.Equal(t, "devcontainer-user:test", image.BaseImage)
 				require.Equal(t, "developer", image.ContainerUser)
@@ -271,12 +272,22 @@ func TestPrepareImage(t *testing.T) {
 			}, nil)
 			require.NoError(t, err)
 			require.Equal(t, "devcontainer-customized:test", image)
+			require.Empty(t, warnings.String())
 			require.Contains(t, digests, "./feature")
 			if scenario == "local cache" {
 				require.Len(t, compose.builds, 2)
 			} else {
 				require.Len(t, compose.builds, 3)
 				require.Equal(t, "Dockerfile.features", compose.builds[0].Dockerfile)
+			}
+			for _, build := range compose.builds {
+				if scenario == "local cache" {
+					require.Len(t, build.CacheFrom, 1)
+					require.Len(t, build.CacheTo, 1)
+				} else {
+					require.Empty(t, build.CacheFrom)
+					require.Empty(t, build.CacheTo)
+				}
 			}
 			require.Contains(t, filepath.Base(compose.builds[len(compose.builds)-2].Context), "devcontainer-user-")
 			require.Contains(t, filepath.Base(compose.builds[len(compose.builds)-1].Context), "devcontainer-customization-")

@@ -449,9 +449,10 @@ func TestCacheControlAndRuntimeCredential(t *testing.T) {
 	operation := &codespacev1.OperationPayload{Command: &codespacev1.OperationPayload_Create{Create: &codespacev1.CreateOperationPayload{
 		Repository: &codespacev1.RepositoryCheckout{RepositoryId: 7}, GitIdentity: &codespacev1.GitIdentity{UserId: 9},
 	}}}
+	cs.Spec.Runtime.DevContainer.BuildCache = true
 	runtimeCache, err := server.runtimeCache(ctx, cs, operation)
 	require.NoError(t, err)
-	cacheNamespace := cachepkg.Namespace(secret.Data["registryKey"], string(site.UID), 7, 9)
+	cacheNamespace := cachepkg.Namespace(secret.Data["registryKey"], string(site.UID), 9)
 	require.Equal(t, "https://cache.codespace-system.svc/cache/"+cacheNamespace, runtimeCache.BuildRegistry)
 	require.Equal(t, "https://cache.codespace-system.svc/mirror/"+configpkg.CacheUpstreamID("ghcr.io:5443"), runtimeCache.Mirrors["ghcr.io:5443"])
 	credential := runtimeCache.Credentials["cache.codespace-system.svc"]
@@ -461,18 +462,42 @@ func TestCacheControlAndRuntimeCredential(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, cacheNamespace, verified.Namespace)
 	require.True(t, verified.Policy.Build)
-	require.Equal(t, "template", runtimeCache.BuildScope)
+	require.Equal(t, "7/template", runtimeCache.BuildScope)
 	operation.GetCreate().DevContainer = &codespacev1.DevContainerConfiguration{Source: &codespacev1.DevContainerConfiguration_RepositoryPath{RepositoryPath: ".devcontainer/go/../devcontainer.json"}}
 	configured, err := server.runtimeCache(ctx, cs, operation)
 	require.NoError(t, err)
-	require.Equal(t, "repository:.devcontainer/devcontainer.json", configured.BuildScope)
-	cs.Spec.Runtime.DevContainer.GiteaCLI = !cs.Spec.Runtime.DevContainer.GiteaCLI
-	unchanged, err := server.runtimeCache(ctx, cs, operation)
+	require.Equal(t, "7/repository:.devcontainer/devcontainer.json", configured.BuildScope)
+	operation.GetCreate().Repository.RepositoryId = 8
+	otherRepository, err := server.runtimeCache(ctx, cs, operation)
 	require.NoError(t, err)
-	require.Equal(t, configured.BuildScope, unchanged.BuildScope)
+	require.Equal(t, configured.BuildRegistry, otherRepository.BuildRegistry)
+	require.Equal(t, "8/repository:.devcontainer/devcontainer.json", otherRepository.BuildScope)
+	operation.GetCreate().Repository.RepositoryId = 7
+	cs.Spec.Runtime.DevContainer.BuildCache = false
+	mirrorOnly, err := server.runtimeCache(ctx, cs, operation)
+	require.NoError(t, err)
+	require.Empty(t, mirrorOnly.BuildRegistry)
+	require.Empty(t, mirrorOnly.BuildScope)
+	require.Equal(t, configured.Mirrors, mirrorOnly.Mirrors)
+	mirrorCredential, err := cachepkg.VerifyCredential(secret.Data["tokenKey"], component.Name, mirrorOnly.Credentials["cache.codespace-system.svc"].Password, time.Now())
+	require.NoError(t, err)
+	require.Equal(t, configpkg.CachePolicy{Public: true}, mirrorCredential.Policy)
+	component.Spec.Cache.Upstreams = nil
+	require.NoError(t, c.Update(ctx, component))
+	disabled, err := server.runtimeCache(ctx, cs, operation)
+	require.NoError(t, err)
+	require.Nil(t, disabled)
+	component.Spec.Cache.Upstreams = map[string]api.CacheUpstream{"ghcr.io:5443": {Allow: []string{"devcontainers/*"}}}
+	require.NoError(t, c.Update(ctx, component))
+	cs.Spec.Runtime.DevContainer.BuildCache = true
+	resuming, err := server.runtimeCache(ctx, cs, &codespacev1.OperationPayload{Command: &codespacev1.OperationPayload_Resume{Resume: &codespacev1.ResumeOperationPayload{}}})
+	require.NoError(t, err)
+	require.Nil(t, resuming)
 
 	var gcLease coordinationv1.Lease
 	require.NoError(t, c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: "cache-gc-" + component.Name}, &gcLease))
+	credentialUntil, err := cacheCredentialDeadline(&gcLease)
+	require.NoError(t, err)
 	fallback := testCacheComponent("cache-fallback", "cache-fallback-uid")
 	fallbackLease := ownerLease.DeepCopy()
 	fallbackLease.Name, fallbackLease.ResourceVersion = cacheOwnerLeaseName(fallback.Name), ""
@@ -522,7 +547,7 @@ func TestCacheControlAndRuntimeCredential(t *testing.T) {
 	require.Nil(t, idle)
 	grant, err := server.beginCacheGC(cacheContext, identity, material, sessionID, true)
 	require.NoError(t, err)
-	require.Equal(t, verified.ExpiresAt.UnixMilli(), grant.ReadyAtUnixMilliseconds)
+	require.Equal(t, credentialUntil.UnixMilli(), grant.ReadyAtUnixMilliseconds)
 	require.GreaterOrEqual(t, grant.ExpiresAtUnixMilliseconds-grant.ReadyAtUnixMilliseconds, cacheGCTTL.Milliseconds())
 	repeatedGrant, err := server.beginCacheGC(cacheContext, identity, material, sessionID, true)
 	require.NoError(t, err)
@@ -554,7 +579,7 @@ func TestCacheControlAndRuntimeCredential(t *testing.T) {
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(&gcLease), &gcLease))
 	protectedUntil, err := cacheCredentialDeadline(&gcLease)
 	require.NoError(t, err)
-	require.WithinDuration(t, verified.ExpiresAt, protectedUntil, 0)
+	require.WithinDuration(t, credentialUntil, protectedUntil, 0)
 	notDue, err := server.beginCacheGC(cacheContext, identity, material, sessionID, true)
 	require.NoError(t, err)
 	require.Nil(t, notDue)

@@ -27,6 +27,9 @@ var webIDEProviderPattern = regexp.MustCompile(`^[a-z0-9](?:[-a-z0-9]{0,30}[a-z0
 // Container configuration. It is copied into the Codespace runtime snapshot.
 type Configuration struct {
 	WebIDE WebIDEConfiguration `json:"webIDE"`
+	// BuildCache permits personal remote build caching across repositories.
+	// +kubebuilder:default=false
+	BuildCache bool `json:"buildCache"`
 	// GiteaCLI adds the CLI bundled with the platform image to the Dev Container.
 	GiteaCLI bool              `json:"giteaCLI"`
 	Features []InjectedFeature `json:"features,omitempty"`

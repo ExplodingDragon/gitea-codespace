@@ -42,7 +42,7 @@ type CacheS3Config struct {
 	SecretKey      string `json:"secret_key,omitempty"`
 }
 
-// CachePolicy limits a cache credential to the requested repository namespaces.
+// CachePolicy grants a cache credential access to public mirrors or private build caches.
 type CachePolicy struct {
 	Public bool `json:"public"`
 	Build  bool `json:"build"`

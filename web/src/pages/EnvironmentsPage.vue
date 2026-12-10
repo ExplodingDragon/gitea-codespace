@@ -157,6 +157,7 @@ function edit(item?: Resource<Environment>) {
           devContainer: {
             webIDE: {},
             giteaCLI: false,
+            buildCache: false,
             features: [],
             lifecycleScript: '',
           },

@@ -278,6 +278,26 @@ the Dev Container.
 - Check HTTPS access to the required public and enterprise services from the
   primary container, then repeat after stop and resume to verify its trust bundle.
 
+### Remote build cache
+
+Assign a Cache to the site, then enable **Remote build cache** on the environment
+template (`runtime.devContainer.buildCache`). It is off by default and is saved
+in each new instance's configuration snapshot. Public image mirrors operate
+independently, so a Cache can serve mirrors with remote build caching disabled.
+
+Build caches are private to a site UID and user ID. Within that scope, identical
+Feature build inputs reuse the completed image across repositories. BuildKit
+cache references remain separate by repository and build configuration so one
+repository's export preserves another's cache. Enable sharing for trusted
+repository code: templates that permit caching grant access to that user's
+cache, including private build outputs. The repository flag controls automatic
+cache use; these access permissions come from the template.
+
+See [Build caching](../../docs/build-cache.md) for repository settings and build
+credential handling. Stop and resume use local data retained in each instance's
+PVC. Disabling caching affects new cache use; existing remote data is reclaimed
+through the maintenance policy below.
+
 ### Cache maintenance
 
 Cache is cluster-internal and uses Manager's internal CA. Use a persistent

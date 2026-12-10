@@ -107,6 +107,9 @@ type CreateOptions struct {
 	PlatformDevices     PlatformDevices
 	FrozenLockfile      bool
 	Cache               devcontainer.CacheOptions
+	// MutateConfiguration applies caller-owned policy to the loaded repository
+	// configuration before validation of cache options or any Docker operations.
+	MutateConfiguration func(*devcontainer.ResolvedConfiguration) error
 	CustomizeImage      CustomizeImageFunc
 	PrepareLifecycle    PrepareLifecycleFunc
 	RunLifecycle        RunLifecycleFunc
@@ -241,7 +244,13 @@ func (e *Engine) Create(ctx context.Context, options CreateOptions) (_ *devconta
 	if err != nil {
 		return nil, err
 	}
-	if err := validateCacheOptions(options.Cache); err != nil {
+	resolved.Cache = options.Cache
+	if options.MutateConfiguration != nil {
+		if err := options.MutateConfiguration(resolved); err != nil {
+			return nil, err
+		}
+	}
+	if err := validateCacheOptions(resolved.Cache); err != nil {
 		return nil, err
 	}
 	composeProject := ""
@@ -255,7 +264,6 @@ func (e *Engine) Create(ctx context.Context, options CreateOptions) (_ *devconta
 		return nil, err
 	}
 	resolved.FrozenLockfile = options.FrozenLockfile
-	resolved.Cache = options.Cache
 	resolved.Configuration = devcontainer.Merge(resolved.Configuration, devcontainer.Configuration{Mounts: options.AdditionalMounts, ContainerEnv: options.ContainerEnv})
 	if err := e.checkHostRequirements(resolved.HostRequirements, resolved.Workspace); err != nil {
 		return nil, err

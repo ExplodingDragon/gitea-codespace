@@ -154,6 +154,13 @@ async function resolveImage() {
       <NCheckbox v-model:checked="configuration.giteaCLI">{{ t('environment.giteaCLIEnabled') }}</NCheckbox>
     </NFormItem>
   </div>
+  <h2>{{ t('environment.buildCacheSection') }}</h2>
+  <p class="section-help">{{ t('environment.buildCacheHelp') }}</p>
+  <div class="form-grid">
+    <NFormItem class="field-wide">
+      <NCheckbox v-model:checked="configuration.buildCache">{{ t('environment.buildCacheEnabled') }}</NCheckbox>
+    </NFormItem>
+  </div>
   <h2>{{ t('environment.featuresSection') }}</h2>
   <div class="form-grid">
     <NFormItem

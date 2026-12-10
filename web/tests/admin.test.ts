@@ -338,6 +338,8 @@ test('administration workflows preserve resource identity and validate cluster-b
     '{"settings":{"editor.tabSize":2},"extensions":["golang.go","redhat.vscode-yaml"]}',
   );
   await page.getByRole('checkbox', {name: 'Install the Gitea CLI'}).check();
+  await expect(page.getByRole('checkbox', {name: 'Enable remote build cache'})).not.toBeChecked();
+  await page.getByRole('checkbox', {name: 'Enable remote build cache'}).check();
   await page.getByRole('checkbox', {name: 'Use an outbound proxy'}).check();
   await field('HTTP proxy').fill('http://proxy-user:proxy-password@proxy.example:3128');
   await page.getByRole('button', {name: 'Save template'}).click();
@@ -353,6 +355,7 @@ test('administration workflows preserve resource identity and validate cluster-b
     options: {settings: {'editor.tabSize': 2}, extensions: ['golang.go', 'redhat.vscode-yaml']},
   });
   expect(environments[0].spec.runtime.devContainer.giteaCLI).toBe(true);
+  expect(environments[0].spec.runtime.devContainer.buildCache).toBe(true);
   expect(environments[0].spec.runtime.debug).toBe(true);
   expect(environments[0].spec.runtime.resources).toEqual({
     requests: {cpu: '100m', memory: '256Mi'},
@@ -375,6 +378,7 @@ test('administration workflows preserve resource identity and validate cluster-b
     noProxy: ['registry.internal.example'],
   });
   await page.getByRole('button', {name: 'Edit template', exact: true}).click();
+  await expect(page.getByRole('checkbox', {name: 'Enable remote build cache'})).toBeChecked();
   await expect(page.getByRole('textbox', {name: 'Source path', exact: true})).toHaveValue('/opt/driver');
   await expect(field('Provider image')).toHaveValue('ghcr.io/example/web-ide-vscode:latest');
   await page.getByRole('button', {name: 'Resolve image'}).click();
@@ -406,6 +410,7 @@ test('administration workflows preserve resource identity and validate cluster-b
     provider: 'example',
     options: {theme: 'dark', tools: ['terminal']},
   });
+  expect(environments[1].spec.runtime.devContainer.buildCache).toBe(false);
   await page.locator('.language-select .n-base-selection').click();
   await page.getByText('简体中文', {exact: true}).last().click();
   await expect(page.getByRole('link', {name: 'Gitea 站点', exact: true})).toBeVisible();

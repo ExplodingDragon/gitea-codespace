@@ -166,29 +166,21 @@ func TestCacheReferences(t *testing.T) {
 	if export != first+",mode=max,oci-mediatypes=true,image-manifest=true,ignore-error=true" {
 		t.Fatalf("BuildKit cache export = %q", export)
 	}
-	featureImage := featureImageArtifactCacheReference(cache, "sha256:base", "linux/amd64", []*resolvedFeature{{
+	features := []*resolvedFeature{{
 		reference: "ghcr.io/devcontainers/features/git:1",
 		digest:    "sha256:feature",
 		options:   map[string]string{"version": "latest"},
-	}}, "root", "root", map[string]string{"PATH": "/usr/bin"})
-	if featureImage == "" || featureImage == strings.TrimPrefix(first, "type=registry,ref=") {
-		t.Fatalf("Feature image cache reference = %q", featureImage)
-	}
-	changedFeature := featureImageArtifactCacheReference(cache, "sha256:base", "linux/amd64", []*resolvedFeature{{
-		reference: "ghcr.io/devcontainers/features/git:1",
-		digest:    "sha256:changed",
-		options:   map[string]string{"version": "latest"},
-	}}, "root", "root", map[string]string{"PATH": "/usr/bin"})
+	}}
+	environment := map[string]string{"PATH": "/usr/bin"}
+	featureImage := featureImageCacheReference(cache, "sha256:base", "linux/amd64", features, "root", "root", environment)
+	require.NotEmpty(t, featureImage)
+	require.NotEqual(t, strings.TrimPrefix(first, "type=registry,ref="), featureImage)
 	cache.BuildScope = "another/configuration.json"
 	changedScope, _ := registryBuildCache(cache, "features", "linux/amd64")
 	require.NotEqual(t, first, changedScope)
-	if featureImage == changedFeature || featureImage != featureImageArtifactCacheReference(cache, "sha256:base", "linux/amd64", []*resolvedFeature{{
-		reference: "ghcr.io/devcontainers/features/git:1",
-		digest:    "sha256:feature",
-		options:   map[string]string{"version": "latest"},
-	}}, "root", "root", map[string]string{"PATH": "/usr/bin"}) {
-		t.Fatalf("Feature image cache reference is not stable and content-specific: %q / %q", featureImage, changedFeature)
-	}
+	require.Equal(t, featureImage, featureImageCacheReference(cache, "sha256:base", "linux/amd64", features, "root", "root", environment))
+	features[0].digest = "sha256:changed"
+	require.NotEqual(t, featureImage, featureImageCacheReference(cache, "sha256:base", "linux/amd64", features, "root", "root", environment))
 }
 
 func TestMergeInjectedFeaturesRejectsVersionConflict(t *testing.T) {

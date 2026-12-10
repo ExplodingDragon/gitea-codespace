@@ -6,7 +6,6 @@ package docker
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -141,14 +140,6 @@ func cacheReference(cache devcontainer.CacheOptions, parts ...string) string {
 	}
 	digest := sha256.Sum256([]byte(digestInput.String()))
 	return base.Host + "/" + path.Join(strings.Trim(base.Path, "/"), fmt.Sprintf("%x", digest[:])) + ":cache"
-}
-
-func stringMapCachePart(values map[string]string) string {
-	if len(values) == 0 {
-		return "{}"
-	}
-	content, _ := json.Marshal(values)
-	return string(content)
 }
 
 func (e *Engine) useCachedImage(ctx context.Context, imageName, stage string) (bool, error) {

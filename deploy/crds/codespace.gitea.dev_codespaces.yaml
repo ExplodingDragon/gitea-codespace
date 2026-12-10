@@ -96,6 +96,11 @@ spec:
                       Configuration defines administrator-owned additions to a repository's Dev
                       Container configuration. It is copied into the Codespace runtime snapshot.
                     properties:
+                      buildCache:
+                        default: false
+                        description: BuildCache permits personal remote build caching
+                          across repositories.
+                        type: boolean
                       features:
                         items:
                           description: InjectedFeature adds one standard Dev Container
@@ -136,6 +141,7 @@ spec:
                             type: string
                         type: object
                     required:
+                    - buildCache
                     - giteaCLI
                     - webIDE
                     type: object

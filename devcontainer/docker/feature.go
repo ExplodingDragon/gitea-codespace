@@ -218,7 +218,7 @@ func (e *Engine) applyFeatures(ctx context.Context, baseImage string, resolved *
 		return baseImage, map[string]string{}, nil
 	}
 	platform := inspect.Os + "/" + inspect.Architecture + "/" + inspect.Variant
-	cacheReference := featureImageArtifactCacheReference(resolved.Cache, inspect.ID, platform, orderedFeatures, resolved.ContainerUser, resolved.RemoteUser, resolved.ContainerEnv)
+	cacheReference := featureImageCacheReference(resolved.Cache, inspect.ID, platform, orderedFeatures, resolved.ContainerUser, resolved.RemoteUser, resolved.ContainerEnv)
 	cached, err := e.useCachedImage(ctx, cacheReference, "features")
 	if err != nil {
 		return "", nil, err
@@ -340,8 +340,9 @@ func writeResolvedFeatureLockfile(resolved *devcontainer.ResolvedConfiguration, 
 	return devcontainer.WriteLockfile(resolved.ConfigurationPath, lockfile, resolved.FrozenLockfile)
 }
 
-func featureImageArtifactCacheReference(cache devcontainer.CacheOptions, baseImageID, platform string, features []*resolvedFeature, containerUser, remoteUser string, containerEnvironment map[string]string) string {
+func featureImageCacheReference(cache devcontainer.CacheOptions, baseImageID, platform string, features []*resolvedFeature, containerUser, remoteUser string, containerEnvironment map[string]string) string {
 	parts := []string{
+		"image", "features",
 		"recipe", "bind-mount-v1",
 		"base", strings.TrimSpace(baseImageID),
 		"platform", platform,
@@ -355,7 +356,15 @@ func featureImageArtifactCacheReference(cache devcontainer.CacheOptions, baseIma
 			"options", stringMapCachePart(feature.options),
 		)
 	}
-	return cacheReference(cache, append([]string{"image", "features"}, parts...)...)
+	return cacheReference(cache, parts...)
+}
+
+func stringMapCachePart(values map[string]string) string {
+	if len(values) == 0 {
+		return "{}"
+	}
+	content, _ := json.Marshal(values)
+	return string(content)
 }
 
 func (e *Engine) fetchFeature(ctx context.Context, featureReference string, rawOptions json.RawMessage, directory string, locked devcontainer.LockedFeature, cache devcontainer.CacheOptions, configurationDir, allowedRoot string) (*resolvedFeature, error) {

@@ -469,6 +469,7 @@ func TestKubernetesE2EProductLifecycle(t *testing.T) {
 		)
 	}
 	runtimeConfiguration.DevContainer = devcontainerruntime.Configuration{
+		BuildCache: true,
 		WebIDE: devcontainerruntime.WebIDEConfiguration{
 			Image: webIDEImage,
 			Options: apiextensionsv1.JSON{Raw: []byte(`{

@@ -74,8 +74,10 @@ Open <http://127.0.0.1:18080> and sign in with the token stored in
 
 Complete the initial configuration in the administration interface:
 
-1. Create a Gateway and, when needed, a build Cache.
+1. Create a Gateway and, when needed, a Cache for image mirrors or build results.
 2. Create an environment template using a verified runtime and StorageClass.
+   Enable [remote build caching](charts/gitea-codespace/README.md#remote-build-cache)
+   in the template when personal cache sharing is appropriate for its repositories.
 3. Create a registration token in Gitea's Codespace Managers page.
 4. Register the Gitea URL and token, then assign the environment and
    components.
@@ -111,6 +113,11 @@ After the site is enabled:
 The configuration can recommend an environment with
 `customizations.gitea.environmentTag`. Gitea preselects a matching environment
 available to you; your explicit selection takes priority.
+
+Remote build caching follows the environment template's setting. Repositories
+can disable automatic cache reuse and publishing with
+`customizations.gitea.buildCache: false`. See [Build caching](docs/build-cache.md)
+for sharing, credentials, and stop/resume behavior.
 
 Selected secret values are saved with the instance and retained across stop and
 resume. Changes to personal saved secrets affect future selections, not existing
@@ -188,6 +195,7 @@ for an existing installation.
 
 - [Install and operate with Helm](charts/gitea-codespace/README.md)
 - [Choose and configure a Web IDE provider](providers/README.md)
+- [Configure build caching](docs/build-cache.md)
 - [Connect over SSH and SFTP](docs/ssh.md)
 - [Connect USB devices](docs/usbip.md)
 - [Develop and test Gitea Codespace](DEVELOPMENT.md)

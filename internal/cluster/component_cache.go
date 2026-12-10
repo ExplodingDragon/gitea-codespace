@@ -72,14 +72,18 @@ func (s *ComponentServer) runtimeCache(ctx context.Context, cs *api.Codespace, o
 			log.FromContext(ctx).V(1).Info("Skip unavailable cache configuration", "cache", reference.Name, "error", err)
 			continue
 		}
+		policy := configpkg.CachePolicy{Public: len(material.config.Upstreams) > 0, Build: cs.Spec.Runtime.DevContainer.BuildCache}
+		if !policy.Public && !policy.Build {
+			continue
+		}
 		available, err := s.cacheAvailable(ctx, material)
 		if err != nil || !available {
 			log.FromContext(ctx).V(1).Info("Skip cache without an active service", "cache", reference.Name, "error", err)
 			continue
 		}
-		namespace := cachepkg.Namespace(material.secret.Data["registryKey"], string(site.UID), create.Repository.RepositoryId, create.GitIdentity.UserId)
+		namespace := cachepkg.Namespace(material.secret.Data["registryKey"], string(site.UID), create.GitIdentity.UserId)
 		expires := time.Now().Add(cacheCredentialTTL).Truncate(time.Second)
-		token, err := cachepkg.SignCredential(material.secret.Data["tokenKey"], material.component.Name, namespace, configpkg.CachePolicy{Public: true, Build: true}, expires)
+		token, err := cachepkg.SignCredential(material.secret.Data["tokenKey"], material.component.Name, namespace, policy, expires)
 		if err != nil {
 			return nil, err
 		}
@@ -112,17 +116,21 @@ func (s *ComponentServer) runtimeCache(ctx context.Context, cs *api.Codespace, o
 		registryAddress := fmt.Sprintf("%s.%s.svc", material.component.Name, s.ManagementNamespace)
 		registryURL := "https://" + registryAddress
 		result := &agentv1.RuntimeCache{
-			BuildRegistry: registryURL + "/cache/" + namespace,
-			Mirrors:       make(map[string]string, len(material.config.Upstreams)),
-			Credentials:   make(map[string]*agentv1.RegistryCredential, 1),
+			Mirrors:     make(map[string]string, len(material.config.Upstreams)),
+			Credentials: make(map[string]*agentv1.RegistryCredential, 1),
 		}
 		for upstream := range material.config.Upstreams {
 			result.Mirrors[upstream] = registryURL + "/mirror/" + configpkg.CacheUpstreamID(upstream)
 		}
 		result.Credentials[registryAddress] = &agentv1.RegistryCredential{Username: cachepkg.Username, Password: token}
-		result.BuildScope = "template"
-		if source := create.DevContainer.GetRepositoryPath(); source != "" {
-			result.BuildScope = "repository:" + path.Clean(source)
+		if policy.Build {
+			result.BuildRegistry = registryURL + "/cache/" + namespace
+			// BuildKit exports replace one reference; keep each repository's
+			// configuration separate inside the shared personal namespace.
+			result.BuildScope = fmt.Sprintf("%d/template", create.Repository.RepositoryId)
+			if source := create.DevContainer.GetRepositoryPath(); source != "" {
+				result.BuildScope = fmt.Sprintf("%d/repository:%s", create.Repository.RepositoryId, path.Clean(source))
+			}
 		}
 		log.FromContext(ctx).Info("Selected runtime cache", "cache", material.component.Name, "codespace", client.ObjectKeyFromObject(cs))
 		return result, nil

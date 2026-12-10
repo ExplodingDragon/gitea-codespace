@@ -122,6 +122,7 @@ export type Runtime = {
       options?: Record<string, unknown>;
     };
     giteaCLI: boolean;
+    buildCache: boolean;
     features?: {reference: string; options?: Record<string, unknown>}[];
     lifecycleScript?: string;
   };

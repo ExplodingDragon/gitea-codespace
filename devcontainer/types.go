@@ -225,7 +225,9 @@ type LoadOptions struct {
 	AllowedPathRoot string
 }
 
-// CacheOptions selects optional OCI mirrors and one BuildKit registry cache namespace.
+// CacheOptions selects OCI mirrors and a private build cache namespace.
+// BuildRegistry enables BuildKit exports and Feature image reuse; BuildScope
+// separates mutable BuildKit references within that namespace.
 type CacheOptions struct {
 	BuildRegistry string                        `json:"build_registry,omitempty"`
 	Mirrors       map[string]string             `json:"mirrors,omitempty"`

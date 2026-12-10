@@ -78,6 +78,16 @@ func (c *creationCompose) Down(ctx context.Context, _ string, options composeapi
 }
 
 func TestCreateResourceCleanup(t *testing.T) {
+	t.Run("configuration", func(t *testing.T) {
+		engine := &Engine{stdout: io.Discard}
+		failure := errors.New("invalid platform customization")
+		state, err := engine.Create(t.Context(), CreateOptions{
+			OwnerID: "owner", Workspace: t.TempDir(), Source: devcontainer.Source{Content: `{"image":"alpine:latest"}`},
+			MutateConfiguration: func(*devcontainer.ResolvedConfiguration) error { return failure },
+		})
+		require.ErrorIs(t, err, failure)
+		require.Nil(t, state)
+	})
 	for _, scenario := range []string{"start", "runArgs", "prepare", "cancel", "cleanup error", "diagnostics unavailable", "logs unavailable", "compose start", "compose empty", "compose service user", "compose repository user", "compose metadata user", "ready failure", "post-ready failure", "success"} {
 		t.Run(scenario, func(t *testing.T) {
 			workspace := t.TempDir()

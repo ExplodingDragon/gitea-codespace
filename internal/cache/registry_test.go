@@ -398,8 +398,8 @@ func TestRegistryCacheRepositoryAuthorization(t *testing.T) {
 			configpkg.CacheUpstreamID("ghcr.io"): {host: "ghcr.io", allow: []string{"devcontainers/*", "team/*"}},
 		},
 	}
-	repoHash := Namespace(cache.secret, "site-one", 2, 3)
-	token := testRegistryToken(t, cache, repoHash, configpkg.CachePolicy{Public: true, Build: true})
+	namespace := Namespace(cache.secret, "site-one", 3)
+	token := testRegistryToken(t, cache, namespace, configpkg.CachePolicy{Public: true, Build: true})
 
 	for _, tc := range []struct {
 		name       string
@@ -407,12 +407,14 @@ func TestRegistryCacheRepositoryAuthorization(t *testing.T) {
 		action     string
 		allowed    bool
 	}{
-		{name: "scoped build push", repository: "cache/" + repoHash + "/build", action: "push", allowed: true},
+		{name: "scoped build push", repository: "cache/" + namespace + "/build", action: "push", allowed: true},
+		{name: "other user", repository: "cache/" + Namespace(cache.secret, "site-one", 4) + "/build", action: "pull"},
+		{name: "other site", repository: "cache/" + Namespace(cache.secret, "site-two", 3) + "/build", action: "push"},
 		{name: "allowed mirror pull", repository: testMirrorRepository("ghcr.io", "devcontainers/features/go"), action: "pull", allowed: true},
-		{name: "tampered cache namespace", repository: "cache/" + repoHash[:len(repoHash)-1] + "x/build", action: "pull"},
+		{name: "tampered cache namespace", repository: "cache/" + namespace[:len(namespace)-1] + "x/build", action: "pull"},
 		{name: "unknown mirror host", repository: testMirrorRepository("docker.io", "library/ubuntu"), action: "pull"},
 		{name: "disallowed mirror path", repository: testMirrorRepository("ghcr.io", "other/image"), action: "pull"},
-		{name: "unsupported action", repository: "cache/" + repoHash + "/build", action: "other"},
+		{name: "unsupported action", repository: "cache/" + namespace + "/build", action: "other"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			method := http.MethodGet

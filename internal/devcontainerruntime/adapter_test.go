@@ -92,3 +92,48 @@ func TestCreateOptionsRequiresExecutableGiteaCLI(t *testing.T) {
 	_, err = buildCreateOptions(request, asset)
 	require.ErrorContains(t, err, "executable regular file")
 }
+
+func TestCreateOptionsBuildCache(t *testing.T) {
+	t.Parallel()
+	cache := devcontainer.CacheOptions{
+		BuildRegistry: "https://cache.example/cache/personal", BuildScope: "7/template",
+		Mirrors:     map[string]string{"docker.io": "https://cache.example/mirror/docker"},
+		Credentials: map[string]devcontainer.RegistryCredential{"cache.example": {Username: "cache", Password: "token"}},
+		CABundlePEM: []byte("platform CA"),
+	}
+	for _, test := range []struct {
+		name          string
+		adminEnabled  bool
+		customization string
+		enabled       bool
+		invalid       bool
+	}{
+		{name: "default off"},
+		{name: "inherit enabled", adminEnabled: true, customization: `{"environmentTag":"standard"}`, enabled: true},
+		{name: "repository enabled", adminEnabled: true, customization: `{"buildCache":true}`, enabled: true},
+		{name: "repository opt out", adminEnabled: true, customization: `{"buildCache":false}`},
+		{name: "administrator disabled", customization: `{"buildCache":true}`},
+		{name: "invalid string", customization: `{"buildCache":"false"}`, invalid: true},
+		{name: "invalid null", customization: `{"buildCache":null}`, invalid: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			options, err := buildCreateOptions(Request{DevContainer: Configuration{BuildCache: test.adminEnabled}, Cache: cache}, "")
+			require.NoError(t, err)
+			resolved := &devcontainer.ResolvedConfiguration{
+				Cache:         options.Cache,
+				Configuration: devcontainer.Configuration{Customizations: map[string]json.RawMessage{"gitea": json.RawMessage(test.customization)}},
+			}
+			err = options.MutateConfiguration(resolved)
+			if test.invalid {
+				require.ErrorContains(t, err, "customizations.gitea.buildCache must be a boolean")
+				return
+			}
+			require.NoError(t, err)
+			want := cache
+			if !test.enabled {
+				want.BuildRegistry, want.BuildScope = "", ""
+			}
+			require.Equal(t, want, resolved.Cache)
+		})
+	}
+}

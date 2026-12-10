@@ -88,10 +88,32 @@ func buildCreateOptions(request Request, giteaCLIPath string) (containerdocker.C
 		PlatformEnvironment: platformEnvironment,
 		Secrets:             request.Secrets,
 		Cache:               request.Cache,
-		RunLifecycle:        request.RunLifecycle,
-		InjectedFeatures:    injected,
-		AdditionalMounts:    mounts,
-		Labels:              map[string]string{"dev.gitea.codespace.resource-uid": request.OwnerID},
+		MutateConfiguration: func(resolved *devcontainer.ResolvedConfiguration) error {
+			var customization struct {
+				BuildCache json.RawMessage `json:"buildCache"`
+			}
+			if raw := resolved.Customizations["gitea"]; len(raw) != 0 {
+				if err := json.Unmarshal(raw, &customization); err != nil {
+					return fmt.Errorf("decode customizations.gitea: %w", err)
+				}
+			}
+			enabled := request.DevContainer.BuildCache
+			if raw := customization.BuildCache; len(raw) != 0 {
+				var value *bool
+				if err := json.Unmarshal(raw, &value); err != nil || value == nil {
+					return fmt.Errorf("customizations.gitea.buildCache must be a boolean")
+				}
+				enabled = enabled && *value
+			}
+			if !enabled {
+				resolved.Cache.BuildRegistry, resolved.Cache.BuildScope = "", ""
+			}
+			return nil
+		},
+		RunLifecycle:     request.RunLifecycle,
+		InjectedFeatures: injected,
+		AdditionalMounts: mounts,
+		Labels:           map[string]string{"dev.gitea.codespace.resource-uid": request.OwnerID},
 		PlatformDevices: containerdocker.PlatformDevices{
 			CDI: request.Native.CDIDeviceIDs, Capabilities: request.Native.Capabilities, ProvidesGPU: request.Native.ProvidesGPU,
 		},
