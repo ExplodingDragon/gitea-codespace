@@ -1,6 +1,6 @@
 FROM docker.io/library/alpine:3.22
 
-RUN apk add --no-cache eudev python3 util-linux \
+RUN apk add --no-cache eudev iproute2 python3 util-linux \
     && (addgroup -S dialout || true) \
     && addgroup -g 1000 vscode \
     && adduser -D -u 1000 -G vscode -s /bin/sh vscode \
