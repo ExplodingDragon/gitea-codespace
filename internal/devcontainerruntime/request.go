@@ -37,28 +37,29 @@ type USBIPContainerConfiguration struct {
 
 // Request supplies one Agent lifecycle action to the Dev Container executor.
 type Request struct {
-	Debug                bool
-	Action               string
-	OwnerID              string
-	OperationVersion     int64
-	Workspace            string
-	Source               devcontainer.Source
-	HostUser             devcontainer.HostUser
-	HostCgroup           *cgroup.Reader
-	GitUserName          string
-	GitUserEmail         string
-	GiteaURL             string
-	LocalEnvironment     map[string]string
-	Secrets              map[string]string
-	DevContainer         Configuration
-	Native               NativeContainerConfiguration
-	USBIP                USBIPContainerConfiguration
-	Cache                devcontainer.CacheOptions
-	Environment          *devcontainer.State
-	RunLifecycle         containerdocker.RunLifecycleFunc
-	RunTemplateLifecycle RunTemplateLifecycleFunc
-	BeforeContainerStop  func()
-	Ready                func(*Outcome) error
+	Debug                   bool
+	Action                  string
+	OwnerID                 string
+	OperationVersion        int64
+	Workspace               string
+	Source                  devcontainer.Source
+	HostUser                devcontainer.HostUser
+	HostCgroup              *cgroup.Reader
+	GitUserName             string
+	GitUserEmail            string
+	GiteaURL                string
+	LocalEnvironment        map[string]string
+	Secrets                 map[string]string
+	DevContainer            Configuration
+	Native                  NativeContainerConfiguration
+	USBIP                   USBIPContainerConfiguration
+	Cache                   devcontainer.CacheOptions
+	Environment             *devcontainer.State
+	RunLifecycle            containerdocker.RunLifecycleFunc
+	RunTemplateLifecycle    RunTemplateLifecycleFunc
+	BeforeContainerStop     func()
+	StartUSBNetworkDelivery func(context.Context, string) error
+	Ready                   func(*Outcome) error
 }
 
 // Validate checks action-specific identity and state requirements.

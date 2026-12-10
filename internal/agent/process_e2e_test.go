@@ -18,8 +18,11 @@ import (
 	"time"
 
 	"gitea.dev/codespace/internal/cgroup"
+	"github.com/containernetworking/plugins/pkg/ns"
 	"github.com/moby/moby/client"
 	"github.com/stretchr/testify/require"
+	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 )
 
 // Run this binary with unshare --pid --fork --mount-proc in the isolated test
@@ -93,6 +96,60 @@ func TestAgentE2EDockerSupervision(t *testing.T) {
 	docker, err := client.New(client.WithHost(DockerHost))
 	require.NoError(t, err)
 	defer func() { _ = docker.Close() }()
+	if isolation == "native" {
+		for path, readOnly := range map[string]bool{"/proc/sys": true, "/proc/sys/net": false} {
+			var stat unix.Statfs_t
+			require.NoError(t, unix.Statfs(path, &stat))
+			require.Equal(t, readOnly, stat.Flags&unix.ST_RDONLY != 0, path)
+		}
+	}
+	t.Run("network namespace delivery", func(t *testing.T) {
+		usb := &USBIPRuntime{enabled: true}
+		t.Cleanup(usb.StopNetworkDelivery)
+		// Restarting the watcher must release the previous subscription. No
+		// physical USB device is needed to exercise its Docker/netlink lifecycle.
+		require.NoError(t, usb.StartNetworkDelivery(t.Context(), "network-test"))
+		require.NoError(t, usb.StartNetworkDelivery(t.Context(), "network-test"))
+		source, err := ns.TempNetNS()
+		require.NoError(t, err)
+		defer func() { require.NoError(t, source.Close()) }()
+		target, err := ns.TempNetNS()
+		require.NoError(t, err)
+		defer func() { require.NoError(t, target.Close()) }()
+		// Two isolated namespaces reproduce a conflicting interface name without
+		// touching the Runtime's management interface or requiring physical USB.
+		for _, namespace := range []ns.NetNS{source, target} {
+			require.NoError(t, namespace.Do(func(ns.NetNS) error {
+				return netlink.LinkAdd(&netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: "test0"}, PeerName: "peer0"})
+			}))
+		}
+		var deliveredName string
+		require.NoError(t, source.Do(func(ns.NetNS) error {
+			link, err := netlink.LinkByName("test0")
+			if err != nil {
+				return err
+			}
+			return moveUSBNetworkLink(link, int(target.Fd()))
+		}))
+		require.NoError(t, target.Do(func(ns.NetNS) error {
+			links, err := netlink.LinkList()
+			if err != nil {
+				return err
+			}
+			names := make([]string, 0, len(links))
+			for _, link := range links {
+				names = append(names, link.Attrs().Name)
+				if strings.HasPrefix(link.Attrs().Name, "usb") {
+					deliveredName = link.Attrs().Name
+				}
+			}
+			if _, err := netlink.LinkByName("test0"); err != nil {
+				return fmt.Errorf("original interface missing among %v: %w", names, err)
+			}
+			return nil
+		}))
+		require.Regexp(t, `^usb[0-9]+$`, deliveredName)
+	})
 	interfaces, err := net.Interfaces()
 	require.NoError(t, err)
 	mtu := strconv.Itoa(runtimeNetworkMTU(interfaces))

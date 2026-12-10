@@ -308,6 +308,7 @@ jobs:
             echo "CODESPACE_E2E_GITEA_LISTEN=$node_address:0"
             echo "CODESPACE_E2E_NODE_ADDRESS=$node_address"
             if [[ $RUNTIME == kata ]]; then
+              echo "CODESPACE_E2E_USBIP=1"
               echo "CODESPACE_E2E_USBIP_RUNTIME_CLASS=kata-qemu-usbip-runtime-rs"
               echo "CODESPACE_E2E_USBIP_KERNEL_RELEASE=$(cat .tmp/kata-kernel/release)"
             fi

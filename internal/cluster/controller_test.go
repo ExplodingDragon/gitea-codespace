@@ -392,6 +392,11 @@ func TestNativeRuntimePodRequestsDevicesWithoutPrivilegedMode(t *testing.T) {
 	container := pod.Spec.Containers[0]
 	require.Nil(t, pod.Spec.RuntimeClassName)
 	require.Nil(t, container.SecurityContext.Privileged)
+	require.Contains(t, pod.Spec.Volumes, corev1.Volume{Name: "tun", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/dev/net/tun", Type: ptr.To(corev1.HostPathCharDev)}}})
+	require.Contains(t, container.VolumeMounts, corev1.VolumeMount{Name: "tun", MountPath: "/dev/net/tun"})
+	require.False(t, pod.Spec.HostNetwork)
+	require.False(t, pod.Spec.HostPID)
+	require.False(t, pod.Spec.HostIPC)
 	wantDevices := resource.MustParse("2")
 	gotDevices := container.Resources.Requests["nvidia.com/gpu"]
 	require.Zero(t, wantDevices.Cmp(gotDevices))

@@ -366,16 +366,28 @@ func (s *lifecycleRemote) waitFinal(t *testing.T, version int64, timeout time.Du
 }
 
 func TestKubernetesE2EProductLifecycle(t *testing.T) {
+	testKubernetesProductLifecycle(t, false)
+}
+
+func TestKubernetesE2EUSBIPLifecycle(t *testing.T) {
+	requireE2E(t)
+	if os.Getenv("CODESPACE_E2E_USBIP") != "1" {
+		t.Skip("requires the Kata USB/IP guest kernel and virtual device fixture")
+	}
+	testKubernetesProductLifecycle(t, true)
+}
+
+func testKubernetesProductLifecycle(t *testing.T, usbIPE2E bool) {
+	t.Helper()
 	requireE2E(t)
 	runtime := requireE2ERuntime(t)
 	listenAddress := requireE2EEnvironment(t, "CODESPACE_E2E_GITEA_LISTEN")
 	nodeAddress := requireE2EEnvironment(t, "CODESPACE_E2E_NODE_ADDRESS")
 	webIDEImage := requireE2EEnvironment(t, "CODESPACE_E2E_WEB_IDE_IMAGE")
 	webIDELayout := requireE2EEnvironment(t, "CODESPACE_E2E_WEB_IDE_LAYOUT")
-	usbIPE2E := runtime.isolation == api.IsolationKata
 	kernelRelease := ""
 	if usbIPE2E {
-		require.Equal(t, "1", os.Getenv("CODESPACE_E2E_USBIP"), "Kata E2E must enable the real USB/IP product test")
+		require.Equal(t, api.IsolationKata, runtime.isolation)
 		runtime.runtimeClass = requireE2EEnvironment(t, "CODESPACE_E2E_USBIP_RUNTIME_CLASS")
 		kernelRelease = requireE2EEnvironment(t, "CODESPACE_E2E_USBIP_KERNEL_RELEASE")
 	}
@@ -439,6 +451,9 @@ func TestKubernetesE2EProductLifecycle(t *testing.T) {
 	require.NoError(t, err)
 	admin := &AdminServer{Client: c, Namespace: managementNamespace, WebIDEResolver: e2eWebIDEImageResolver{store: providerStore}}
 	suffix := cluster.runID
+	if usbIPE2E {
+		suffix += "-usbip"
+	}
 	templateName, gatewayName, cacheName, siteName := "e2e-env-"+suffix, "e2e-gateway-"+suffix, "e2e-cache-"+suffix, "e2e-site-"+suffix
 	remote.environmentName = templateName
 	namespace := "codespace-" + siteName
@@ -624,6 +639,12 @@ func TestKubernetesE2EProductLifecycle(t *testing.T) {
 	require.NoError(t, verifyGatewaySSH(ctx, nodeAddress, nodePortService.Spec.Ports[1].NodePort, runtimeAlias, sshSigner, true, runtime.isolation == api.IsolationNative))
 	if usbIPE2E {
 		require.NoError(t, verifyGatewayUSBIP(t, ctx, nodeAddress, nodePortService.Spec.Ports[1].NodePort, runtimeAlias, privateKey, types.NamespacedName{Namespace: namespace, Name: codespace.Status.Pod.Name}))
+		require.Eventually(t, func() bool {
+			remote.mu.Lock()
+			defer remote.mu.Unlock()
+			log := strings.Join(remote.logs[1], "\n")
+			return strings.Contains(log, "[EVENT] [usb] USB device ") && strings.Contains(log, "appeared in the Kata guest") && strings.Contains(log, "disconnected from the Kata guest")
+		}, 15*time.Second, 100*time.Millisecond, "USB device changes did not reach Gitea logs")
 	}
 	require.NoError(t, verifyGatewayPublicEndpoint(ctx, nodeAddress, nodePortService.Spec.Ports[0].NodePort, gatewayName+".test", runtimeAlias, true))
 
@@ -935,6 +956,20 @@ func verifyGatewaySSH(ctx context.Context, node string, port int32, runtimeAlias
 	}
 	if err := reverse.Close(); err != nil {
 		return fmt.Errorf("cancel reverse listener: %w", err)
+	}
+	output, err = run(`sudo -n sh -ec '
+test -c /dev/net/tun
+trap "ip netns del codespace-e2e-net 2>/dev/null || true" EXIT
+ip netns add codespace-e2e-net
+ip -n codespace-e2e-net link add test0 type veth peer name test1
+ip -n codespace-e2e-net link add br0 type bridge
+ip netns exec codespace-e2e-net ip tuntap add tun0 mode tun
+ip netns exec codespace-e2e-net ip tuntap add tap0 mode tap
+ip -n codespace-e2e-net link show tun0
+ip -n codespace-e2e-net link show tap0
+'`)
+	if err != nil {
+		return fmt.Errorf("verify Dev Container network devices: output %q: %w", output, err)
 	}
 	deviceCheck := ""
 	if verifyNativeDevice {

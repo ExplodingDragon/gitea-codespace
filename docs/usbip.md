@@ -2,8 +2,8 @@
 
 Compatible Kata environments let a Codespace use USB devices exported by a
 workstation or device server. The connection uses the Codespace's authenticated
-SSH endpoint. Attached devices appear at their normal `/dev` paths in the main
-Dev Container and can be used by processes with the required device permissions.
+SSH endpoint. Attached devices appear at their normal `/dev` paths or as network
+interfaces in the main Dev Container and can be used with the required permissions.
 
 ## Before you connect
 
@@ -109,6 +109,14 @@ and tools through the same non-interactive CLI.
 
 ## Use an attached device
 
+The platform reports device appearance and removal in the Kata guest as
+`[EVENT] [usb]` messages, including disconnections caused by the device server
+or SSH tunnel. These notices use the [runtime event channel](events.md) with
+its shared rate limit and best-effort delivery. Use `status` for the current
+device state; the log is diagnostic history, not a complete device inventory.
+Device appearance confirms kernel enumeration; drivers and application access
+may become ready afterwards.
+
 The guest kernel supplies drivers; your development image supplies application
 tools and device permissions. Common paths are:
 
@@ -117,9 +125,10 @@ tools and device permissions. Common paths are:
 | ADB, DFU, libusb debug probes | `/dev/bus/usb`; install the application in your image and grant the remote user access through device rules |
 | Serial console | `/dev/ttyACM*` or `/dev/ttyUSB*`; configure the user's serial-device group or udev rules |
 | HID debug probe | `/dev/hidraw*`; use the matching application and device rules |
-| USB disk | `/dev/sd*` and partition nodes; the container configuration must grant block-device access and mount capability |
+| USB disk | `/dev/sd*` and partition nodes; grant block-device access in the container configuration and mount as root or through sudo |
 | I2C, SPI, GPIO bridge | `/dev/i2c-*`, `/dev/spidev*`, `/dev/gpiochip*`; paths depend on the bridge driver and child-device binding |
 | USBTMC instrument | `/dev/usbtmc*`; use an application that supports the instrument protocol |
+| USB Ethernet or CAN | Inspect `ip link`; configure the interface as root or through sudo using the tools in your image |
 
 Mount filesystems inside the Dev Container so they are visible in its mount
 namespace. Check the operator guide for the supplied filesystem drivers;
@@ -134,6 +143,18 @@ An ADB device also needs debugging enabled and authorization on the device.
 The Runtime's USB database supplies device names when the vendor/product ID is
 known; device access depends on drivers and permissions, rather than the
 display name.
+
+Network interfaces are delivered after the guest driver registers them, so a
+successful USB attach may precede their appearance in `ip link`. The same USB
+event channel reports delivery and failures. The platform keeps the interface
+name when available and chooses `usbN` or `canN` on a name conflict. Configure
+the address, link state, and routes yourself; delivery leaves the management
+interface and its routes unchanged. Interfaces you move into another
+experimental network namespace stay there.
+
+Connect USB network adapters to an isolated lab network. Their traffic can
+reach the network at the physical adapter without passing through Kubernetes
+network policy, so external equipment must enforce any required access limits.
 
 ## Disconnect and reconnect
 

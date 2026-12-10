@@ -32,7 +32,9 @@ so a reporting error does not prevent the application from stopping.
 The default allowance is five accepted events per instance in any one-second
 interval. Administrators adjust it through the [Helm event setting](../charts/gitea-codespace/README.md#configure-event-limits).
 All event types and callers share that allowance. Rate counters are held in
-memory and start fresh when Manager leadership changes.
+memory and start fresh when Manager leadership changes. Automatic
+[USB device notices](usbip.md#use-an-attached-device) share this allowance with
+commands and providers.
 
 The platform redacts known instance credentials and associates events with the
 sending instance. Events report application observations; they do not change

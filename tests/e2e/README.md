@@ -27,7 +27,13 @@ Helm, and GNU coreutils (`timeout`). The test process needs sudo access to k3s
 and, for Native tests, the worker's device-plugin directories. Prepare runtime
 and storage according to
 the [operator guide](../../charts/gitea-codespace/README.md#choose-a-workspace-runtime).
-Kata also needs the USB/IP preparation below.
+The ordinary Kata suite uses the selected RuntimeClass without requiring USB/IP.
+To also exercise imported devices, complete the USB/IP preparation below.
+
+The CI Kata setup enables block-device direct I/O for both QEMU handlers while
+preserving flush requests. Existing test workers need the same
+[Kata storage configuration](../../charts/gitea-codespace/README.md#choose-a-workspace-runtime)
+to avoid host writeback cache exhausting the Pod limit during nested builds.
 
 The worker needs direct TCP access to `1.1.1.1:443` for the Internet access test,
 as well as connectivity to the registries and package sources used by the
@@ -78,6 +84,7 @@ driver. Install Rust with Cargo and the libusb development package on the test
 worker, then set:
 
 ```sh
+export CODESPACE_E2E_USBIP=1
 export CODESPACE_E2E_USBIP_RUNTIME_CLASS='<usbip-runtime-class>'
 export CODESPACE_E2E_USBIP_KERNEL_RELEASE='<guest-kernel-release>'
 ```
@@ -85,6 +92,12 @@ export CODESPACE_E2E_USBIP_KERNEL_RELEASE='<guest-kernel-release>'
 The harness builds the pinned virtual-device fixture with its lockfile and
 starts and stops it for the run. Set `CODESPACE_E2E_USBIP_FIXTURE` to an existing
 fixture executable to reuse a local build.
+
+With `CODESPACE_E2E_USBIP=1`, the harness first runs the ordinary lifecycle with
+`KUBERNETES_RUNTIME_CLASS`, then reuses that lifecycle test with the USB/IP class
+and device fixture. CI selects the default Kata QEMU class for the first run
+and the custom kernel for the second, so USB support cannot mask a default-kernel
+regression. Leave the USB/IP variables unset to run only the ordinary suite.
 
 On an amd64 worker with the kernel build dependencies installed, build and
 verify the same guest kernel used by CI:
@@ -103,19 +116,22 @@ the test.
 ## Test coverage
 
 Each runtime runs the shared lifecycle, network isolation, Docker persistence,
-SSH forwarding, and fake Web IDE scenarios. Runtime-specific fixtures add:
+SSH forwarding, and fake Web IDE scenarios. The SSH checks exercise TUN/TAP,
+veth, bridges, and named network namespaces before and after resume. Agent tests
+also move interfaces between isolated namespaces with conflicting names and
+check Native network sysctl mounts. Runtime-specific fixtures add:
 
 | Runtime | Additional coverage |
 | --- | --- |
-| Kata | Raw block volume initialization and recovery; USB/IP hotplug and non-root serial I/O through two virtual device servers |
+| Kata | Default-kernel lifecycle and raw block volume recovery; the USB/IP run adds hotplug, non-root serial I/O through two virtual device servers, and device-change logs delivered to Gitea |
 | Sysbox | User-namespace isolation with a filesystem PVC |
 | Native | Environment-selected CDI, device-node-selected CDI, and manual propagation using local Device Plugins, FUSE, and restricted null-device nodes |
 
 The [test design](https://github.com/ExplodingDragon/gitea-dev/blob/main/src/codespace/implementation.md#真实环境验证)
 describes the lifecycle and recovery guarantees exercised by these scenarios.
 
-Driver compilation and the virtual serial fixture do not replace physical
-hardware validation. Follow the [operator guide](../../charts/gitea-codespace/README.md#enable-kata-usbip)
+Driver compilation, namespace delivery checks, and the virtual serial fixture
+do not replace physical-device validation. Follow the [operator guide](../../charts/gitea-codespace/README.md#enable-kata-usbip)
 to verify the intended devices and application access.
 
 ## Diagnostics and cleanup

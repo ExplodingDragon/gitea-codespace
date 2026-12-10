@@ -67,7 +67,11 @@ elif [[ -z ${CODESPACE_E2E_RUNTIME_CLASS:-} ]]; then
 	echo "CODESPACE_E2E_RUNTIME_CLASS is required for $CODESPACE_E2E_RUNTIME_ISOLATION" >&2
 	exit 1
 fi
-if [[ $CODESPACE_E2E_RUNTIME_ISOLATION == kata ]]; then
+if [[ ${CODESPACE_E2E_USBIP:-0} == 1 ]]; then
+	if [[ $CODESPACE_E2E_RUNTIME_ISOLATION != kata ]]; then
+		echo "CODESPACE_E2E_USBIP requires the Kata runtime" >&2
+		exit 1
+	fi
 	if [[ -z ${CODESPACE_E2E_USBIP_RUNTIME_CLASS:-} || -z ${CODESPACE_E2E_USBIP_KERNEL_RELEASE:-} ]]; then
 		echo "CODESPACE_E2E_USBIP_RUNTIME_CLASS and CODESPACE_E2E_USBIP_KERNEL_RELEASE are required for the Kata USB/IP product E2E" >&2
 		exit 1
@@ -177,7 +181,7 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-if [[ $CODESPACE_E2E_RUNTIME_ISOLATION == kata ]]; then
+if [[ ${CODESPACE_E2E_USBIP:-0} == 1 ]]; then
 	if [[ -n ${CODESPACE_E2E_USBIP_FIXTURE:-} ]]; then
 		usbip_fixture=$CODESPACE_E2E_USBIP_FIXTURE
 		if [[ ! -x $usbip_fixture ]]; then
@@ -217,7 +221,6 @@ if [[ $CODESPACE_E2E_RUNTIME_ISOLATION == kata ]]; then
 		echo "USB/IP fixture did not listen on 127.0.0.1 ports 3240 and 3241" >&2
 		exit 1
 	fi
-	export CODESPACE_E2E_USBIP=1
 fi
 
 echo "Checking Kubernetes prerequisites"
@@ -227,7 +230,7 @@ if [[ $CODESPACE_E2E_RUNTIME_ISOLATION != native ]]; then
 	"$KUBECTL_BIN" get "runtimeclass/$CODESPACE_E2E_RUNTIME_CLASS" >/dev/null
 	"$KUBECTL_BIN" label "runtimeclass/$CODESPACE_E2E_RUNTIME_CLASS" \
 		"codespace.gitea.dev/isolation=$CODESPACE_E2E_RUNTIME_ISOLATION" --overwrite >/dev/null
-	if [[ $CODESPACE_E2E_RUNTIME_ISOLATION == kata && $CODESPACE_E2E_USBIP_RUNTIME_CLASS != "$CODESPACE_E2E_RUNTIME_CLASS" ]]; then
+	if [[ ${CODESPACE_E2E_USBIP:-0} == 1 && $CODESPACE_E2E_USBIP_RUNTIME_CLASS != "$CODESPACE_E2E_RUNTIME_CLASS" ]]; then
 		"$KUBECTL_BIN" get "runtimeclass/$CODESPACE_E2E_USBIP_RUNTIME_CLASS" >/dev/null
 		"$KUBECTL_BIN" label "runtimeclass/$CODESPACE_E2E_USBIP_RUNTIME_CLASS" \
 			codespace.gitea.dev/isolation=kata --overwrite >/dev/null
@@ -419,3 +422,6 @@ wait "$PORT_FORWARD_PID" >/dev/null 2>&1 || true
 PORT_FORWARD_PID=
 
 run_cluster_tests "complete Codespace lifecycle" '^TestKubernetesE2EProductLifecycle$' 115m
+if [[ ${CODESPACE_E2E_USBIP:-0} == 1 ]]; then
+	run_cluster_tests "Kata USB-IP lifecycle" '^TestKubernetesE2EUSBIPLifecycle$' 115m
+fi

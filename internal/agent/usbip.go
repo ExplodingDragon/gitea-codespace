@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -28,12 +29,20 @@ const (
 	usbIPCommandTimeout = 30 * time.Second
 )
 
-var usbIPBusIDPattern = regexp.MustCompile(`^[0-9]+-[0-9]+(?:\.[0-9]+)*$`)
+var (
+	usbIPBusIDPattern     = regexp.MustCompile(`^[0-9]+-[0-9]+(?:\.[0-9]+)*$`)
+	vhciDevicePathPattern = regexp.MustCompile(`^/sys/devices/platform/vhci_hcd\.[0-9]+/usb[0-9]+/[0-9]+-[0-9]+(?:\.[0-9]+)*(?:/|:|$)`)
+)
 
-// USBIPRuntime owns the device mounts and standard Linux USB/IP client.
+// USBIPRuntime owns guest device mounts, the USB/IP client and network delivery.
 type USBIPRuntime struct {
-	enabled bool
-	command string
+	ReportEvent func(context.Context, string)
+
+	enabled       bool
+	command       string
+	networkMu     sync.Mutex
+	networkCancel context.CancelFunc
+	networkDone   <-chan struct{}
 }
 
 // RuntimeUSBIPServer exposes USB/IP operations on the private Runtime socket.
@@ -195,13 +204,79 @@ func PrepareUSBIP(kata bool) (*USBIPRuntime, error) {
 
 func (r *USBIPRuntime) Enabled() bool { return r != nil && r.enabled }
 
+// WatchDeviceChanges reports kernel enumeration and removal, including devices
+// disconnected by the source or SSH tunnel rather than by a CLI operation.
+func (r *USBIPRuntime) WatchDeviceChanges(ctx context.Context) error {
+	if !r.Enabled() {
+		return nil
+	}
+	fd, err := unix.Socket(unix.AF_NETLINK, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC|unix.SOCK_NONBLOCK, unix.NETLINK_KOBJECT_UEVENT)
+	if err != nil {
+		return err
+	}
+	if err := unix.Bind(fd, &unix.SockaddrNetlink{Family: unix.AF_NETLINK, Groups: 1}); err != nil {
+		_ = unix.Close(fd)
+		return err
+	}
+	socket := os.NewFile(uintptr(fd), "usb-device-events")
+	defer socket.Close()
+	stop := context.AfterFunc(ctx, func() { _ = socket.Close() })
+	defer stop()
+	buffer := make([]byte, 8192)
+	for {
+		n, err := socket.Read(buffer)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+		if message := usbDeviceChangeMessage(buffer[:n]); message != "" {
+			r.reportEvent(ctx, message)
+		}
+	}
+}
+
+func usbDeviceChangeMessage(data []byte) string {
+	var action, subsystem, deviceType, devicePath string
+	for field := range strings.SplitSeq(string(data), "\x00") {
+		key, value, _ := strings.Cut(field, "=")
+		switch key {
+		case "ACTION":
+			action = value
+		case "SUBSYSTEM":
+			subsystem = value
+		case "DEVTYPE":
+			deviceType = value
+		case "DEVPATH":
+			devicePath = value
+		}
+	}
+	if subsystem != "usb" || deviceType != "usb_device" || !vhciDevicePathPattern.MatchString("/sys"+devicePath) {
+		return ""
+	}
+	switch action {
+	case "add":
+		return fmt.Sprintf("USB device %s appeared in the Kata guest; driver and application readiness may follow", filepath.Base(devicePath))
+	case "remove":
+		return fmt.Sprintf("USB device %s disconnected from the Kata guest", filepath.Base(devicePath))
+	default:
+		return ""
+	}
+}
+
+func (r *USBIPRuntime) reportEvent(ctx context.Context, message string) {
+	slog.Info("Kata USB/IP", "message", message)
+	if r.ReportEvent != nil && ctx.Err() == nil {
+		r.ReportEvent(ctx, message)
+	}
+}
+
 func (r *USBIPRuntime) Close() error {
-	if r == nil {
+	if !r.Enabled() {
 		return nil
 	}
-	if !r.enabled {
-		return nil
-	}
+	r.StopNetworkDelivery()
 	return errors.Join(
 		ignoreUnmountError(unix.Unmount(USBIPDevptsPath, unix.MNT_DETACH)),
 		ignoreUnmountError(unix.Unmount(USBIPDeviceRootPath, unix.MNT_DETACH)),

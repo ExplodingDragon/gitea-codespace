@@ -42,6 +42,24 @@ kubectl get runtimeclass -L codespace.gitea.dev/isolation
 kubectl get storageclass
 ```
 
+For QEMU-based Kata runtimes, enable direct I/O for the workspace block volume
+in the runtime's `[hypervisor.qemu]` configuration:
+
+```toml
+block_device_cache_set = true
+block_device_cache_direct = true
+block_device_cache_noflush = false
+```
+
+Nested image builds already use the guest page cache. Direct I/O avoids a second
+host block-device cache consuming the Pod's memory allowance during image
+extraction or export. This reduces memory pressure; the guest and QEMU still
+need adequate memory limits. Flush requests remain enabled for data durability.
+Apply this to each selected Kata runtime, including
+custom USB/IP variants, and use storage that supports direct I/O. Keep the
+RuntimeClass's Pod overhead so Kubernetes accounts for the VM processes as well
+as the workspace memory limit.
+
 Native environments use the node's default CRI runtime. Install the required
 Device Plugin and enable CDI when the device integration requires it. Confirm
 that each extended resource appears in node allocatable capacity:
@@ -79,6 +97,38 @@ network namespace of a container whose main process is non-root. This applies
 within the Runtime's private process namespace; Pod admission policies must
 permit the required capabilities shown in the template editor.
 
+### Container network experiments
+
+Every primary Dev Container receives `/dev/net/tun` and `NET_ADMIN`, `NET_RAW`,
+and `SYS_ADMIN`. These support TUN/TAP, virtual interfaces, routing experiments,
+and named network namespaces. `SYS_ADMIN` permits the namespace bind mounts used
+by `ip netns`; the outer Runtime Pod remains the isolation boundary. The remote
+user stays unchanged and uses root or sudo for privileged operations. Development
+images provide their own tools such as `iproute2`. Compose sidecars and further
+nested Docker containers use their standard device and capability configuration.
+The main container defaults to `apparmor=unconfined` because Docker's default
+profile blocks namespace bind mounts. Explicitly configured security profiles
+are preserved and must allow the intended network operations. This changes the
+inner container profile, not the outer Runtime's security configuration.
+
+Sysbox and Native nodes must provide `/dev/net/tun` as character device `10:200`;
+the Pod mounts that one device. Enable the node's `tun`, `veth`, `bridge`, `dummy`,
+`8021q`, and `sch_netem` support for the corresponding experiments. Kata uses its
+guest kernel and guest TUN device. Check that the selected guest kernel provides
+TUN/TAP, veth, bridge, and network namespaces. The supplied
+[USB/IP kernel fragment](../../tests/e2e/kata-usbip.config) also includes dummy
+interfaces, VLAN, netem, and virtual CAN. USB/IP is optional for ordinary
+workspace operation. The Agent reports unavailable TUN support during startup
+rather than starting a workspace with incomplete device access.
+
+Native retains private Pod namespaces, scoped device allocation, and explicit
+capabilities. Docker receives writable network sysctls under `/proc/sys/net`,
+while other `/proc/sys` mounts remain read-only. This is best-effort protection:
+Native still has broad node-kernel privileges for nested Docker and hardware
+access. Use dedicated nodes when running untrusted Native workspaces. Kata and
+Sysbox also rely on external CNI and node rules to protect other workloads from
+network traffic; a firewall inside a compromised workspace is not that boundary.
+
 ### Verify
 
 - Create a workspace for each isolation mode and StorageClass in use. Write a
@@ -89,6 +139,9 @@ permit the required capabilities shown in the template editor.
   Repeat after stop and resume to check access after reallocation.
 - Publish a TCP port from a container with a non-root main process and connect
   through Gateway.
+- In the main Dev Container, create a temporary namespace with `sudo ip netns add`,
+  then create a TUN/TAP device and a veth pair inside it. Delete the namespace
+  afterwards. Repeat after resume and with the intended systemd development image.
 
 ## Install
 
@@ -211,7 +264,9 @@ CLI and browser workflow.
 ## Configure network access
 
 Configure Runtime network access in **Gitea sites > Network access** before
-creating workspaces. These rules also cover the nested Dev Container's traffic.
+creating workspaces. These rules also cover the nested Dev Container's traffic
+through the Pod network. An imported USB network adapter uses a separate
+physical network; see the [USB/IP network boundary](#enable-kata-usbip).
 Internet access and communication between Codespaces in the same site are
 separate switches, both disabled by default. Internet access allows outbound
 TCP/UDP to public addresses; add internal CIDRs to exclude organization networks
@@ -361,10 +416,16 @@ includes these device drivers:
 | I2C/GPIO bridges | CP2112, MCP2221, MCP2200 with their supported interfaces |
 | SPI bridges | CH341 controller and spidev; child device binding depends on the hardware |
 | Test instruments | USBTMC |
+| USB Ethernet and development-board networking | CDC Ethernet/NCM, RNDIS, ASIX, AX88179/178A, RTL8152/8153 |
+| USB-CAN | SocketCAN RAW, GS USB/candleLight, PEAK USB; virtual CAN for local tests |
 
-USB networking and CAN are disabled in this configuration so imported devices
-do not add interfaces to the Pod's network namespace. The existing virtio,
-veth, bridge, and IP networking remains available to the Runtime and Docker.
+The Agent delivers VHCI network interfaces to the primary Dev Container,
+including after a container restart. It identifies their USB device paths rather
+than interface names, preserving the management interface. Users configure
+addresses and routes inside the container; see
+[Use an attached device](../../docs/usbip.md#use-an-attached-device) for interface
+names, device-change logs, and application permissions.
+
 Use the [kernel build guide](../../tests/e2e/README.md#prepare-kata-usbip-tests)
 to produce and validate the kernel for the selected Kata runtime.
 
@@ -376,18 +437,19 @@ kubectl exec -n '<site-namespace>' '<runtime-pod>' -c runtime -- \
   sh -c 'test -d /sys/devices/platform/vhci_hcd.0 && command -v usbip'
 ```
 
-The primary Dev Container sees the guest's device nodes under `/dev`. Its image
-starts udev or eudev and supplies device rules, groups, and non-root permissions.
+The primary Dev Container sees the guest's device nodes under `/dev`. To manage
+hotplug permissions, use an image that runs udev or eudev with suitable device
+rules and user groups.
 The platform allows raw USB, USB serial, CDC ACM, I2C, SPI, USB miscellaneous
 devices (including USBTMC), and the guest's registered HIDRAW and GPIO character
 device classes. HIDRAW and GPIO major numbers are discovered at container
 creation because the kernel allocates them dynamically. Load those drivers
 before creating the Dev Container; the supplied configuration builds them in.
-Existing containers retain their creation-time device rules. The `NET_ADMIN`
-capability supports eudev's netlink events. Block-device access and
-filesystem mounting use the permissions explicitly declared by the development
-configuration. Kernel support, device access rules, and userspace permissions
-must all be verified together.
+Existing containers retain their creation-time device rules. The default
+`NET_ADMIN` capability also supports eudev's netlink events, and `SYS_ADMIN`
+allows filesystem mounting. Block-device access still needs the appropriate
+device permissions. Verify kernel support, device rules, and userspace
+permissions together.
 
 The isolation boundary is the Kata virtual machine assigned to one Codespace;
 processes in that workspace share its attached hardware. Configure the Kata
@@ -403,6 +465,12 @@ SSH authenticates the connection; the device server and guest drivers still
 need their own security review. Protect the workstation's USB/IP endpoint from
 unintended clients.
 
+A USB Ethernet adapter can reach the network connected to its physical port
+without passing through the Kubernetes CNI. Connect imported adapters only to
+an isolated lab network, or enforce access using external network equipment.
+Container network namespaces determine interface ownership; they do not prevent
+a compromised workspace from reaching other devices on that physical network.
+
 Stop hooks should tolerate a device already being offline, because the Gateway
 can revoke access before the hook runs.
 
@@ -413,11 +481,15 @@ with disposable hardware representative of the intended devices:
 
 - List, attach, use, and detach a disposable device as the configured non-root
   user. Check the resulting device nodes and udev permissions; a storage test
-  also needs explicitly granted block-device and mount access.
+  also needs explicitly granted block-device access and a privileged mount
+  command, for example through sudo.
 - Stop and resume the workspace, reconnect the USB source, and repeat the
   device operation while checking ordinary terminal and network access.
 - If using several device servers, connect two named sources and confirm that
   closing one leaves the other's devices usable.
+- Attach a network adapter and inspect `ip link` inside the main Dev Container.
+  Verify addresses, routes, reconnect, and restart on an isolated lab network,
+  while checking that SSH and Web IDE management access remains available.
 
 ## Resource monitoring
 

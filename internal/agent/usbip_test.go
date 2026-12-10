@@ -7,6 +7,7 @@ import (
 	"context"
 	"io"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -46,6 +47,40 @@ func TestUSBIPCommandErrors(t *testing.T) {
 				require.ErrorIs(t, err, ctx.Err())
 				require.Contains(t, err.Error(), "USB/IP operation interrupted")
 			}
+		})
+	}
+}
+
+func TestVHCIDevicePaths(t *testing.T) {
+	for path, want := range map[string]bool{
+		"/sys/devices/platform/vhci_hcd.0/usb1/1-1/1-1:1.0":         true,
+		"/sys/devices/platform/vhci_hcd.1/usb4/4-2/4-2.1/4-2.1:1.0": true,
+		"/sys/devices/pci0000:00/0000:00:02.0/virtio0":              false,
+		"/sys/devices/virtual/net/docker0":                          false,
+		"/sys/devices/pci0000:00/usb1/1-1/1-1:1.0":                  false,
+		"/sys/devices/platform/vhci_hcd.0/usb1":                     false,
+	} {
+		require.Equal(t, want, vhciDevicePathPattern.MatchString(path), path)
+	}
+}
+
+func TestUSBDeviceChanges(t *testing.T) {
+	const devicePath = "/devices/platform/vhci_hcd.0/usb1/1-1"
+	for _, test := range []struct {
+		name, action, subsystem, deviceType, path, want string
+	}{
+		{"attach", "add", "usb", "usb_device", devicePath, "USB device 1-1 appeared in the Kata guest; driver and application readiness may follow"},
+		{"disconnect", "remove", "usb", "usb_device", devicePath, "USB device 1-1 disconnected from the Kata guest"},
+		{"hub device", "add", "usb", "usb_device", devicePath + "/1-1.2", "USB device 1-1.2 appeared in the Kata guest; driver and application readiness may follow"},
+		{"interface", "add", "usb", "usb_interface", devicePath + "/1-1:1.0", ""},
+		{"driver binding", "bind", "usb", "usb_device", devicePath, ""},
+		{"root hub", "add", "usb", "usb_device", "/devices/platform/vhci_hcd.0/usb1", ""},
+		{"other controller", "add", "usb", "usb_device", "/devices/pci0000:00/usb1/1-1", ""},
+		{"other subsystem", "add", "net", "", devicePath + "/1-1:1.0/net/usb0", ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			data := strings.Join([]string{test.action + "@" + test.path, "ACTION=" + test.action, "SUBSYSTEM=" + test.subsystem, "DEVTYPE=" + test.deviceType, "DEVPATH=" + test.path, ""}, "\x00")
+			require.Equal(t, test.want, usbDeviceChangeMessage([]byte(data)))
 		})
 	}
 }

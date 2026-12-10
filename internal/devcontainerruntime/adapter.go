@@ -77,7 +77,6 @@ func buildCreateOptions(request Request, giteaCLIPath string) (containerdocker.C
 			platformEnvironment[name] = value
 		}
 	}
-	mutateUSBIP := usbIPContainerMutator(request.USBIP)
 	return containerdocker.CreateOptions{
 		OwnerID:             request.OwnerID,
 		Workspace:           request.Workspace,
@@ -127,10 +126,7 @@ func buildCreateOptions(request Request, giteaCLIPath string) (containerdocker.C
 			}
 			maps.Copy(environment, containerEnvironment)
 			config.Env = devcontainer.EnvironmentList(environment)
-			if mutateUSBIP != nil {
-				return mutateUSBIP(config, host)
-			}
-			return nil
+			return configureContainerDevices(config, host, request.USBIP)
 		},
 	}, nil
 }

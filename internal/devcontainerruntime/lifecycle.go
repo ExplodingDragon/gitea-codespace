@@ -169,8 +169,13 @@ func prepareContainerStart(ctx context.Context, engine *containerdocker.Engine, 
 	if err := prepareRuntimeAccess(ctx, engine, state); err != nil {
 		return err
 	}
-	if err := prepareUSBIPContainer(ctx, engine, state, request.USBIP); err != nil {
+	if err := prepareUSBIPMessageQueue(ctx, engine, state, request.USBIP); err != nil {
 		return err
+	}
+	if request.StartUSBNetworkDelivery != nil {
+		if err := request.StartUSBNetworkDelivery(ctx, state.PrimaryContainerID); err != nil {
+			return fmt.Errorf("start USB network delivery: %w", err)
+		}
 	}
 	maps.Copy(state.RemoteEnvironment, request.Native.Environment)
 	if err := configureRuntimeCommands(ctx, engine, state, request); err != nil {

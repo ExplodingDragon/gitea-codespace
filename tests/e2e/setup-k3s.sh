@@ -27,6 +27,11 @@ done
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
+if [[ $runtime != kata ]]; then
+	sudo modprobe -a tun veth bridge dummy 8021q sch_netem
+	test -c /dev/net/tun
+fi
+
 if [[ $runtime == sysbox ]]; then
 	echo "Installing Sysbox $SYSBOX_VERSION"
 	package="$work/sysbox.deb"
@@ -97,8 +102,17 @@ if [[ $runtime == native ]]; then
 fi
 
 echo "Installing Kata Containers $KATA_VERSION"
-kata_values="$work/kata-usbip-values.yaml"
+kata_values="$work/kata-values.yaml"
+# Nested image builds already cache data in the guest. Host writeback pages
+# would share the Pod memory limit with QEMU and can kill the entire sandbox.
 cat >"$kata_values" <<EOF
+shims:
+  qemu-runtime-rs:
+    dropIn: |
+      [hypervisor.qemu]
+      block_device_cache_set = true
+      block_device_cache_direct = true
+      block_device_cache_noflush = false
 customRuntimes:
   enabled: true
   runtimes:
@@ -107,6 +121,9 @@ customRuntimes:
       dropIn: |
         [hypervisor.qemu]
         kernel = "$KATA_USBIP_KERNEL_PATH"
+        block_device_cache_set = true
+        block_device_cache_direct = true
+        block_device_cache_noflush = false
       runtimeClass: |
         apiVersion: node.k8s.io/v1
         kind: RuntimeClass

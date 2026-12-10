@@ -91,6 +91,7 @@ exec /agent-runtime.test -test.run=^TestAgentE2EDockerRuntime$ -test.v -test.tim
 	} else {
 		configureNativeRuntimePod(pod, runtime.environmentConfiguration().Native)
 	}
+	configureRuntimeTUN(pod, runtime.isolation)
 	prototype := pod.DeepCopy()
 	if runtime.isolation == "kata" {
 		pod.Spec.Containers[0].Env = append(pod.Spec.Containers[0].Env, corev1.EnvVar{Name: "CODESPACE_E2E_INITIALIZE_VOLUME", Value: "1"})

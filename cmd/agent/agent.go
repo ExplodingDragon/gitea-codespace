@@ -164,6 +164,12 @@ func runWorker(parent context.Context, diagnostics io.Writer) (returnErr error) 
 	group.Go(func() error { return serveRuntimeServer(groupCtx, runtimeListener, runtimeServer) })
 	group.Go(func() error { return client.Run(groupCtx) })
 	group.Go(func() error { return runtime.MonitorDocker(groupCtx) })
+	group.Go(func() error {
+		if err := runtime.USBIP.WatchDeviceChanges(groupCtx); err != nil {
+			slog.Warn("USB device change notifications stopped", "error", err)
+		}
+		return nil
+	})
 	err = group.Wait()
 	if errors.Is(err, context.Canceled) && ctx.Err() != nil {
 		return nil
@@ -197,7 +203,13 @@ func prepareRuntimeServer(ctx context.Context, runtime *agentpkg.Runtime, remote
 	rpcServer := connect.NewServer()
 	agentv1connect.RegisterRuntimeEndpointServiceHandler(rpcServer, &agentpkg.RuntimeEndpointServer{Runtime: runtime})
 	agentv1connect.RegisterRuntimeUSBIPServiceHandler(rpcServer, &agentpkg.RuntimeUSBIPServer{Runtime: runtime})
-	agentv1connect.RegisterRuntimeEventServiceHandler(rpcServer, &agentpkg.RuntimeEventServer{Runtime: runtime, Remote: remote})
+	events := &agentpkg.RuntimeEventServer{Runtime: runtime, Remote: remote}
+	agentv1connect.RegisterRuntimeEventServiceHandler(rpcServer, events)
+	runtime.USBIP.ReportEvent = func(ctx context.Context, message string) {
+		if _, err := events.Emit(ctx, &agentv1.EmitRequest{Type: "usb", Message: message}); err != nil {
+			slog.Warn("Report USB event", "error", err)
+		}
+	}
 	mux := http.NewServeMux()
 	connecthttp.Mount(mux, rpcServer, connecthttp.WithReadMaxBytes(128*1024))
 	server := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: 16 * 1024}

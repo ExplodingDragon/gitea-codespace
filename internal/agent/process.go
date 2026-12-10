@@ -103,15 +103,43 @@ type DockerDaemon struct {
 func StartDocker(ctx context.Context, directory, cdiSpecDirectory, isolation string, hierarchy cgroup.Reader, caBundlePath string, output io.Writer) (*DockerDaemon, error) {
 	readyCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
+	var tun unix.Stat_t
+	err := unix.Stat("/dev/net/tun", &tun)
+	if errors.Is(err, os.ErrNotExist) && isolation == "kata" {
+		if err := os.MkdirAll("/dev/net", 0o755); err != nil {
+			return nil, fmt.Errorf("prepare Guest TUN directory: %w", err)
+		}
+		if err := unix.Mknod("/dev/net/tun", unix.S_IFCHR|0o666, int(unix.Mkdev(10, 200))); err != nil {
+			return nil, fmt.Errorf("prepare Guest TUN device: %w", err)
+		}
+		err = unix.Stat("/dev/net/tun", &tun)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("inspect Runtime TUN device (node or Guest must provide /dev/net/tun): %w", err)
+	}
+	if tun.Mode&unix.S_IFMT != unix.S_IFCHR || unix.Major(tun.Rdev) != 10 || unix.Minor(tun.Rdev) != 200 {
+		return nil, errors.New("Runtime /dev/net/tun must be character device 10:200")
+	}
+	tunFD, err := unix.Open("/dev/net/tun", unix.O_RDWR|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, fmt.Errorf("open Runtime TUN device: %w", err)
+	}
+	_, err = unix.IoctlGetInt(tunFD, unix.TUNGETFEATURES)
+	_ = unix.Close(tunFD)
+	if err != nil {
+		return nil, fmt.Errorf("Runtime kernel must support TUN/TAP: %w", err)
+	}
 	if isolation == "native" {
-		// Kubernetes gives the container private, read-only cgroup and sysctl
-		// mounts. Making those mounts writable keeps nested containers inside
-		// the Pod namespaces without exposing either node hierarchy.
+		// Docker needs its delegated cgroup and network sysctls writable.
+		// Other sysctls can affect the node and retain their read-only mounts.
 		if err := unix.Mount("", "/sys/fs/cgroup", "", unix.MS_REMOUNT, ""); err != nil {
 			return nil, fmt.Errorf("make private Runtime cgroup writable: %w", err)
 		}
-		if err := unix.Mount("", "/proc/sys", "", unix.MS_REMOUNT|unix.MS_BIND, ""); err != nil {
-			return nil, fmt.Errorf("make private Runtime sysctl mount writable: %w", err)
+		if err := unix.Mount("/proc/sys/net", "/proc/sys/net", "", unix.MS_BIND, ""); err != nil {
+			return nil, fmt.Errorf("bind Runtime network sysctls: %w", err)
+		}
+		if err := unix.Mount("", "/proc/sys/net", "", unix.MS_REMOUNT|unix.MS_BIND|unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC, ""); err != nil {
+			return nil, fmt.Errorf("make Runtime network sysctls writable: %w", err)
 		}
 	}
 	if isolation == "kata" || isolation == "native" {

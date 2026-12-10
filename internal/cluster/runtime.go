@@ -438,7 +438,18 @@ func runtimePod(cs *api.Codespace, managerURL, managerIdentity string, pullSecre
 	} else {
 		configureNativeRuntimePod(pod, runtime.Native)
 	}
+	configureRuntimeTUN(pod, runtime.Isolation)
 	return pod, nil
+}
+
+func configureRuntimeTUN(pod *corev1.Pod, isolation string) {
+	if isolation == api.IsolationKata {
+		return
+	}
+	pod.Spec.Volumes = append(pod.Spec.Volumes, corev1.Volume{Name: "tun", VolumeSource: corev1.VolumeSource{
+		HostPath: &corev1.HostPathVolumeSource{Path: "/dev/net/tun", Type: ptr.To(corev1.HostPathCharDev)},
+	}})
+	pod.Spec.Containers[0].VolumeMounts = append(pod.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{Name: "tun", MountPath: "/dev/net/tun"})
 }
 
 func configureNativeRuntimePod(pod *corev1.Pod, configuration *runtimeplatform.NativeConfiguration) {

@@ -352,6 +352,7 @@ func (r *Runtime) create(ctx context.Context, executor *Executor, response *agen
 		}
 	}
 	outcome, applyErr := executor.Apply(ctx, devcontainerruntime.Request{
+		StartUSBNetworkDelivery: r.USBIP.StartNetworkDelivery,
 		Ready: func(outcome *devcontainerruntime.Outcome) error {
 			endpoints, _, err := devcontainerruntime.ConfiguredEndpoints(outcome.Environment)
 			if err == nil {
@@ -401,6 +402,7 @@ func (r *Runtime) resume(ctx context.Context, executor *Executor, response *agen
 	report(codespacev1.RuntimeBootStage_RUNTIME_BOOT_STAGE_PREPARE_WORKSPACE, nil)
 	report(codespacev1.RuntimeBootStage_RUNTIME_BOOT_STAGE_START_ENVIRONMENT, nil)
 	outcome, err := executor.Apply(ctx, devcontainerruntime.Request{
+		StartUSBNetworkDelivery: r.USBIP.StartNetworkDelivery,
 		Ready: func(outcome *devcontainerruntime.Outcome) error {
 			return r.publishAccess(response.Operation.OperationRversion, outcome, secrets, report, executor.Stdout)
 		},
@@ -444,6 +446,7 @@ func (r *Runtime) usbIPContainerConfiguration() devcontainerruntime.USBIPContain
 }
 
 func (r *Runtime) closeNetworkAccess() {
+	r.USBIP.StopNetworkDelivery()
 	r.mu.Lock()
 	r.target = nil
 	if r.cancelNetwork != nil {

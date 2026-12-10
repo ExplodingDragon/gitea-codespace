@@ -57,6 +57,7 @@ func TestKubernetesE2EAgentProcesses(t *testing.T) {
 	} else {
 		configureNativeRuntimePod(pod, &runtimeplatform.NativeConfiguration{})
 	}
+	configureRuntimeTUN(pod, runtime.isolation)
 	require.NoError(t, cluster.Create(cluster.ctx, pod))
 	require.Eventually(t, func() bool {
 		return cluster.Get(cluster.ctx, client.ObjectKeyFromObject(pod), pod) == nil && pod.Status.Phase == corev1.PodRunning

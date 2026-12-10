@@ -36,7 +36,6 @@ func TestKernelBundleVerification(t *testing.T) {
 	}{
 		{name: "valid bundle", config: validConfig},
 		{name: "missing driver", config: strings.ReplaceAll(validConfig, "CONFIG_USB_STORAGE=y\n", ""), want: "CONFIG_USB_STORAGE=y"},
-		{name: "enabled USB networking", config: strings.ReplaceAll(validConfig, "# CONFIG_USB_NET_DRIVERS is not set", "CONFIG_USB_NET_DRIVERS=y"), want: "CONFIG_USB_NET_DRIVERS=n"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			dir := t.TempDir()
