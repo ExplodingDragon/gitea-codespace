@@ -62,34 +62,35 @@ test('administration workflows preserve resource identity and validate cluster-b
       status: {available: true, readyReplicas: 2, desiredReplicas: 2},
     },
     {
-      name: 'cache',
+      name: 'image-mirror',
       uid: 'cache-uid',
       resourceVersion: '1',
       generation: 1,
       deleting: false,
       spec: {
-        role: 'cache',
-        displayName: 'Registry cache',
+        role: 'image-mirror',
+        displayName: 'Public image mirror',
         resources: {requests: {cpu: '50m', memory: '64Mi'}, limits: {cpu: '1', memory: '512Mi'}},
         cache: {
           enabled: true,
           storage: {
             driver: 'filesystem',
             volumeSize: '50Gi',
-            storageClassName: 'requested-class',
-            minFreeSpace: '1Gi',
+            storageClassName: '',
+            minFreeSpace: '1GiB',
             s3: {},
           },
-          maxSize: '45Gi',
+          maxSize: '45GiB',
           maxAge: '720h',
           gcInterval: '24h',
-          upstreams: {},
+          upstreams: {'ghcr.io': {allow: ['devcontainers/*']}},
         },
       },
       status: {
         available: true,
         readyReplicas: 1,
         desiredReplicas: 1,
+        cacheBytes: 1024 * 1024 * 128,
         storageClassName: 'local-path',
         storageClassLocked: true,
       },
@@ -201,6 +202,12 @@ test('administration workflows preserve resource identity and validate cluster-b
       return;
     } else if (kind === 'components' && action === 'rotate-ssh-host-key') {
       rotationWrite = body;
+    } else if (kind === 'components') {
+      const current = components.find((item) => item.name === name);
+      await route.fulfill({
+        json: {...current, spec: body.spec, status: {available: false, readyReplicas: 0, desiredReplicas: 1}},
+      });
+      return;
     } else if (kind === 'environments') {
       if (failNextEnvironmentWrite) {
         failNextEnvironmentWrite = false;
@@ -439,6 +446,9 @@ test('administration workflows preserve resource identity and validate cluster-b
     .locator('.n-base-selection')
     .click();
   await page.getByText('Primary gateway', {exact: true}).click();
+  await selectField('Image mirrors').click();
+  await page.getByText('Public image mirror', {exact: true}).click();
+  await page.keyboard.press('Escape');
   await page.getByRole('checkbox', {name: 'Allow Internet access', exact: true}).check();
   await page.getByRole('checkbox', {name: 'Allow communication between Codespaces in this site'}).check();
   await page.getByRole('button', {name: 'Add allowed destination', exact: true}).click();
@@ -450,6 +460,8 @@ test('administration workflows preserve resource identity and validate cluster-b
   await page.getByRole('button', {name: 'Save site'}).click();
   await expect(page.getByText('Production Gitea', {exact: true})).toBeVisible();
   expect(lastWrite.registrationToken).toBe('0000000000000000000000000000000000000000');
+  expect(lastWrite.spec?.imageMirrors).toEqual([{name: 'image-mirror', uid: 'cache-uid'}]);
+  expect(lastWrite.spec?.buildCaches).toEqual([]);
   expect(lastWrite.spec?.network).toEqual({
     allowSameSite: true,
     egress: {
@@ -513,10 +525,13 @@ test('administration workflows preserve resource identity and validate cluster-b
   await expect(page.getByRole('cell', {name: 'https://workspace.example.com'})).toBeVisible();
   await expect(page.getByText('Available', {exact: true}).first()).toBeVisible();
   await expect(page.getByText('2 of 2 replicas ready', {exact: true})).toBeVisible();
-  const cacheRow = page.getByRole('row').filter({hasText: 'Registry cache'});
+  const cacheRow = page.getByRole('row').filter({hasText: 'Public image mirror'});
   await cacheRow.getByRole('button', {name: 'Edit component', exact: true}).click();
   await expect(selectField('Storage class')).toHaveClass(/n-base-selection--disabled/);
   await expect(selectField('Storage class').getByText('local-path (unavailable)', {exact: true})).toBeVisible();
+  await page.getByRole('button', {name: 'Save component', exact: true}).click();
+  await cacheRow.getByRole('button', {name: 'Edit component', exact: true}).click();
+  await expect(selectField('Storage class')).toHaveClass(/n-base-selection--disabled/);
   await page.getByRole('button', {name: 'Cancel', exact: true}).click();
   await page.getByRole('button', {name: 'Rotate SSH host key', exact: true}).click();
   await page.getByRole('button', {name: 'Rotate key', exact: true}).click();
@@ -556,7 +571,7 @@ test('administration workflows preserve resource identity and validate cluster-b
   await page.getByText('Create a LoadBalancer Service', {exact: true}).click();
   await expect(field('External SSH address')).toHaveValue('ssh.example.com:22');
   await selectField('Role').click();
-  await page.getByText('Registry cache', {exact: true}).last().click();
+  await page.getByText('Image mirror', {exact: true}).last().click();
   await expect(selectField('Storage class')).toBeVisible();
   page.once('dialog', (dialog) => dialog.accept());
   await page.getByRole('button', {name: 'Cancel', exact: true}).click();

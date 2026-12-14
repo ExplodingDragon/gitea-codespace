@@ -22,6 +22,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	configpkg "gitea.dev/codespace/internal/config"
 )
 
 const (
@@ -71,7 +73,7 @@ type Agent struct {
 	SiteUID, RuntimeUID, PodUID string
 }
 
-// Component identifies one Gateway or Cache deployment.
+// Component identifies one managed component by role and UID.
 type Component struct {
 	Role, UID string
 }
@@ -384,7 +386,7 @@ func AgentURI(siteUID, runtimeUID, podUID string) string {
 	return (&url.URL{Scheme: "spiffe", Host: "codespace", Path: "/agent/" + siteUID + "/" + runtimeUID + "/" + podUID}).String()
 }
 
-// ComponentURI returns the identity of one Gateway or Cache deployment.
+// ComponentURI returns the identity of one managed component by role and UID.
 func ComponentURI(role, componentUID string) string {
 	return (&url.URL{Scheme: "spiffe", Host: "codespace", Path: "/" + role + "/" + componentUID}).String()
 }
@@ -405,7 +407,7 @@ func ParseComponentURI(identity *url.URL) (Component, error) {
 		return Component{}, fmt.Errorf("invalid Codespace component identity")
 	}
 	parts := strings.Split(strings.TrimPrefix(identity.Path, "/"), "/")
-	if len(parts) != 2 || (parts[0] != "gateway" && parts[0] != "cache") || parts[1] == "" {
+	if len(parts) != 2 || (parts[0] != configpkg.RoleGateway && !configpkg.IsCacheRole(parts[0])) || parts[1] == "" {
 		return Component{}, fmt.Errorf("invalid Codespace component identity")
 	}
 	return Component{Role: parts[0], UID: parts[1]}, nil

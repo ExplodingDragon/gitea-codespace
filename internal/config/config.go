@@ -1,11 +1,10 @@
 // Copyright 2026 The Gitea Authors. All rights reserved.
 // SPDX-License-Identifier: MIT
 
+// Package config defines validated runtime configuration shared across processes.
 package config
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -15,23 +14,36 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	dockerunits "github.com/docker/go-units"
 )
 
-// CacheUpstreamID returns the stable route component used for one cache
-// upstream. The complete validated host is hashed so hosts that differ only
-// by port remain distinct while the value stays valid in an OCI repository
-// path.
-func CacheUpstreamID(host string) string {
-	digest := sha256.Sum256([]byte(host))
-	return hex.EncodeToString(digest[:])
+// Component roles identify the service authorized by a component certificate.
+const (
+	RoleGateway     = "gateway"
+	RoleImageMirror = "image-mirror"
+	RoleBuildCache  = "build-cache"
+)
+
+// IsCacheRole reports whether the component uses the registry control service.
+func IsCacheRole(role string) bool {
+	return role == RoleImageMirror || role == RoleBuildCache
 }
 
 var gatewayDNSLabelPattern = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
 
 // Duration stores one configuration duration value.
 type Duration time.Duration
+
+// ParseComponentDuration checks that the component control API can represent the value exactly.
+func ParseComponentDuration(value, field string) (Duration, error) {
+	parsed, err := time.ParseDuration(value)
+	if err != nil {
+		return 0, fmt.Errorf("%s: %w", field, err)
+	}
+	if parsed%time.Millisecond != 0 {
+		return 0, fmt.Errorf("%s must be a whole number of milliseconds", field)
+	}
+	return Duration(parsed), nil
+}
 
 // MarshalJSON encodes a duration with Go duration syntax.
 func (d Duration) MarshalJSON() ([]byte, error) {
@@ -106,11 +118,6 @@ type GatewayLimitsConfig struct {
 	PublicMaxConnectionsPerEndpoint int `json:"public_max_connections_per_endpoint"`
 	PublicMaxConnectionsPerIP       int `json:"public_max_connections_per_ip"`
 	ValidationMaxInflight           int `json:"validation_max_inflight"`
-}
-
-// RuntimeCacheUpstreamConfig stores repository allow patterns for one upstream registry.
-type RuntimeCacheUpstreamConfig struct {
-	Allow []string `json:"allow"`
 }
 
 // Validate checks whether the Gateway can start and expose stable public addresses.
@@ -266,75 +273,6 @@ func validateGatewayDNSHost(host string) error {
 		if !gatewayDNSLabelPattern.MatchString(label) {
 			return fmt.Errorf("invalid DNS label %q", label)
 		}
-	}
-	return nil
-}
-
-func (registry CacheConfig) validateRegistry() error {
-	if err := validateListenAddress(registry.Listen); err != nil {
-		return fmt.Errorf("cache.listen: %w", err)
-	}
-	if strings.TrimSpace(registry.MaxSize) != "" {
-		maxBytes, err := dockerunits.RAMInBytes(registry.MaxSize)
-		if err != nil {
-			return fmt.Errorf("cache.max_size: %w", err)
-		}
-		if maxBytes <= 0 {
-			return fmt.Errorf("cache.max_size must be positive")
-		}
-	}
-	if registry.Storage.MinFreeSpace != "" {
-		n, err := dockerunits.RAMInBytes(registry.Storage.MinFreeSpace)
-		if err != nil || n <= 0 {
-			return fmt.Errorf("cache min_free_space must be a positive size")
-		}
-	}
-	if registry.MaxAge.ToStdlib() <= 0 || registry.GCInterval.ToStdlib() <= 0 {
-		return fmt.Errorf("cache retention durations must be positive")
-	}
-	for host, upstream := range registry.Upstreams {
-		if err := ValidateCacheUpstream(host, upstream.Allow); err != nil {
-			return fmt.Errorf("cache.upstreams: %w", err)
-		}
-	}
-	return nil
-}
-
-// ValidateCacheUpstream checks one mirror host and its repository allow patterns.
-func ValidateCacheUpstream(host string, allow []string) error {
-	if host != strings.ToLower(strings.TrimSpace(host)) || strings.Contains(host, "://") {
-		return fmt.Errorf("registry %q must be a lowercase registry host", host)
-	}
-	parsedRegistry, err := url.Parse("https://" + host)
-	if err != nil || parsedRegistry.Host != host || parsedRegistry.Path != "" || strings.Trim(parsedRegistry.Hostname(), ".") == "" {
-		return fmt.Errorf("registry %q is invalid", host)
-	}
-	if len(allow) == 0 {
-		return fmt.Errorf("registry %q requires at least one repository pattern", host)
-	}
-	for _, pattern := range allow {
-		trimmed := strings.TrimSpace(pattern)
-		if pattern != trimmed || pattern == "" || strings.HasPrefix(pattern, "/") || strings.Contains(pattern, "..") {
-			return fmt.Errorf("registry %q contains invalid pattern %q", host, pattern)
-		}
-		if strings.Count(pattern, "*") > 1 || strings.Contains(pattern, "*") && !strings.HasSuffix(pattern, "*") {
-			return fmt.Errorf("registry %q pattern %q must only use a trailing wildcard", host, pattern)
-		}
-	}
-	return nil
-}
-
-// ValidateRegistryRootURL checks a registry origin used as a Docker mirror.
-func ValidateRegistryRootURL(value string) error {
-	parsed, err := url.Parse(value)
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-		return fmt.Errorf("must be an absolute HTTP or HTTPS URL")
-	}
-	if parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
-		return fmt.Errorf("must not contain credentials, query, or fragment")
-	}
-	if strings.Trim(parsed.Path, "/") != "" {
-		return fmt.Errorf("must not contain a path because the registry listens at its root")
 	}
 	return nil
 }

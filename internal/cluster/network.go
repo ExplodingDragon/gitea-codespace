@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	api "gitea.dev/codespace/internal/cluster/api/v1alpha1"
+	configpkg "gitea.dev/codespace/internal/config"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -99,14 +100,16 @@ func siteNetworkPolicy(site *api.GiteaSite, namespace, managementNamespace strin
 			PodSelector: metav1.LabelSelector{},
 			PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress, networkingv1.PolicyTypeEgress},
 			Ingress: []networkingv1.NetworkPolicyIngressRule{{
-				From:  []networkingv1.NetworkPolicyPeer{{NamespaceSelector: management, PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{ComponentLabel: "gateway"}}}},
+				From:  []networkingv1.NetworkPolicyPeer{{NamespaceSelector: management, PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{ComponentLabel: configpkg.RoleGateway}}}},
 				Ports: []networkingv1.NetworkPolicyPort{{Protocol: ptr.To(corev1.ProtocolTCP), Port: ptr.To(intstr.FromInt32(8444))}},
 			}},
 			Egress: []networkingv1.NetworkPolicyEgressRule{{
 				To:    []networkingv1.NetworkPolicyPeer{{NamespaceSelector: management, PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{ComponentLabel: "manager"}}}},
 				Ports: []networkingv1.NetworkPolicyPort{{Protocol: ptr.To(corev1.ProtocolTCP), Port: ptr.To(intstr.FromInt32(8443))}},
 			}, {
-				To:    []networkingv1.NetworkPolicyPeer{{NamespaceSelector: management, PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{ComponentLabel: "cache"}}}},
+				To: []networkingv1.NetworkPolicyPeer{{NamespaceSelector: management, PodSelector: &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{
+					Key: ComponentLabel, Operator: metav1.LabelSelectorOpIn, Values: []string{configpkg.RoleImageMirror, configpkg.RoleBuildCache},
+				}}}}},
 				Ports: []networkingv1.NetworkPolicyPort{{Protocol: ptr.To(corev1.ProtocolTCP), Port: ptr.To(intstr.FromString(cacheHTTPSPortName))}},
 			}, {
 				To:    []networkingv1.NetworkPolicyPeer{{NamespaceSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"kubernetes.io/metadata.name": "kube-system"}}, PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"k8s-app": "kube-dns"}}}},

@@ -9,8 +9,10 @@ import ProxySettings from './ProxySettings.vue';
 
 const props = defineProps<{
   cache: NonNullable<Component['cache']>;
+  role: 'image-mirror' | 'build-cache';
   cluster: ClusterOptions;
   status?: ComponentStatus;
+  storageDriverLocked: boolean;
 }>();
 const s3AccessKey = defineModel<string>('s3AccessKey', {required: true});
 const s3SecretKey = defineModel<string>('s3SecretKey', {required: true});
@@ -46,11 +48,17 @@ const storageOptions = computed(() => {
 </script>
 
 <template>
-  <h2>{{ t('component.cacheSection') }}</h2>
+  <h2>{{ t(props.role === 'image-mirror' ? 'component.imageMirrorSection' : 'component.buildCacheSection') }}</h2>
+  <p class="section-help">
+    {{ t(props.role === 'image-mirror' ? 'component.imageMirrorHelp' : 'component.buildCacheHelp') }}
+  </p>
+  <NCheckbox
+    v-model:checked="cache.enabled"
+    class="cache-enabled"
+  >
+    {{ t('component.acceptCache') }}
+  </NCheckbox>
   <div class="form-grid">
-    <NFormItem class="field-wide">
-      <NCheckbox v-model:checked="cache.enabled">{{ t('component.acceptCache') }}</NCheckbox>
-    </NFormItem>
     <NFormItem :label="t('component.storageDriver')">
       <NSelect
         v-model:value="cache.storage.driver"
@@ -58,6 +66,7 @@ const storageOptions = computed(() => {
           {label: t('component.persistentVolume'), value: 'filesystem'},
           {label: t('component.s3Storage'), value: 's3'},
         ]"
+        :disabled="storageDriverLocked"
       />
     </NFormItem>
     <NFormItem
@@ -100,7 +109,15 @@ const storageOptions = computed(() => {
         :aria-label="t('component.volumeSize')"
       />
     </NFormItem>
+    <NFormItem :label="t('component.minFreeSpace')">
+      <MeasurementInput
+        v-model="cache.storage.minFreeSpace"
+        kind="bytes"
+        :aria-label="t('component.minFreeSpace')"
+      />
+    </NFormItem>
     <NFormItem
+      class="field-wide"
       :label="t('component.storageClass')"
       :feedback="
         status?.storageClassLocked
@@ -113,13 +130,6 @@ const storageOptions = computed(() => {
         :options="storageOptions"
         :disabled="props.status?.storageClassLocked"
         @update:value="cache.storage.storageClassName = $event === '__default__' ? '' : $event"
-      />
-    </NFormItem>
-    <NFormItem :label="t('component.minFreeSpace')">
-      <MeasurementInput
-        v-model="cache.storage.minFreeSpace"
-        kind="bytes"
-        :aria-label="t('component.minFreeSpace')"
       />
     </NFormItem>
   </div>
@@ -154,46 +164,63 @@ const storageOptions = computed(() => {
         autocomplete="new-password"
       />
     </NFormItem>
-    <NFormItem>
+    <NFormItem
+      class="field-wide"
+      :show-label="false"
+    >
       <NCheckbox v-model:checked="cache.storage.s3.forcePathStyle">{{ t('component.pathStyle') }}</NCheckbox>
     </NFormItem>
   </div>
-  <h2>{{ t('component.mirrors') }}</h2>
-  <p class="section-help">{{ t('component.mirrorHelp') }}</p>
-  <div
-    v-for="(upstream, index) in upstreams"
-    :key="index"
-    class="upstream-row"
-  >
-    <NInput
-      v-model:value="upstream.host"
-      placeholder="ghcr.io"
-      :aria-label="t('component.registryHost')"
-    />
-    <NInput
-      v-model:value="upstream.allow"
-      type="textarea"
-      :autosize="{minRows: 1, maxRows: 4}"
-      placeholder="devcontainers/*"
-      :aria-label="t('component.allowedRepositories')"
-    />
-    <NButton
-      quaternary
-      type="error"
-      :aria-label="t('component.removeMirror')"
-      :title="t('component.removeMirror')"
-      @click="upstreams.splice(index, 1)"
+  <template v-if="role === 'image-mirror'">
+    <h2>{{ t('component.mirrors') }}</h2>
+    <p class="section-help">{{ t('component.mirrorHelp') }}</p>
+    <div
+      v-for="(upstream, index) in upstreams"
+      :key="index"
+      class="form-grid upstream-row"
     >
-      <template #icon><X :size="16" /></template>
+      <NFormItem
+        :label="t('component.registryHost')"
+        :show-feedback="false"
+      >
+        <NInput
+          v-model:value="upstream.host"
+          placeholder="ghcr.io"
+          :aria-label="t('component.registryHost')"
+        />
+      </NFormItem>
+      <NFormItem
+        :label="t('component.allowedRepositories')"
+        :show-feedback="false"
+      >
+        <div class="upstream-repositories">
+          <NInput
+            v-model:value="upstream.allow"
+            type="textarea"
+            :autosize="{minRows: 1, maxRows: 4}"
+            placeholder="devcontainers/*"
+            :aria-label="t('component.allowedRepositories')"
+          />
+          <NButton
+            quaternary
+            type="error"
+            :aria-label="t('component.removeMirror')"
+            :title="t('component.removeMirror')"
+            @click="upstreams.splice(index, 1)"
+          >
+            <template #icon><X :size="16" /></template>
+          </NButton>
+        </div>
+      </NFormItem>
+    </div>
+    <NButton
+      class="add-row"
+      @click="upstreams.push({host: '', allow: ''})"
+    >
+      <template #icon><Plus :size="16" /></template>
+      {{ t('component.addMirror') }}
     </NButton>
-  </div>
-  <NButton
-    class="add-row"
-    @click="upstreams.push({host: '', allow: ''})"
-  >
-    <template #icon><Plus :size="16" /></template>
-    {{ t('component.addMirror') }}
-  </NButton>
+  </template>
   <h2>{{ t('proxy.section') }}</h2>
   <ProxySettings
     v-model="cache.proxy"

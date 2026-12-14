@@ -23,10 +23,8 @@ type Control interface {
 
 // Session is the Manager-approved scope for one registry credential.
 type Session struct {
-	CacheID   string                `json:"cache_id"`
-	Namespace string                `json:"namespace"`
-	Policy    configpkg.CachePolicy `json:"policy"`
-	ExpiresAt time.Time             `json:"expires_at"`
+	Namespace string
+	ExpiresAt time.Time
 }
 
 // Owner identifies one registry writer across control stream reconnects.
@@ -44,10 +42,11 @@ type Claim struct {
 	ExpiresAt    time.Time
 }
 
-// Status is the small, manager-visible status snapshot for one cache.
+// Status is the small, manager-visible status snapshot for one cache
+// component. CacheBytes contains the component's own storage, whether it is
+// an image mirror or a build cache.
 type Status struct {
 	CacheBytes    int64
-	MirrorBytes   int64
 	CleanupResult string
 }
 

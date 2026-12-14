@@ -42,13 +42,13 @@ func Run(ctx context.Context, output io.Writer, control Control, options RunOpti
 		return err
 	}
 	owner := Owner{CacheID: options.ID, ID: uuid.NewV4().String()}
-	var unavailable bool
+	var lastUnavailable string
+	var lastUnavailableLog time.Time
 	for ctx.Err() == nil {
 		// Reuse the ID if the initial reply was lost after Manager acquired
 		// the Lease. A stopped registry always starts with a new writer ID.
 		claim, err := control.ClaimCache(ctx, owner)
 		if err == nil {
-			unavailable = false
 			err = runCacheInstance(ctx, output, control, owner, claim, tlsConfig, health)
 			owner.ID = uuid.NewV4().String()
 		} else if connect.CodeOf(err) == connect.CodeFailedPrecondition {
@@ -57,13 +57,17 @@ func Run(ctx context.Context, output io.Writer, control Control, options RunOpti
 		if ctx.Err() != nil {
 			return nil
 		}
+		if err == nil {
+			err = errors.New("cache registry stopped unexpectedly")
+		}
 		switch connect.CodeOf(err) {
 		case connect.CodeUnauthenticated, connect.CodePermissionDenied:
 			return fmt.Errorf("cache Manager authorization revoked: %w", err)
 		}
-		if !unavailable {
+		errorText := err.Error()
+		if errorText != lastUnavailable || time.Since(lastUnavailableLog) >= time.Minute {
 			slog.Warn("Cache registry unavailable", "cache_id", options.ID, "error", err)
-			unavailable = true
+			lastUnavailable, lastUnavailableLog = errorText, time.Now()
 		}
 		select {
 		case <-ctx.Done():
@@ -115,7 +119,7 @@ func runCacheInstance(parent context.Context, output io.Writer, control Control,
 	maintenanceDone := make(chan struct{})
 	go func() { defer close(maintenanceDone); cache.maintain(ctx, control, owner) }()
 	health.Ready()
-	_, _ = fmt.Fprintf(output, "codespace cache registry listening on %s\n", listener.Addr())
+	_, _ = fmt.Fprintf(output, "codespace %s registry %s listening on %s\n", config.Role, id, listener.Addr())
 	defer func() {
 		health.NotReady()
 		cancel(nil)

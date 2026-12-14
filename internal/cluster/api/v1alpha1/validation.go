@@ -16,11 +16,10 @@ import (
 
 	"gitea.dev/codespace/devcontainer"
 	"gitea.dev/codespace/internal/certificates"
+	configpkg "gitea.dev/codespace/internal/config"
 	"gitea.dev/codespace/internal/runtimeplatform"
 	"github.com/distribution/reference"
-	dockerunits "github.com/docker/go-units"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/util/validation"
 )
 
@@ -97,7 +96,8 @@ func (s *GiteaSite) Validate(managementNamespace string) error {
 		}
 	}
 	refs := append([]ResourceReference{s.Spec.Credential, s.Spec.Gateway}, s.Spec.Templates...)
-	refs = append(refs, s.Spec.Caches...)
+	refs = append(refs, s.Spec.ImageMirrors...)
+	refs = append(refs, s.Spec.BuildCaches...)
 	for _, ref := range refs {
 		if len(validation.IsDNS1123Subdomain(ref.Name)) != 0 || ref.UID == "" {
 			return fmt.Errorf("resource references require a valid name and UID")
@@ -170,22 +170,19 @@ func (c *CodespaceComponent) Validate() error {
 		}
 	}
 	switch c.Spec.Role {
-	case "gateway":
+	case configpkg.RoleGateway:
 		if c.Spec.Gateway == nil || c.Spec.Cache != nil {
 			return fmt.Errorf("gateway component requires only Gateway settings")
 		}
 		if err := validateGatewayComponent(c.Spec.Gateway); err != nil {
 			return err
 		}
-	case "cache":
-		if c.Spec.Cache == nil || c.Spec.Gateway != nil {
-			return fmt.Errorf("cache component requires only Cache settings")
-		}
-		if err := validateCacheComponent(c.Spec.Cache); err != nil {
+	case configpkg.RoleImageMirror, configpkg.RoleBuildCache:
+		if _, err := c.CacheConfig(); err != nil {
 			return err
 		}
 	default:
-		return fmt.Errorf("component role must be gateway or cache")
+		return fmt.Errorf("component role must be gateway, image-mirror or build-cache")
 	}
 	return ValidateObjectSize(c)
 }
@@ -210,49 +207,6 @@ func validateGatewayComponent(gateway *GatewayComponentSpec) error {
 		return err
 	}
 	return validateGatewaySSHExposure(gateway)
-}
-
-func validateCacheComponent(cache *CacheComponentSpec) error {
-	if err := validateOutboundProxy(cache.Proxy); err != nil {
-		return err
-	}
-	switch cache.Storage.Driver {
-	case "filesystem":
-		volumeSize, err := resource.ParseQuantity(cache.Storage.VolumeSize)
-		if err != nil || volumeSize.Sign() <= 0 {
-			return fmt.Errorf("filesystem cache requires a positive volume size")
-		}
-		if cache.Storage.StorageClassName != "" && len(validation.IsDNS1123Subdomain(cache.Storage.StorageClassName)) != 0 {
-			return fmt.Errorf("cache storage class name is invalid")
-		}
-		maxSize, maxErr := dockerunits.RAMInBytes(cache.MaxSize)
-		minFreeSpace, minErr := dockerunits.RAMInBytes(cache.Storage.MinFreeSpace)
-		if maxErr != nil || minErr != nil || maxSize <= 0 || minFreeSpace <= 0 {
-			return fmt.Errorf("filesystem cache sizes must be positive byte quantities")
-		}
-		if maxSize > volumeSize.Value()-minFreeSpace {
-			return fmt.Errorf("cache maximum size and minimum free space must fit within the volume")
-		}
-		if cache.Storage.S3 != (CacheS3Storage{}) {
-			return fmt.Errorf("filesystem cache cannot select S3 storage settings")
-		}
-	case "s3":
-		if cache.Storage.VolumeSize != "" || cache.Storage.StorageClassName != "" || cache.Storage.MinFreeSpace != "" {
-			return fmt.Errorf("S3 cache cannot select filesystem storage settings")
-		}
-	default:
-		return fmt.Errorf("cache storage driver must be filesystem or s3")
-	}
-	runtimeConfig, err := cache.RuntimeConfig()
-	if err != nil {
-		return err
-	}
-	runtimeConfig.ID, runtimeConfig.Name, runtimeConfig.Revision = "cache", "cache", 1
-	runtimeConfig.Listen, runtimeConfig.Storage.Path = "127.0.0.1:8443", "cache"
-	if err := runtimeConfig.Validate(); err != nil {
-		return fmt.Errorf("invalid cache configuration: %w", err)
-	}
-	return nil
 }
 
 func validateOutboundProxy(proxy *OutboundProxy) error {

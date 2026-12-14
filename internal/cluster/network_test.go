@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	api "gitea.dev/codespace/internal/cluster/api/v1alpha1"
+	configpkg "gitea.dev/codespace/internal/config"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
@@ -21,6 +22,10 @@ func TestSiteNetworkPermissions(t *testing.T) {
 	baseline := siteNetworkPolicy(site, "site-ns", "management")
 	require.Len(t, baseline.Spec.Ingress, 1)
 	require.Len(t, baseline.Spec.Egress, 3)
+	registry := baseline.Spec.Egress[1]
+	require.Equal(t, "management", registry.To[0].NamespaceSelector.MatchLabels["kubernetes.io/metadata.name"])
+	require.Equal(t, []metav1.LabelSelectorRequirement{{Key: ComponentLabel, Operator: metav1.LabelSelectorOpIn, Values: []string{configpkg.RoleImageMirror, configpkg.RoleBuildCache}}}, registry.To[0].PodSelector.MatchExpressions)
+	require.Equal(t, []networkingv1.NetworkPolicyPort{{Protocol: ptr.To(corev1.ProtocolTCP), Port: ptr.To(intstr.FromString("https"))}}, registry.Ports)
 	site.Spec.Network = api.SiteNetwork{AllowSameSite: true, Egress: api.SiteEgress{AllowInternet: true, Allow: []api.NetworkDestination{
 		{CIDR: "10.20.0.0/24", Protocols: []corev1.Protocol{corev1.ProtocolTCP, corev1.ProtocolUDP}, Ports: []api.NetworkPort{{Port: 53}, {Port: 8000, EndPort: 8010}}},
 		{CIDR: "fd00::/64", Protocols: []corev1.Protocol{corev1.ProtocolUDP}, AllPorts: true},

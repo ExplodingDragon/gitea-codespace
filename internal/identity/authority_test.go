@@ -55,7 +55,7 @@ func TestAuthorityIssuesExactServiceDNSName(t *testing.T) {
 	require.ErrorContains(t, err, "identity")
 	_, err = authority.IssueServerCertificate("Cache.invalid", now)
 	require.ErrorContains(t, err, "DNS")
-	_, err = authority.ValidateLeaf(secretData, "spiffe://codespace/cache/component", []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, now)
+	_, err = authority.ValidateLeaf(secretData, "spiffe://codespace/build-cache/component", []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, now)
 	require.ErrorContains(t, err, "URI")
 }
 
@@ -70,7 +70,7 @@ func TestApplicationIdentityShapes(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, Agent{SiteUID: "site", RuntimeUID: "runtime", PodUID: "pod"}, agent)
 
-	for _, role := range []string{"gateway", "cache"} {
+	for _, role := range []string{"gateway", "image-mirror", "build-cache"} {
 		componentURI, err := url.Parse(ComponentURI(role, "component"))
 		require.NoError(t, err)
 		component, err := ParseComponentURI(componentURI)

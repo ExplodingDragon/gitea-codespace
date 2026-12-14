@@ -1146,7 +1146,7 @@ func (x *ControlResponse) GetOperationRversion() int64 {
 type RuntimeOptions struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	GitSshKeyType string                 `protobuf:"bytes,1,opt,name=git_ssh_key_type,json=gitSshKeyType,proto3" json:"git_ssh_key_type,omitempty"`
-	// cache contains one Manager-authorized registry endpoint for this runtime.
+	// cache supplies independently selected image mirrors and build storage.
 	Cache         *RuntimeCache `protobuf:"bytes,2,opt,name=cache,proto3" json:"cache,omitempty"`
 	GiteaUrl      string        `protobuf:"bytes,3,opt,name=gitea_url,json=giteaUrl,proto3" json:"gitea_url,omitempty"`
 	GiteaCaBundle string        `protobuf:"bytes,4,opt,name=gitea_ca_bundle,json=giteaCaBundle,proto3" json:"gitea_ca_bundle,omitempty"`

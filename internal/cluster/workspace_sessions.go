@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"connectrpc.com/connect/v2"
+	configpkg "gitea.dev/codespace/internal/config"
 	componentv1 "gitea.dev/codespace/internal/rpc/component/v1"
 	"google.golang.org/protobuf/proto"
 )
@@ -51,7 +52,7 @@ func (t *RuntimeActivityTracker) lookupWorkspaceSession(componentUID string, ide
 }
 
 func (s *ComponentServer) LookupWorkspaceSession(ctx context.Context, request *componentv1.LookupWorkspaceSessionRequest) (*componentv1.LookupWorkspaceSessionResponse, error) {
-	component, err := componentIdentityFromContext(ctx, "gateway")
+	component, err := componentIdentityFromContext(ctx, configpkg.RoleGateway)
 	if err != nil {
 		return nil, err
 	}

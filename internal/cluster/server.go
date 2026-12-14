@@ -34,10 +34,8 @@ func Run(ctx context.Context, config *rest.Config, options ServerOptions) error 
 		return err
 	}
 	componentTLS, err := transport.Server(mgr.Identity, func(identity *url.URL) error {
-		if _, err := identitypkg.ParseComponentURI(identity); err != nil {
-			return fmt.Errorf("gateway or Cache identity is required")
-		}
-		return nil
+		_, err := identitypkg.ParseComponentURI(identity)
+		return err
 	})
 	if err != nil {
 		return err
@@ -51,10 +49,8 @@ func Run(ctx context.Context, config *rest.Config, options ServerOptions) error 
 		return err
 	}
 	tlsConfig, err := transport.Server(mgr.Identity, func(identity *url.URL) error {
-		if _, err := identitypkg.ParseAgentURI(identity); err != nil {
-			return fmt.Errorf("agent identity is required")
-		}
-		return nil
+		_, err := identitypkg.ParseAgentURI(identity)
+		return err
 	})
 	if err != nil {
 		return err

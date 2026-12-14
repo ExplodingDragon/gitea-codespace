@@ -12,6 +12,7 @@ import (
 	"connectrpc.com/connect/v2"
 	codespacev1 "gitea.dev/codespace-proto-go/codespace/v1"
 	api "gitea.dev/codespace/internal/cluster/api/v1alpha1"
+	configpkg "gitea.dev/codespace/internal/config"
 	"gitea.dev/codespace/internal/controlplane"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -39,7 +40,8 @@ type adminSiteSpec struct {
 	CleanupConcurrency int32                   `json:"cleanupConcurrency"`
 	Templates          []api.ResourceReference `json:"templates"`
 	Gateway            api.ResourceReference   `json:"gateway"`
-	Caches             []api.ResourceReference `json:"caches,omitempty"`
+	ImageMirrors       []api.ResourceReference `json:"imageMirrors,omitempty"`
+	BuildCaches        []api.ResourceReference `json:"buildCaches,omitempty"`
 	Quota              corev1.ResourceList     `json:"quota"`
 	Network            api.SiteNetwork         `json:"network"`
 }
@@ -60,7 +62,8 @@ func newAdminSiteSpec(spec api.GiteaSiteSpec) adminSiteSpec {
 		CleanupConcurrency: spec.CleanupConcurrency,
 		Templates:          spec.Templates,
 		Gateway:            spec.Gateway,
-		Caches:             spec.Caches,
+		ImageMirrors:       spec.ImageMirrors,
+		BuildCaches:        spec.BuildCaches,
 		Quota:              spec.Quota,
 		Network:            spec.Network,
 	}
@@ -77,7 +80,8 @@ func (spec adminSiteSpec) resourceSpec() api.GiteaSiteSpec {
 		CleanupConcurrency: spec.CleanupConcurrency,
 		Templates:          spec.Templates,
 		Gateway:            spec.Gateway,
-		Caches:             spec.Caches,
+		ImageMirrors:       spec.ImageMirrors,
+		BuildCaches:        spec.BuildCaches,
 		Quota:              spec.Quota,
 		Network:            spec.Network,
 	}
@@ -194,18 +198,20 @@ func (s *AdminServer) checkSiteReferences(ctx context.Context, site *api.GiteaSi
 			return apierrors.NewBadRequest(fmt.Sprintf("template %s: %v", template.Name, err))
 		}
 	}
-	refs := append([]api.ResourceReference{site.Spec.Gateway}, site.Spec.Caches...)
-	for index, ref := range refs {
-		role := "cache"
-		if index == 0 {
-			role = "gateway"
-		}
-		var component api.CodespaceComponent
-		if err := s.Client.Get(ctx, types.NamespacedName{Name: ref.Name}, &component); err != nil {
-			return err
-		}
-		if component.UID != ref.UID || !component.DeletionTimestamp.IsZero() || component.Spec.Role != role {
-			return apierrors.NewBadRequest("component reference is stale or has the wrong role")
+	seenComponents := make(map[types.UID]struct{})
+	for _, role := range []string{configpkg.RoleGateway, configpkg.RoleImageMirror, configpkg.RoleBuildCache} {
+		for _, ref := range siteComponentReferences(&site.Spec, role) {
+			if _, ok := seenComponents[ref.UID]; ok {
+				return apierrors.NewBadRequest("component reference is duplicated")
+			}
+			var component api.CodespaceComponent
+			if err := s.Client.Get(ctx, types.NamespacedName{Name: ref.Name}, &component); err != nil {
+				return err
+			}
+			if component.UID != ref.UID || !component.DeletionTimestamp.IsZero() || component.Spec.Role != role {
+				return apierrors.NewBadRequest("component reference is stale or has the wrong role")
+			}
+			seenComponents[ref.UID] = struct{}{}
 		}
 	}
 	return nil

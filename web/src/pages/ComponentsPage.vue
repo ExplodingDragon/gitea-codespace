@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import {onMounted, ref} from 'vue';
+import {computed, onMounted, ref} from 'vue';
 import {NAlert, NButton, NForm, NFormItem, NInput, NInputNumber, NSelect, NTag, useDialog} from 'naive-ui';
 import {KeyRound, Pencil, RefreshCw, Trash2} from '@lucide/vue';
 import {useI18n} from 'vue-i18n';
@@ -34,7 +34,12 @@ const cluster = ref<ClusterOptions>({
 const {t} = useI18n();
 const selected = ref<Resource<Component, ComponentStatus>>();
 const editing = ref(false);
-const name = ref('');
+const roleLabels = computed<Record<Component['role'], string>>(() => ({
+  gateway: t('component.gateway'),
+  'image-mirror': t('component.imageMirror'),
+  'build-cache': t('component.buildCache'),
+}));
+const roleOptions = computed(() => Object.entries(roleLabels.value).map(([value, label]) => ({value, label})));
 const form = ref<Component>();
 const s3AccessKey = ref('');
 const s3SecretKey = ref('');
@@ -51,6 +56,18 @@ const dirty = useDirtyForm(() => ({
   upstreams: upstreams.value,
   trustedProxyCIDRs: trustedProxyCIDRs.value,
 }));
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  const units = ['KiB', 'MiB', 'GiB', 'TiB'];
+  let value = bytes;
+  let unit = 'B';
+  for (const candidate of units) {
+    value /= 1024;
+    unit = candidate;
+    if (value < 1024 || candidate === units.at(-1)) break;
+  }
+  return `${value.toFixed(value >= 10 ? 0 : 1)} ${unit}`;
+}
 async function load() {
   loading.value = true;
   error.value = '';
@@ -67,11 +84,32 @@ async function load() {
 }
 onMounted(load);
 
-function defaultGateway(): Component {
+function newComponent(role: Component['role'], previous?: Component): Component {
+  const component = {
+    role,
+    displayName: previous?.displayName ?? '',
+    resources: previous?.resources ?? {requests: {cpu: '50m', memory: '64Mi'}, limits: {cpu: '1', memory: '512Mi'}},
+  };
+  if (role !== 'gateway') {
+    return {
+      ...component,
+      cache: {
+        enabled: true,
+        storage: {
+          driver: 'filesystem',
+          volumeSize: '50Gi',
+          storageClassName: '',
+          minFreeSpace: '1GiB',
+          s3: {endpoint: '', region: '', bucket: '', prefix: '', forcePathStyle: false},
+        },
+        maxSize: '45GiB',
+        maxAge: '720h',
+        gcInterval: '24h',
+      },
+    };
+  }
   return {
-    role: 'gateway',
-    displayName: '',
-    resources: {requests: {cpu: '50m', memory: '64Mi'}, limits: {cpu: '1', memory: '512Mi'}},
+    ...component,
     gateway: {
       replicas: 2,
       endpointBaseURL: '',
@@ -101,27 +139,6 @@ function defaultGateway(): Component {
     },
   };
 }
-function defaultCache(): Component {
-  return {
-    role: 'cache',
-    displayName: '',
-    resources: {requests: {cpu: '50m', memory: '64Mi'}, limits: {cpu: '1', memory: '512Mi'}},
-    cache: {
-      enabled: true,
-      storage: {
-        driver: 'filesystem',
-        volumeSize: '50Gi',
-        storageClassName: '',
-        minFreeSpace: '1GiB',
-        s3: {endpoint: '', region: '', bucket: '', prefix: '', forcePathStyle: false},
-      },
-      maxSize: '45GiB',
-      maxAge: '720h',
-      gcInterval: '24h',
-      upstreams: {},
-    },
-  };
-}
 function edit(item?: Resource<Component, ComponentStatus>) {
   const requests = item?.spec.resources.requests;
   const limits = item?.spec.resources.limits;
@@ -130,11 +147,10 @@ function edit(item?: Resource<Component, ComponentStatus>) {
     return;
   }
   selected.value = item;
-  name.value = item?.name ?? '';
   error.value = '';
   s3AccessKey.value = '';
   s3SecretKey.value = '';
-  form.value = item ? cloneFormValue(item.spec) : defaultGateway();
+  form.value = item ? cloneFormValue(item.spec) : newComponent('gateway');
   trustedProxyCIDRs.value = form.value.gateway?.trustedProxyCIDRs?.join('\n') ?? '';
   upstreams.value = Object.entries(form.value.cache?.upstreams ?? {}).map(([host, config]) => ({
     host,
@@ -143,13 +159,11 @@ function edit(item?: Resource<Component, ComponentStatus>) {
   editing.value = true;
   dirty.beginTracking();
 }
-function setRole(role: 'gateway' | 'cache') {
-  const displayName = form.value?.displayName ?? '';
-  const resources = form.value?.resources;
-  form.value = role === 'gateway' ? defaultGateway() : defaultCache();
-  form.value.displayName = displayName;
-  if (resources) form.value.resources = resources;
-  upstreams.value = [];
+function setRole(role: Component['role']) {
+  form.value = newComponent(role, form.value);
+  s3AccessKey.value = '';
+  s3SecretKey.value = '';
+  upstreams.value = role === 'image-mirror' ? [{host: '', allow: ''}] : [];
   trustedProxyCIDRs.value = '';
 }
 function close() {
@@ -211,7 +225,7 @@ async function save() {
         const volume = measurementBaseValue(spec.cache.storage.volumeSize, 'storage');
         const maximum = measurementBaseValue(spec.cache.maxSize, 'bytes');
         const reserve = measurementBaseValue(spec.cache.storage.minFreeSpace, 'bytes');
-        if (volume === null || maximum === null || reserve === null || maximum + reserve > volume * 1024)
+        if (!volume || !maximum || !reserve || maximum + reserve > volume * 1024)
           throw new Error(t('component.invalidCacheSizes'));
       } else {
         spec.cache.storage.volumeSize = undefined;
@@ -223,27 +237,32 @@ async function save() {
         (measurementBaseValue(spec.cache.gcInterval, 'duration') ?? 0) <= 0
       )
         throw new Error(t('component.invalidDuration'));
-      spec.cache.upstreams = {};
-      for (const item of upstreams.value) {
-        const host = item.host.trim().toLowerCase();
-        if (!host || spec.cache.upstreams[host]) throw new Error(t('component.duplicateRegistry'));
-        const allow = splitFormList(item.allow);
-        if (!allow.length) throw new Error(t('component.emptyMirrorRepositories'));
-        spec.cache.upstreams[host] = {allow};
+      if (spec.role === 'image-mirror') {
+        spec.cache.upstreams = {};
+        if (!upstreams.value.length) throw new Error(t('component.emptyMirrorRepositories'));
+        for (const item of upstreams.value) {
+          const host = item.host.trim().toLowerCase();
+          if (!host || Object.hasOwn(spec.cache.upstreams, host)) throw new Error(t('component.duplicateRegistry'));
+          const allow = splitFormList(item.allow);
+          if (!allow.length) throw new Error(t('component.emptyMirrorRepositories'));
+          spec.cache.upstreams[host] = {allow};
+        }
       }
     }
     const saved = await request<Resource<Component, ComponentStatus>>(
-      `components${selected.value ? `/${name.value}` : ''}`,
+      `components${selected.value ? `/${selected.value.name}` : ''}`,
       selected.value ? 'PUT' : 'POST',
       {
-        name: selected.value ? name.value : '',
+        name: selected.value?.name ?? '',
         uid: selected.value?.uid ?? '',
         resourceVersion: selected.value?.resourceVersion ?? '',
         spec,
-        s3AccessKey: s3AccessKey.value,
-        s3SecretKey: s3SecretKey.value,
+        ...(spec.cache?.storage.driver === 's3' && {s3AccessKey: s3AccessKey.value, s3SecretKey: s3SecretKey.value}),
       },
     );
+    // The write response includes replica targets, but not the PVC or last usage report.
+    if (saved.spec.cache && saved.status)
+      saved.status = {...selected.value?.status, maintenance: false, ...saved.status};
     items.value = upsertResource(items.value, saved);
     editing.value = false;
     dirty.endTracking();
@@ -256,7 +275,7 @@ async function save() {
 function remove(item: Resource<Component, ComponentStatus>) {
   dialog.warning({
     title: t('component.deleteTitle', {name: item.spec.displayName}),
-    content: item.spec.role === 'cache' ? t('component.deleteCacheContent') : t('component.deleteGatewayContent'),
+    content: item.spec.role === 'gateway' ? t('component.deleteGatewayContent') : t('component.deleteCacheContent'),
     positiveText: t('common.delete'),
     negativeText: t('common.cancel'),
     onPositiveClick: async () => {
@@ -343,10 +362,7 @@ function rotateHostKey(item: Resource<Component, ComponentStatus>) {
         <NSelect
           :value="form.role"
           :disabled="!!selected"
-          :options="[
-            {label: t('component.gateway'), value: 'gateway'},
-            {label: t('component.cache'), value: 'cache'},
-          ]"
+          :options="roleOptions"
           @update:value="setRole"
         />
       </NFormItem>
@@ -396,23 +412,23 @@ function rotateHostKey(item: Resource<Component, ComponentStatus>) {
         />
       </NFormItem>
     </div>
-    <template v-if="form.gateway">
-      <GatewayFields
-        :gateway="form.gateway"
-        :cluster="cluster"
-        v-model:trusted-proxies="trustedProxyCIDRs"
-      />
-    </template>
-    <template v-if="form.cache">
-      <CacheFields
-        :cache="form.cache"
-        :cluster="cluster"
-        :status="selected?.status"
-        v-model:s3-access-key="s3AccessKey"
-        v-model:s3-secret-key="s3SecretKey"
-        v-model:upstreams="upstreams"
-      />
-    </template>
+    <GatewayFields
+      v-if="form.gateway"
+      :gateway="form.gateway"
+      :cluster="cluster"
+      v-model:trusted-proxies="trustedProxyCIDRs"
+    />
+    <CacheFields
+      v-else-if="form.cache && form.role !== 'gateway'"
+      :cache="form.cache"
+      :role="form.role"
+      :cluster="cluster"
+      :status="selected?.status"
+      :storage-driver-locked="!!selected"
+      v-model:s3-access-key="s3AccessKey"
+      v-model:s3-secret-key="s3SecretKey"
+      v-model:upstreams="upstreams"
+    />
     <div class="form-actions">
       <NButton
         :disabled="saving"
@@ -452,9 +468,7 @@ function rotateHostKey(item: Resource<Component, ComponentStatus>) {
             <strong>{{ item.spec.displayName }}</strong>
             <p class="muted">{{ item.name }}</p>
           </td>
-          <td class="component-role">
-            {{ item.spec.role === 'gateway' ? t('component.gateway') : t('component.cache') }}
-          </td>
+          <td class="component-role">{{ roleLabels[item.spec.role] }}</td>
           <td>
             <template v-if="item.spec.gateway">{{ item.spec.gateway.endpointBaseURL }}</template>
             <template v-else-if="item.status?.serviceName">
@@ -496,6 +510,13 @@ function rotateHostKey(item: Resource<Component, ComponentStatus>) {
               {{ t('common.disabled') }}
             </NTag>
             <NTag
+              v-else-if="item.spec.cache && item.status?.maintenance"
+              size="small"
+              type="warning"
+            >
+              {{ t('component.maintenance') }}
+            </NTag>
+            <NTag
               v-else
               size="small"
               :type="
@@ -523,12 +544,24 @@ function rotateHostKey(item: Resource<Component, ComponentStatus>) {
                 })
               }}
             </p>
-            <p
-              v-if="item.spec.cache && item.status?.lastHeartbeat"
-              class="muted"
-            >
-              {{ t('component.heartbeat') }}
-            </p>
+            <template v-if="item.spec.cache && item.status?.lastHeartbeat">
+              <p class="muted">
+                {{ t('component.heartbeat', {time: new Date(item.status.lastHeartbeat).toLocaleString()}) }}
+              </p>
+              <p class="muted">{{ t('component.cacheUsage', {size: formatBytes(item.status.cacheBytes ?? 0)}) }}</p>
+              <p
+                v-if="item.status.cleanupResult"
+                class="muted"
+              >
+                {{
+                  t(
+                    item.status.cleanupResult === 'completed'
+                      ? 'component.cleanupCompleted'
+                      : 'component.cleanupFailed',
+                  )
+                }}
+              </p>
+            </template>
             <p
               v-if="item.spec.gateway"
               class="muted"

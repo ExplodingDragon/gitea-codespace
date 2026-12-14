@@ -304,7 +304,7 @@ func (s *AgentControlServer) Control(ctx context.Context, stream agentv1connect.
 			}
 			response.Runtime = &agentv1.RuntimeOptions{GitSshKeyType: cs.Spec.Runtime.GitSSHKeyType, GiteaUrl: strings.TrimRight(site.Status.CanonicalURL, "/"), GiteaCaBundle: site.Spec.CABundle}
 			if s.Caches != nil && operation.GetCreate() != nil {
-				response.Runtime.Cache, err = s.Caches.runtimeCache(ctx, cs, operation)
+				response.Runtime.Cache, err = s.Caches.runtimeCache(ctx, site, cs, operation.GetCreate())
 				if err != nil {
 					return connect.Errorf(connect.CodeUnavailable, "prepare Runtime cache access: %v", err).WithCause(err)
 				}

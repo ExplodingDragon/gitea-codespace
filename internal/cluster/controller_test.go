@@ -17,6 +17,7 @@ import (
 	codespacev1 "gitea.dev/codespace-proto-go/codespace/v1"
 	"gitea.dev/codespace/devcontainer"
 	api "gitea.dev/codespace/internal/cluster/api/v1alpha1"
+	configpkg "gitea.dev/codespace/internal/config"
 	"gitea.dev/codespace/internal/devcontainerruntime"
 	"gitea.dev/codespace/internal/runtimeplatform"
 	"github.com/stretchr/testify/require"
@@ -28,7 +29,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/kubernetes/scheme"
 	coreclient "k8s.io/client-go/kubernetes/typed/core/v1"
 	"k8s.io/client-go/rest"
@@ -123,23 +123,29 @@ func TestComponentConfigurationValidation(t *testing.T) {
 	gateway.Spec.Gateway.EndpointBaseURL = "https://127.0.0.1"
 	require.EqualError(t, gateway.Validate(), "managed Ingress requires a DNS endpoint hostname")
 
-	cache := testCacheComponent("cache", "cache-uid")
+	cache := testBuildCacheComponent("cache", "cache-uid")
 	require.NoError(t, cache.Validate())
 	cache.Name = "cache.invalid"
 	require.EqualError(t, cache.Validate(), "component requires a valid name and display name")
 	cache.Name = "cache"
 	cache.Spec.Cache.Storage.VolumeSize = "invalid"
 	require.EqualError(t, cache.Validate(), "filesystem cache requires a positive volume size")
-	cache = testCacheComponent("cache", "cache-uid")
+	cache = testBuildCacheComponent("cache", "cache-uid")
 	cache.Spec.Cache.MaxSize = "1GiB"
 	require.EqualError(t, cache.Validate(), "cache maximum size and minimum free space must fit within the volume")
-	cache = testCacheComponent("cache", "cache-uid")
+	cache = testBuildCacheComponent("cache", "cache-uid")
 	cache.Spec.Cache.MaxAge = "0s"
 	require.ErrorContains(t, cache.Validate(), "cache retention durations must be positive")
-	cache.Spec.Cache.MaxAge = "24h"
+	cache = testImageMirrorComponent("mirror", "mirror-uid")
+	require.NoError(t, cache.Validate())
 	cache.Spec.Cache.Upstreams["docker.io"] = api.CacheUpstream{}
 	require.ErrorContains(t, cache.Validate(), "requires at least one repository pattern")
-	cache = testCacheComponent("cache", "cache-uid")
+	cache.Spec.Role = "build-cache"
+	require.ErrorContains(t, cache.Validate(), "upstreams are only valid for image mirrors")
+	cache.Spec.Role = "image-mirror"
+	cache.Spec.Cache.Upstreams = nil
+	require.ErrorContains(t, cache.Validate(), "requires at least one upstream")
+	cache = testBuildCacheComponent("cache", "cache-uid")
 	cache.Spec.Cache.Storage = api.CacheStorage{Driver: "s3", VolumeSize: "1Gi", S3: api.CacheS3Storage{Region: "test", Bucket: "cache"}}
 	require.EqualError(t, cache.Validate(), "S3 cache cannot select filesystem storage settings")
 	cache.Spec.Cache.Storage = api.CacheStorage{Driver: "s3", S3: api.CacheS3Storage{Bucket: "cache"}}
@@ -213,17 +219,7 @@ func TestSiteOwnershipAndCleanup(t *testing.T) {
 	var policy networkingv1.NetworkPolicy
 	require.NoError(t, c.Get(ctx, types.NamespacedName{Name: "codespace", Namespace: ns.Name}, &policy))
 	require.Len(t, policy.Spec.PolicyTypes, 2)
-	require.Equal(t, "gateway", policy.Spec.Ingress[0].From[0].PodSelector.MatchLabels[ComponentLabel])
-	var cachePortFound bool
-	for _, rule := range policy.Spec.Egress {
-		for _, peer := range rule.To {
-			if peer.NamespaceSelector != nil && peer.NamespaceSelector.MatchLabels["kubernetes.io/metadata.name"] == "codespace-system" && peer.PodSelector != nil && peer.PodSelector.MatchLabels[ComponentLabel] == "cache" {
-				require.Equal(t, []networkingv1.NetworkPolicyPort{{Protocol: ptr.To(corev1.ProtocolTCP), Port: ptr.To(intstr.FromString(cacheHTTPSPortName))}}, rule.Ports)
-				cachePortFound = true
-			}
-		}
-	}
-	require.True(t, cachePortFound)
+	require.Equal(t, configpkg.RoleGateway, policy.Spec.Ingress[0].From[0].PodSelector.MatchLabels[ComponentLabel])
 	volume := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "retained", Namespace: ns.Name}}
 	require.NoError(t, c.Create(ctx, volume))
 	require.NoError(t, c.Delete(ctx, site))

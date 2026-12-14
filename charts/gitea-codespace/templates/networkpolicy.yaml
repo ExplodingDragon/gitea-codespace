@@ -15,7 +15,7 @@ spec:
     - from:
         - podSelector:
             matchExpressions:
-              - {key: app.kubernetes.io/component, operator: In, values: ["gateway", "cache"]}
+              - {key: app.kubernetes.io/component, operator: In, values: ["gateway", "image-mirror", "build-cache"]}
       ports:
         - {protocol: TCP, port: 8445}
     - from:

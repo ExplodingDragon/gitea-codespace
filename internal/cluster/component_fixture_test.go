@@ -37,18 +37,24 @@ func testGatewayComponent(name string, uid types.UID) *api.CodespaceComponent {
 	}
 }
 
-func testCacheComponent(name string, uid types.UID) *api.CodespaceComponent {
+func testBuildCacheComponent(name string, uid types.UID) *api.CodespaceComponent {
 	return &api.CodespaceComponent{
 		ObjectMeta: metav1.ObjectMeta{Name: name, UID: uid, Generation: 1},
 		Spec: api.CodespaceComponentSpec{
-			Role: "cache", DisplayName: "Build cache", Resources: testComponentResources(),
+			Role: "build-cache", DisplayName: "Build cache", Resources: testComponentResources(),
 			Cache: &api.CacheComponentSpec{
 				Enabled: true, MaxSize: "768MiB", MaxAge: "24h", GCInterval: "1h",
-				Storage:   api.CacheStorage{Driver: "filesystem", VolumeSize: "1Gi", MinFreeSpace: "128MiB"},
-				Upstreams: map[string]api.CacheUpstream{"docker.io": {Allow: []string{"library/*"}}},
+				Storage: api.CacheStorage{Driver: "filesystem", VolumeSize: "1Gi", MinFreeSpace: "128MiB"},
 			},
 		},
 	}
+}
+
+func testImageMirrorComponent(name string, uid types.UID) *api.CodespaceComponent {
+	component := testBuildCacheComponent(name, uid)
+	component.Spec.Role, component.Spec.DisplayName = "image-mirror", "Image mirror"
+	component.Spec.Cache.Upstreams = map[string]api.CacheUpstream{"docker.io": {Allow: []string{"library/*"}}}
+	return component
 }
 
 func testComponentCredential(component *api.CodespaceComponent, data map[string][]byte) *corev1.Secret {

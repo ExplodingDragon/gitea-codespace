@@ -122,13 +122,8 @@ func (c *registryCache) scanStorage(ctx context.Context) (*cacheStorageScan, err
 		return nil, err
 	}
 	scan := &cacheStorageScan{}
-	drivers := maps.Clone(c.mirrorDrivers)
-	if drivers == nil {
-		drivers = make(map[string]storagedriver.StorageDriver)
-	}
-	drivers[""] = c.driver
-	for _, name := range slices.Sorted(maps.Keys(drivers)) {
-		driver := maintenanceStorage{drivers[name]}
+	for _, name := range slices.Sorted(maps.Keys(c.drivers)) {
+		driver := maintenanceStorage{c.drivers[name]}
 		registry, err := storage.NewRegistry(ctx, driver, storage.EnableDelete)
 		if err != nil {
 			return nil, err
@@ -244,8 +239,7 @@ func (c *registryCache) scanStorage(ctx context.Context) (*cacheStorageScan, err
 		scan.needsCleanup = scan.needsCleanup || store.needsCleanup
 	}
 	slices.SortFunc(scan.repositories, func(a, b cacheRepositoryAge) int { return a.updated.Compare(b.updated) })
-	status := scan.usage()
-	pressure, err := c.storagePressure(status.CacheBytes + status.MirrorBytes)
+	pressure, err := c.updateStorageUsage(scan.stores)
 	if err != nil {
 		return nil, err
 	}
@@ -257,44 +251,44 @@ func (c *registryCache) scanStorage(ctx context.Context) (*cacheStorageScan, err
 			}
 		}
 	}
-	c.statusMu.Lock()
-	c.status.CacheBytes, c.status.MirrorBytes = status.CacheBytes, status.MirrorBytes
-	c.statusMu.Unlock()
 	return scan, nil
 }
 
-func (s *cacheStorageScan) usage() Status {
-	var status Status
-	for _, store := range s.stores {
-		if store.mirror {
-			status.MirrorBytes += store.bytes
-		} else {
-			status.CacheBytes = store.bytes
-		}
+func (c *registryCache) lowDiskSpace() (bool, error) {
+	if c.storageConfig.Driver != "filesystem" || c.minFreeBytes <= 0 {
+		return false, nil
 	}
-	return status
+	var disk unix.Statfs_t
+	if err := unix.Statfs(c.storageDir, &disk); err != nil {
+		return false, err
+	}
+	return disk.Bavail*uint64(disk.Bsize) < uint64(c.minFreeBytes), nil
 }
 
-func (c *registryCache) storagePressure(bytes int64) (bool, error) {
-	pressure := c.maxBytes > 0 && bytes > c.maxBytes
-	if c.storageConfig.Driver == "filesystem" && c.minFreeBytes > 0 {
-		var disk unix.Statfs_t
-		if err := unix.Statfs(c.storageDir, &disk); err != nil {
-			return false, err
-		}
-		pressure = pressure || disk.Bavail*uint64(disk.Bsize) < uint64(c.minFreeBytes)
+// Publish one total across the component's stores after a complete scan.
+func (c *registryCache) updateStorageUsage(stores []*cacheStoreScan) (bool, error) {
+	lowSpace, err := c.lowDiskSpace()
+	if err != nil {
+		return false, err
 	}
-	return pressure, nil
+	var bytes int64
+	for _, store := range stores {
+		bytes += store.bytes
+	}
+	c.statusMu.Lock()
+	c.status.CacheBytes = bytes
+	c.statusMu.Unlock()
+	return lowSpace || (c.maxBytes > 0 && bytes > c.maxBytes), nil
 }
 
 func (c *registryCache) prune(ctx context.Context) (err error) {
 	defer func() {
+		c.lastCleanup = time.Now().UTC()
 		c.statusMu.Lock()
 		defer c.statusMu.Unlock()
-		c.lastCleanup = time.Now().UTC()
 		c.status.CleanupResult = "completed"
 		if err != nil {
-			c.status.CleanupResult = "failed; inspect the manager log"
+			c.status.CleanupResult = "failed"
 		}
 	}()
 	c.maintenanceRequested.Store(true)
@@ -357,11 +351,7 @@ func (c *registryCache) prune(ctx context.Context) (err error) {
 				return err
 			}
 		}
-		status := scan.usage()
-		c.statusMu.Lock()
-		c.status.CacheBytes, c.status.MirrorBytes = status.CacheBytes, status.MirrorBytes
-		c.statusMu.Unlock()
-		pressure, err := c.storagePressure(status.CacheBytes + status.MirrorBytes)
+		pressure, err := c.updateStorageUsage(scan.stores)
 		if err != nil || !pressure {
 			return err
 		}

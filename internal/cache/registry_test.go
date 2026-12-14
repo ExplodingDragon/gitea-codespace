@@ -34,15 +34,9 @@ func testMirrorRepository(host, image string) string {
 	return "mirror/" + configpkg.CacheUpstreamID(host) + "/" + image
 }
 
-func testRegistryToken(t *testing.T, cache *registryCache, namespace string, policy configpkg.CachePolicy) string {
+func testRegistryToken(t *testing.T, cache *registryCache, namespace string) string {
 	t.Helper()
-	if cache.id == "" {
-		cache.id = "test"
-	}
-	if len(cache.tokenKey) == 0 {
-		cache.tokenKey = []byte(strings.Repeat("t", 32))
-	}
-	token, err := SignCredential(cache.tokenKey, cache.id, namespace, policy, time.Now().Add(time.Hour))
+	token, err := SignCredential(cache.tokenKey, cache.id, namespace, time.Now().Add(time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,7 +54,7 @@ func TestRegistryCacheProxyRefreshesTagsAndRejectsWrites(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 			return
 		}
-		if r.URL.Path != "/v2/team/image/manifests/latest" {
+		if r.URL.Path != "/v2/team/manifests/image/manifests/latest" {
 			http.NotFound(w, r)
 			return
 		}
@@ -78,8 +72,8 @@ func TestRegistryCacheProxyRefreshesTagsAndRejectsWrites(t *testing.T) {
 	defer func() { http.DefaultTransport = transport }()
 	host := strings.TrimPrefix(upstream.URL, "https://")
 	config := configpkg.CacheConfig{ID: "test", Name: "Test",
-		Enabled: true, Storage: configpkg.CacheStorageConfig{Driver: "filesystem", Path: t.TempDir()},
-		MaxAge: configpkg.Duration(time.Hour), Upstreams: map[string]configpkg.RuntimeCacheUpstreamConfig{host: {Allow: []string{"team/*"}}},
+		Enabled: true, Role: configpkg.RoleImageMirror, Storage: configpkg.CacheStorageConfig{Driver: "filesystem", Path: t.TempDir()},
+		MaxAge: configpkg.Duration(time.Hour), Upstreams: map[string]configpkg.RuntimeCacheUpstreamConfig{host: {Allow: []string{"team/manifests/*"}}},
 	}
 	cache, err := newRegistryCache(t.Context(), config, "test-secret", []byte(strings.Repeat("t", 32)))
 	if err != nil {
@@ -88,61 +82,52 @@ func TestRegistryCacheProxyRefreshesTagsAndRejectsWrites(t *testing.T) {
 	defer func() { require.NoError(t, cache.Close()) }()
 	ping := httptest.NewRecorder()
 	cache.handler.ServeHTTP(ping, httptest.NewRequest(http.MethodGet, "/v2/", nil))
-	if ping.Code != http.StatusUnauthorized || ping.Header().Get("WWW-Authenticate") != registryAuthenticationChallenge {
-		t.Fatalf("registry discovery did not advertise authentication: %d", ping.Code)
+	require.Equal(t, http.StatusUnauthorized, ping.Code)
+	require.Equal(t, registryAuthenticationChallenge, ping.Header().Get("WWW-Authenticate"))
+
+	do := func(method, target, namespace string) *httptest.ResponseRecorder {
+		t.Helper()
+		request := httptest.NewRequest(method, target, nil)
+		request.Header.Set("Accept", schema2.MediaTypeManifest)
+		request.SetBasicAuth(Username, testRegistryToken(t, cache, namespace))
+		response := httptest.NewRecorder()
+		cache.handler.ServeHTTP(response, request)
+		return response
 	}
-	unknown := httptest.NewRecorder()
-	cache.handler.ServeHTTP(unknown, httptest.NewRequest(http.MethodGet, "/", nil))
-	require.Equal(t, http.StatusUnauthorized, unknown.Code)
-	path := "/v2/" + testMirrorRepository(host, "team/image/manifests/latest")
+	ping = do(http.MethodGet, "/v2/", "")
+	require.Equal(t, http.StatusOK, ping.Code)
+	require.Equal(t, "registry/2.0", ping.Header().Get("Docker-Distribution-API-Version"))
+	for _, repository := range []string{
+		"cache/user/build",
+		testMirrorRepository("other.example.com", "team/manifests/image"),
+		testMirrorRepository(host, "other/image"),
+	} {
+		response := do(http.MethodGet, "/v2/"+repository+"/manifests/latest", "")
+		require.Equal(t, http.StatusUnauthorized, response.Code, repository)
+	}
+	path := "/v2/" + testMirrorRepository(host, "team/manifests/image/manifests/latest")
 	var previous string
 	for i := range 2 {
 		revision.Store(int32(i))
-		request := httptest.NewRequest(http.MethodGet, path, nil)
-		request.SetBasicAuth(Username, testRegistryToken(t, cache, "repository", configpkg.CachePolicy{Public: true, Build: true}))
-		response := httptest.NewRecorder()
-		cache.handler.ServeHTTP(response, request)
-		if response.Code != http.StatusOK {
-			t.Fatalf("proxy response: %d %s", response.Code, response.Body.String())
-		}
+		response := do(http.MethodGet, path, "")
+		require.Equal(t, http.StatusOK, response.Code, response.Body.String())
 		current := response.Header().Get("Docker-Content-Digest")
-		if current == "" || current == previous {
-			t.Fatalf("tag digest did not refresh: %q", current)
-		}
+		require.NotEmpty(t, current)
+		require.NotEqual(t, previous, current)
 		previous = current
 	}
-	request := httptest.NewRequest(http.MethodPut, path, strings.NewReader("untrusted image"))
-	request.SetBasicAuth(Username, testRegistryToken(t, cache, "repository", configpkg.CachePolicy{Public: true, Build: true}))
-	response := httptest.NewRecorder()
-	cache.handler.ServeHTTP(response, request)
-	if response.Code != http.StatusUnauthorized {
-		t.Fatalf("public cache write status: %d", response.Code)
-	}
-	request = httptest.NewRequest(http.MethodGet, path, nil)
-	request.SetBasicAuth(Username, testRegistryToken(t, cache, "repository", configpkg.CachePolicy{Build: true}))
-	response = httptest.NewRecorder()
-	cache.handler.ServeHTTP(response, request)
-	if response.Code != http.StatusUnauthorized {
-		t.Fatalf("disabled public cache policy: %d", response.Code)
-	}
+	require.Equal(t, http.StatusUnauthorized, do(http.MethodPut, path, "").Code)
+	require.Equal(t, http.StatusUnauthorized, do(http.MethodGet, path, "repository").Code)
+
 	cache.minFreeBytes = 1 << 62
-	request.SetBasicAuth(Username, testRegistryToken(t, cache, "repository", configpkg.CachePolicy{Public: true}))
-	response = httptest.NewRecorder()
-	cache.handler.ServeHTTP(response, request)
-	if response.Code != http.StatusServiceUnavailable {
-		t.Fatalf("cache low-space status: %d", response.Code)
-	}
-	request = httptest.NewRequest(http.MethodGet, strings.TrimSuffix(path, "latest")+previous, nil)
-	request.Header.Set("Accept", schema2.MediaTypeManifest)
-	request.SetBasicAuth(Username, testRegistryToken(t, cache, "repository", configpkg.CachePolicy{Public: true}))
-	response = httptest.NewRecorder()
-	cache.handler.ServeHTTP(response, request)
+	require.Equal(t, http.StatusServiceUnavailable, do(http.MethodGet, path, "").Code)
+	response := do(http.MethodGet, strings.TrimSuffix(path, "latest")+previous, "")
 	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
 	require.Equal(t, previous, response.Header().Get("Docker-Content-Digest"))
 }
 
 func TestRegistryCacheServesScopedBuildBlobs(t *testing.T) {
-	config := configpkg.CacheConfig{ID: "test", Name: "Test", Enabled: true, Listen: "127.0.0.1:0",
+	config := configpkg.CacheConfig{ID: "test", Name: "Test", Role: configpkg.RoleBuildCache, Enabled: true, Listen: "127.0.0.1:0",
 		Storage: configpkg.CacheStorageConfig{Driver: "filesystem", Path: t.TempDir()}}
 	cache, err := newRegistryCache(t.Context(), config, "test-secret", []byte(strings.Repeat("t", 32)))
 	if err != nil {
@@ -151,7 +136,7 @@ func TestRegistryCacheServesScopedBuildBlobs(t *testing.T) {
 	defer func() { require.NoError(t, cache.Close()) }()
 	server := httptest.NewServer(cache.handler)
 	defer server.Close()
-	token := testRegistryToken(t, cache, "repository", configpkg.CachePolicy{Build: true})
+	token := testRegistryToken(t, cache, "repository")
 	unauthenticated := httptest.NewRecorder()
 	cache.handler.ServeHTTP(unauthenticated, httptest.NewRequest(http.MethodPost, "/v2/cache/repository/build/blobs/uploads/", nil))
 	require.Equal(t, http.StatusUnauthorized, unauthenticated.Code)
@@ -207,7 +192,9 @@ func TestRegistryCacheServesScopedBuildBlobs(t *testing.T) {
 	require.NoError(t, response.Body.Close())
 	response = do(http.MethodGet, server.URL+"/v2/cache/repository/features/blobs/"+digestValue, "", http.StatusOK)
 	require.NoError(t, response.Body.Close())
-	for _, source := range []string{"cache/another/build", "cache/repository/build/../other", "cache/repository/../../other", "cache/repository/build:tag"} {
+	response = do(http.MethodGet, server.URL+"/v2/cache/another/build/blobs/"+digestValue, "", http.StatusUnauthorized)
+	require.NoError(t, response.Body.Close())
+	for _, source := range []string{"cache/another/build", "cache/repository-other/build", "cache/repository/build/../other", "cache/repository/../../other", "cache/repository/build:tag"} {
 		query := url.Values{"mount": {digestValue}, "from": {source}}
 		response = do(http.MethodPost, server.URL+"/v2/cache/repository/features/blobs/uploads/?"+query.Encode(), "", http.StatusUnauthorized)
 		require.NoError(t, response.Body.Close())
@@ -222,13 +209,11 @@ func TestRegistryCacheCleanupPreservesSharedLayers(t *testing.T) {
 			storageRoot := cache.storageDir
 			driver, err := filesystem.FromParameters(map[string]any{"rootdirectory": storageRoot})
 			require.NoError(t, err)
-			cache.driver = driver
+			host := ""
 			if mirror {
-				storageRoot = t.TempDir()
-				driver, err = filesystem.FromParameters(map[string]any{"rootdirectory": storageRoot})
-				require.NoError(t, err)
-				cache.mirrorDrivers = map[string]storagedriver.StorageDriver{"registry.example.com": driver}
+				host = "registry.example.com"
 			}
+			cache.drivers = map[string]storagedriver.StorageDriver{host: driver}
 			registry, err := storage.NewRegistry(ctx, driver, storage.EnableDelete)
 			require.NoError(t, err)
 			var shared, obsolete, child digest.Digest
@@ -287,11 +272,9 @@ func TestRegistryCacheCleanupPreservesSharedLayers(t *testing.T) {
 			scan, err := cache.scanStorage(ctx)
 			require.NoError(t, err)
 			require.True(t, scan.needsCleanup)
-			before := cache.status.CacheBytes + cache.status.MirrorBytes
+			before := cache.status.CacheBytes
 			require.Positive(t, before)
-			if mirror {
-				require.Equal(t, before, cache.status.MirrorBytes)
-			}
+			require.Equal(t, before, cache.status.CacheBytes)
 			require.NoError(t, cache.prune(ctx))
 			after, err := cacheBlobBytes(ctx, driver)
 			require.NoError(t, err)
@@ -322,21 +305,26 @@ func TestRegistryCacheCleanupPreservesSharedLayers(t *testing.T) {
 			}
 			scan, err = cache.scanStorage(ctx)
 			require.NoError(t, err)
-			require.True(t, scan.needsCleanup, "capacity includes mirrors")
+			require.True(t, scan.needsCleanup)
 			require.NoError(t, cache.prune(ctx))
-			require.Zero(t, cache.status.CacheBytes+cache.status.MirrorBytes)
+			require.Zero(t, cache.status.CacheBytes)
 			require.NoError(t, cache.prune(ctx))
 		})
 	}
 }
 
 func TestRegistryCacheScansAndCleansUnreferencedStorage(t *testing.T) {
-	cache := &registryCache{storageDir: t.TempDir()}
+	root := t.TempDir()
+	cache := &registryCache{
+		storageDir:    root,
+		storageConfig: configpkg.CacheStorageConfig{Driver: "filesystem"},
+		minFreeBytes:  1,
+	}
 	driver, err := filesystem.FromParameters(map[string]any{"rootdirectory": cache.storageDir})
 	if err != nil {
 		t.Fatal(err)
 	}
-	cache.driver = driver
+	cache.drivers = map[string]storagedriver.StorageDriver{"": driver}
 	scan, err := cache.scanStorage(t.Context())
 	require.NoError(t, err)
 	require.False(t, scan.needsCleanup)
@@ -351,15 +339,16 @@ func TestRegistryCacheScansAndCleansUnreferencedStorage(t *testing.T) {
 	require.NoError(t, driver.PutContent(t.Context(), blobPath, []byte("orphan")))
 	old := time.Now().Add(-2 * time.Hour)
 	require.NoError(t, os.Chtimes(filepath.Join(cache.storageDir, blobPath), old, old))
+	// The driver can enumerate blobs even if the free space check fails.
+	cache.storageDir = filepath.Join(root, "missing")
+	_, err = cache.scanStorage(t.Context())
+	require.Error(t, err)
+	require.Zero(t, cache.status.CacheBytes, "failed scans preserve the last complete snapshot")
+	cache.storageDir = root
 	scan, err = cache.scanStorage(t.Context())
 	require.NoError(t, err)
 	require.True(t, scan.needsCleanup)
 	require.EqualValues(t, len("orphan"), cache.status.CacheBytes)
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	_, err = cache.scanStorage(ctx)
-	require.Error(t, err)
-	require.EqualValues(t, len("orphan"), cache.status.CacheBytes, "failed scans preserve the last complete snapshot")
 	require.NoError(t, cache.prune(t.Context()))
 	require.Zero(t, cache.status.CacheBytes)
 	uploadRoot := "/docker/registry/v2/repositories/cache/unfinished/_uploads/11111111-1111-4111-8111-111111111111"
@@ -377,7 +366,7 @@ func TestRegistryCachePruneCanBeCanceledWhileRequestsAreActive(t *testing.T) {
 	cache := &registryCache{storageDir: t.TempDir()}
 	driver, err := filesystem.FromParameters(map[string]any{"rootdirectory": cache.storageDir})
 	require.NoError(t, err)
-	cache.driver = driver
+	cache.drivers = map[string]storagedriver.StorageDriver{"": driver}
 
 	cache.maintenance.RLock()
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
@@ -387,48 +376,4 @@ func TestRegistryCachePruneCanBeCanceledWhileRequestsAreActive(t *testing.T) {
 
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.False(t, cache.maintenanceRequested.Load())
-}
-
-func TestRegistryCacheRepositoryAuthorization(t *testing.T) {
-	t.Parallel()
-
-	cache := &registryCache{
-		secret: []byte("secret"),
-		upstreams: map[string]registryCacheUpstream{
-			configpkg.CacheUpstreamID("ghcr.io"): {host: "ghcr.io", allow: []string{"devcontainers/*", "team/*"}},
-		},
-	}
-	namespace := Namespace(cache.secret, "site-one", 3)
-	token := testRegistryToken(t, cache, namespace, configpkg.CachePolicy{Public: true, Build: true})
-
-	for _, tc := range []struct {
-		name       string
-		repository string
-		action     string
-		allowed    bool
-	}{
-		{name: "scoped build push", repository: "cache/" + namespace + "/build", action: "push", allowed: true},
-		{name: "other user", repository: "cache/" + Namespace(cache.secret, "site-one", 4) + "/build", action: "pull"},
-		{name: "other site", repository: "cache/" + Namespace(cache.secret, "site-two", 3) + "/build", action: "push"},
-		{name: "allowed mirror pull", repository: testMirrorRepository("ghcr.io", "devcontainers/features/go"), action: "pull", allowed: true},
-		{name: "tampered cache namespace", repository: "cache/" + namespace[:len(namespace)-1] + "x/build", action: "pull"},
-		{name: "unknown mirror host", repository: testMirrorRepository("docker.io", "library/ubuntu"), action: "pull"},
-		{name: "disallowed mirror path", repository: testMirrorRepository("ghcr.io", "other/image"), action: "pull"},
-		{name: "unsupported action", repository: "cache/" + namespace + "/build", action: "other"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			method := http.MethodGet
-			if tc.action == "push" {
-				method = http.MethodPut
-			}
-			request := httptest.NewRequest(method, "/v2/"+tc.repository+"/manifests/cache", nil)
-			request.SetBasicAuth(Username, token)
-			err := cache.authorize(request, tc.repository, tc.action)
-			if tc.allowed {
-				require.NoError(t, err)
-			} else {
-				require.Error(t, err)
-			}
-		})
-	}
 }

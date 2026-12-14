@@ -54,7 +54,7 @@ func TestCoordinationUpdates(t *testing.T) {
 			o.SetDeletionTimestamp(&now)
 		}, true},
 		{"cache configuration", &api.CodespaceComponent{}, func(o client.Object) {
-			o.(*api.CodespaceComponent).Spec = testCacheComponent("cache", "cache-uid").Spec
+			o.(*api.CodespaceComponent).Spec = testBuildCacheComponent("cache", "cache-uid").Spec
 		}, true},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {

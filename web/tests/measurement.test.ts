@@ -8,6 +8,7 @@ test('measurement values round-trip through the supported display units', () => 
   expect(formatMeasurement(2, 'Gi', 'memory')).toBe('2Gi');
   expect(measurementBaseValue('2Ti', 'storage')).toBe(2048);
   expect(measurementBaseValue('1.5GiB', 'bytes')).toBe(1536);
+  expect(measurementBaseValue('500ms', 'duration')).toBe(0.5);
   expect(parseMeasurement('720h', 'duration')).toEqual({amount: 30, unit: 'd', valid: true});
   expect(formatMeasurement(30, 'd', 'duration')).toBe('720h');
   expect(convertMeasurement(30, 'm', 'h', 'duration')).toBe(0.5);

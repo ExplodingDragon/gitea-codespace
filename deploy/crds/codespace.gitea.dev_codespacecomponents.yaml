@@ -44,10 +44,10 @@ spec:
                   enabled:
                     type: boolean
                   gcInterval:
-                    pattern: ^[0-9]+(ns|us|ms|s|m|h)$
+                    pattern: ^([0-9]+ms|[0-9]+(\.[0-9]+)?(s|m|h))$
                     type: string
                   maxAge:
-                    pattern: ^[0-9]+(ns|us|ms|s|m|h)$
+                    pattern: ^([0-9]+ms|[0-9]+(\.[0-9]+)?(s|m|h))$
                     type: string
                   maxSize:
                     type: string
@@ -84,6 +84,9 @@ spec:
                         - filesystem
                         - s3
                         type: string
+                        x-kubernetes-validations:
+                        - message: cache storage driver is immutable
+                          rule: self == oldSelf
                       minFreeSpace:
                         type: string
                       s3:
@@ -222,7 +225,7 @@ spec:
                   sessions:
                     properties:
                       idleTimeout:
-                        pattern: ^[0-9]+(ns|us|ms|s|m|h)$
+                        pattern: ^([0-9]+ms|[0-9]+(\.[0-9]+)?(s|m|h))$
                         type: string
                       maxPerCodespace:
                         format: int32
@@ -235,10 +238,10 @@ spec:
                         minimum: 1
                         type: integer
                       revalidateInterval:
-                        pattern: ^[0-9]+(ns|us|ms|s|m|h)$
+                        pattern: ^([0-9]+ms|[0-9]+(\.[0-9]+)?(s|m|h))$
                         type: string
                       ttl:
-                        pattern: ^[0-9]+(ns|us|ms|s|m|h)$
+                        pattern: ^([0-9]+ms|[0-9]+(\.[0-9]+)?(s|m|h))$
                         type: string
                     required:
                     - idleTimeout
@@ -252,7 +255,7 @@ spec:
                       auth:
                         properties:
                           failureWindow:
-                            pattern: ^[0-9]+(ns|us|ms|s|m|h)$
+                            pattern: ^([0-9]+ms|[0-9]+(\.[0-9]+)?(s|m|h))$
                             type: string
                           maxAttemptsPerCodespace:
                             format: int32
@@ -278,7 +281,7 @@ spec:
                         - maxAttemptsPerPublicKey
                         type: object
                       handshakeTimeout:
-                        pattern: ^[0-9]+(ns|us|ms|s|m|h)$
+                        pattern: ^([0-9]+ms|[0-9]+(\.[0-9]+)?(s|m|h))$
                         type: string
                       maxChannelsPerConnection:
                         format: int32
@@ -379,7 +382,8 @@ spec:
               role:
                 enum:
                 - gateway
-                - cache
+                - image-mirror
+                - build-cache
                 type: string
                 x-kubernetes-validations:
                 - message: component role is immutable
@@ -463,6 +467,9 @@ spec:
         - message: component role must select exactly one configuration
           rule: 'self.spec.role == ''gateway'' ? has(self.spec.gateway) && !has(self.spec.cache)
             : has(self.spec.cache) && !has(self.spec.gateway)'
+        - message: only image mirrors require upstream registries
+          rule: (self.spec.role == 'image-mirror') == (has(self.spec.cache) && has(self.spec.cache.upstreams)
+            && size(self.spec.cache.upstreams) > 0)
     served: true
     storage: true
     subresources:

@@ -19,6 +19,7 @@ import (
 	codespacev1 "gitea.dev/codespace-proto-go/codespace/v1"
 	api "gitea.dev/codespace/internal/cluster/api/v1alpha1"
 	componentpkg "gitea.dev/codespace/internal/component"
+	configpkg "gitea.dev/codespace/internal/config"
 	identitypkg "gitea.dev/codespace/internal/identity"
 	agentv1 "gitea.dev/codespace/internal/rpc/agent/v1"
 	componentv1 "gitea.dev/codespace/internal/rpc/component/v1"
@@ -68,7 +69,7 @@ func componentIdentityHandler(next http.Handler) http.Handler {
 }
 
 // ComponentServer projects Kubernetes state and Gitea authorization to
-// authenticated Gateway and Cache identities. It never exposes Gitea credentials.
+// authenticated component identities. It never exposes Gitea credentials.
 type ComponentServer struct {
 	componentv1connect.UnimplementedComponentServiceHandler
 	Client              client.Client
@@ -88,10 +89,10 @@ func (s *ComponentServer) Handler() (string, http.Handler) {
 	return "/" + componentv1connect.ComponentServiceName + "/", mux
 }
 
-func componentIdentityFromContext(ctx context.Context, role string) (componentIdentity, error) {
+func componentIdentityFromContext(ctx context.Context, roles ...string) (componentIdentity, error) {
 	identity, ok := ctx.Value(componentIdentityContextKey{}).(componentIdentity)
-	if !ok || identity.Role != role || identity.UID == "" {
-		return componentIdentity{}, connect.Errorf(connect.CodePermissionDenied, "component identity is not authorized for %s", role)
+	if !ok || !slices.Contains(roles, identity.Role) || identity.UID == "" {
+		return componentIdentity{}, connect.Errorf(connect.CodePermissionDenied, "component identity is not authorized for %s", strings.Join(roles, " or "))
 	}
 	return identity, nil
 }
@@ -262,7 +263,7 @@ func receiveControlRequests[T any](ctx context.Context, receive func() (*T, erro
 }
 
 func (s *ComponentServer) GatewayControl(ctx context.Context, stream componentv1connect.ComponentServiceGatewayControlServerStream) error {
-	identity, err := componentIdentityFromContext(ctx, "gateway")
+	identity, err := componentIdentityFromContext(ctx, configpkg.RoleGateway)
 	if err != nil {
 		return err
 	}
@@ -444,7 +445,7 @@ func gatewayDenied(category string) *componentv1.AuthorizeGatewayResponse {
 }
 
 func (s *ComponentServer) AuthorizeGateway(ctx context.Context, request *componentv1.AuthorizeGatewayRequest) (*componentv1.AuthorizeGatewayResponse, error) {
-	identity, err := componentIdentityFromContext(ctx, "gateway")
+	identity, err := componentIdentityFromContext(ctx, configpkg.RoleGateway)
 	if err != nil {
 		return nil, err
 	}
@@ -551,7 +552,7 @@ func (s *ComponentServer) AuthorizeGateway(ctx context.Context, request *compone
 }
 
 func (s *ComponentServer) IssueAgentAccess(ctx context.Context, request *componentv1.IssueAgentAccessRequest) (*componentv1.IssueAgentAccessResponse, error) {
-	identity, err := componentIdentityFromContext(ctx, "gateway")
+	identity, err := componentIdentityFromContext(ctx, configpkg.RoleGateway)
 	if err != nil {
 		return nil, err
 	}

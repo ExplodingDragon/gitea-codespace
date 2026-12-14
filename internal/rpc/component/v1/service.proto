@@ -6,7 +6,7 @@ import "agent/v1/service.proto";
 
 option go_package = "gitea.dev/codespace/internal/rpc/component/v1;componentv1";
 
-// ComponentService is the typed control API used by Gateway and Cache.
+// ComponentService is the control API for gateways, image mirrors and build caches.
 service ComponentService {
   // GatewayControl publishes Gateway activity and streams its current configuration and routes.
   rpc GatewayControl(stream GatewayControlRequest) returns (stream GatewayControlResponse);
@@ -194,6 +194,7 @@ message CacheConfiguration {
   int64 max_age_milliseconds = 8;
   int64 gc_interval_milliseconds = 9;
   map<string, CacheUpstreamConfiguration> upstreams = 10;
+  string role = 11;
 }
 
 message CacheStorageConfiguration {
@@ -217,7 +218,6 @@ message CacheUpstreamConfiguration {
 
 message CacheStatus {
   int64 cache_bytes = 2;
-  int64 mirror_bytes = 3;
   string cleanup_result = 6;
 }
 

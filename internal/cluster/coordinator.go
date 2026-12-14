@@ -16,6 +16,7 @@ import (
 	codespacev1 "gitea.dev/codespace-proto-go/codespace/v1"
 	"gitea.dev/codespace-proto-go/codespace/v1/codespacev1connect"
 	api "gitea.dev/codespace/internal/cluster/api/v1alpha1"
+	configpkg "gitea.dev/codespace/internal/config"
 	"gitea.dev/codespace/internal/controlplane"
 	"golang.org/x/crypto/ssh"
 	corev1 "k8s.io/api/core/v1"
@@ -339,7 +340,7 @@ func (c *SiteCoordinator) declaration(ctx context.Context, site *api.GiteaSite) 
 	if err := c.Client.Get(ctx, types.NamespacedName{Name: site.Spec.Gateway.Name}, &gateway); err != nil {
 		return nil, nil, err
 	}
-	if gateway.UID != site.Spec.Gateway.UID || gateway.Spec.Role != "gateway" || !gateway.DeletionTimestamp.IsZero() {
+	if gateway.UID != site.Spec.Gateway.UID || gateway.Spec.Role != configpkg.RoleGateway || !gateway.DeletionTimestamp.IsZero() {
 		return nil, nil, fmt.Errorf("gateway identity changed")
 	}
 	gatewayConfig, err := gatewayComponentConfig(&gateway)

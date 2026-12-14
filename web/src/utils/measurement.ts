@@ -61,7 +61,7 @@ export function parseMeasurement(value: string | undefined, kind: MeasurementKin
       match = /^(\d+(?:\.\d+)?)(MiB|GiB|TiB)$/.exec(value);
       break;
     case 'duration':
-      match = /^(\d+(?:\.\d+)?)(s|m|h)$/.exec(value);
+      match = /^(\d+(?:\.\d+)?)(ms|s|m|h)$/.exec(value);
       break;
   }
   if (!match) return {...fallback, valid: false};
@@ -69,6 +69,7 @@ export function parseMeasurement(value: string | undefined, kind: MeasurementKin
   const amount = Number(match[1]);
   if (!Number.isFinite(amount)) return {...fallback, valid: false};
   let unit = match[2] || (kind === 'cpu' ? 'cpu' : 'count');
+  if (kind === 'duration' && unit === 'ms') return {amount: amount / 1000, unit: 's', valid: true};
   if (kind === 'duration' && unit === 'h' && amount > 0 && amount % 24 === 0) {
     unit = 'd';
     return {amount: amount / 24, unit, valid: true};
@@ -81,7 +82,7 @@ export function formatMeasurement(amount: number | null, unit: string, kind: Mea
   const normalized = Number(amount.toFixed(6));
   if (kind === 'count') return String(Math.trunc(normalized));
   if (kind === 'cpu') return unit === 'm' ? `${normalized}m` : String(normalized);
-  if (kind === 'duration') return unit === 'd' ? `${normalized * 24}h` : `${normalized}${unit}`;
+  if (kind === 'duration') return unit === 'd' ? `${Number((normalized * 24).toFixed(6))}h` : `${normalized}${unit}`;
   return `${normalized}${unit}`;
 }
 

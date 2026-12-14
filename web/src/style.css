@@ -123,8 +123,10 @@ h2 {
   flex: 1;
   min-width: 0;
 }
-.web-ide-image-field {
+.web-ide-image-field,
+.upstream-repositories {
   display: grid;
+  align-items: start;
   grid-template-columns: minmax(0, 1fr) auto;
   gap: 8px;
   width: 100%;
@@ -282,15 +284,9 @@ th {
   min-width: 72px;
   justify-content: center;
 }
+.cache-enabled,
 .upstream-row {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 34px;
-  align-items: end;
-  gap: 12px;
-  margin-bottom: 12px;
-}
-.upstream-row > .n-form-item {
-  margin-bottom: 0;
+  margin-bottom: 16px;
 }
 .add-row {
   margin: 12px 0 20px;
@@ -342,11 +338,8 @@ th {
   .page-heading {
     flex-wrap: wrap;
   }
-  .upstream-row {
-    grid-template-columns: minmax(0, 1fr);
-    align-items: stretch;
-  }
-  .upstream-row > button {
-    justify-self: end;
+  .upstream-row + .upstream-row {
+    padding-top: 16px;
+    border-top: 1px solid #d8dee4;
   }
 }

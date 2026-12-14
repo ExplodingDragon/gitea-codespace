@@ -196,7 +196,8 @@ export type Site = {
   cleanupConcurrency: number;
   templates: ResourceReference[];
   gateway: ResourceReference;
-  caches: ResourceReference[];
+  imageMirrors: ResourceReference[];
+  buildCaches: ResourceReference[];
   quota: Record<string, string>;
   network: SiteNetwork;
 };
@@ -216,7 +217,7 @@ export type SiteNetwork = {
 };
 
 export type Component = {
-  role: 'gateway' | 'cache';
+  role: 'gateway' | 'image-mirror' | 'build-cache';
   displayName: string;
   resources: {requests: Record<string, string>; limits: Record<string, string>};
   gateway?: {
@@ -274,7 +275,7 @@ export type Component = {
     maxSize?: string;
     maxAge: string;
     gcInterval: string;
-    upstreams: Record<string, {allow: string[]}>;
+    upstreams?: Record<string, {allow: string[]}>;
     proxy?: OutboundProxy;
   };
 };
@@ -290,8 +291,8 @@ export type ComponentStatus = {
   sshLoadBalancerAddresses?: string[];
   lastHeartbeat?: string;
   cacheBytes?: number;
-  mirrorBytes?: number;
-  cleanupResult?: string;
+  maintenance?: boolean;
+  cleanupResult?: 'completed' | 'failed';
   storageClassName?: string;
   storageClassLocked?: boolean;
 };

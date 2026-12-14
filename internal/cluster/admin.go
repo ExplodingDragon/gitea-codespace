@@ -13,6 +13,7 @@ import (
 	"uuid"
 
 	api "gitea.dev/codespace/internal/cluster/api/v1alpha1"
+	configpkg "gitea.dev/codespace/internal/config"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -236,11 +237,7 @@ func (s *AdminServer) handleResourceWrite(w http.ResponseWriter, r *http.Request
 		// Component status is a projection of Deployment and Lease state. The
 		// controller has not observed this generation yet, so the write response
 		// reports its initial state without adding fallible reads after the write.
-		desired := int32(1)
-		if current.Spec.Gateway != nil {
-			desired = current.Spec.Gateway.Replicas
-		}
-		resource = newAdminResource(current, current.Spec, adminComponentStatus{DesiredReplicas: desired})
+		resource = newAdminResource(current, current.Spec, adminComponentStatus{DesiredReplicas: componentReplicas(&current.Spec)})
 	}
 	writeAdminJSON(w, http.StatusOK, resource)
 }
@@ -332,7 +329,7 @@ func (s *AdminServer) validateResourceDeletion(ctx context.Context, object clien
 		}
 	case *api.CodespaceComponent:
 		role := current.Spec.Role
-		if role != "gateway" && role != "cache" {
+		if role != configpkg.RoleGateway && !configpkg.IsCacheRole(role) {
 			return fmt.Errorf("resource is not a managed component")
 		}
 		var sites api.GiteaSiteList
@@ -340,29 +337,27 @@ func (s *AdminServer) validateResourceDeletion(ctx context.Context, object clien
 			return fmt.Errorf("could not verify site references")
 		}
 		for _, site := range sites.Items {
-			if role == "gateway" && site.Spec.Gateway.UID == current.UID {
-				return fmt.Errorf("gateway is selected by site %s", site.Name)
-			}
-			for _, reference := range site.Spec.Caches {
-				if role == "cache" && reference.UID == current.UID {
-					return fmt.Errorf("cache is selected by site %s", site.Name)
+			for _, reference := range siteComponentReferences(&site.Spec, role) {
+				if reference.UID == current.UID {
+					return fmt.Errorf("%s is selected by site %s", role, site.Name)
 				}
 			}
 		}
-		if role == "cache" {
+		if configpkg.IsCacheRole(role) {
+			componentKind := strings.ReplaceAll(role, "-", " ")
 			if current.Spec.Cache == nil {
-				return fmt.Errorf("could not verify the cache configuration")
+				return fmt.Errorf("could not verify the %s configuration", componentKind)
 			}
 			if current.Spec.Cache.Enabled {
-				return fmt.Errorf("disable the cache before deleting it")
+				return fmt.Errorf("disable the %s before deleting it", componentKind)
 			}
 			var lease coordinationv1.Lease
 			err := s.Client.Get(ctx, types.NamespacedName{Namespace: s.Namespace, Name: cacheOwnerLeaseName(current.Name)}, &lease)
 			if err != nil && !apierrors.IsNotFound(err) {
-				return fmt.Errorf("could not verify the cache writer lease")
+				return fmt.Errorf("could not verify the %s writer lease", componentKind)
 			}
 			if err == nil && time.Now().Before(cacheLeaseDeadline(&lease)) {
-				return fmt.Errorf("disable the cache and wait for its active writer lease to expire before deleting it")
+				return fmt.Errorf("disable the %s and wait for its active writer lease to expire before deleting it", componentKind)
 			}
 		}
 	}

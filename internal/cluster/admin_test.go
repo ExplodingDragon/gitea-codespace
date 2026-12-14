@@ -145,7 +145,7 @@ func TestAdminClusterOptionsAndTemplateDependencies(t *testing.T) {
 	}
 	require.ErrorContains(t, validateEnvironmentDependencies(t.Context(), c, template.Spec.Runtime), "requests together")
 
-	cache := testCacheComponent("cache", "")
+	cache := testBuildCacheComponent("cache", "")
 	emptyServer := &AdminServer{Client: fake.NewClientBuilder().WithScheme(testScheme(t)).Build(), Namespace: "codespace-system"}
 	require.ErrorContains(t, emptyServer.saveComponent(t.Context(), cache, adminComponentWrite{Spec: cache.Spec}, true), "requires an available StorageClass")
 	cache.Spec.Cache.Storage.StorageClassName = "missing"
@@ -170,7 +170,9 @@ func TestAdminSiteRegistrationAndConcurrentEdit(t *testing.T) {
 
 	template := &api.EnvironmentTemplate{ObjectMeta: metav1.ObjectMeta{Name: "standard", UID: "template-uid"}, Spec: api.EnvironmentTemplateSpec{Runtime: testEnvironment()}}
 	gateway := testGatewayComponent("gateway", "gateway-uid")
-	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(template, gateway).WithInterceptorFuncs(interceptor.Funcs{Create: func(ctx context.Context, c client.WithWatch, object client.Object, opts ...client.CreateOption) error {
+	mirror := testImageMirrorComponent("mirror", "mirror-uid")
+	build := testBuildCacheComponent("build", "build-uid")
+	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(template, gateway, mirror, build).WithInterceptorFuncs(interceptor.Funcs{Create: func(ctx context.Context, c client.WithWatch, object client.Object, opts ...client.CreateOption) error {
 		object.SetUID(types.UID(uuid.NewV4().String()))
 		object.SetCreationTimestamp(metav1.Now())
 		return c.Create(ctx, object, opts...)
@@ -180,12 +182,9 @@ func TestAdminSiteRegistrationAndConcurrentEdit(t *testing.T) {
 	site.Spec.URL = gitea.URL
 	site.Spec.CABundle = string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: gitea.Certificate().Raw}))
 	site.ResourceVersion, site.Spec.Credential = "", api.ResourceReference{}
-	spec := adminSiteSpec{
-		DisplayName: site.Spec.DisplayName, URL: site.Spec.URL, CABundle: site.Spec.CABundle, Enabled: site.Spec.Enabled, AcceptCreates: site.Spec.AcceptCreates,
-		StartupConcurrency: site.Spec.StartupConcurrency, CleanupConcurrency: site.Spec.CleanupConcurrency,
-		Templates: site.Spec.Templates, Gateway: site.Spec.Gateway, Caches: site.Spec.Caches, Quota: site.Spec.Quota,
-		Network: site.Spec.Network,
-	}
+	site.Spec.ImageMirrors = []api.ResourceReference{{Name: mirror.Name, UID: mirror.UID}}
+	site.Spec.BuildCaches = []api.ResourceReference{{Name: build.Name, UID: build.UID}}
+	spec := newAdminSiteSpec(site.Spec)
 	input := adminSiteWrite{adminWriteIdentity: adminWriteIdentity{Name: site.Name}, Spec: spec, RegistrationToken: strings.Repeat("t", 40)}
 	invalid := site.DeepCopy()
 	invalid.Name = "invalid"
@@ -193,6 +192,9 @@ func TestAdminSiteRegistrationAndConcurrentEdit(t *testing.T) {
 	invalidInput.Name = invalid.Name
 	invalidInput.Spec.Templates = []api.ResourceReference{{Name: "missing", UID: "missing-uid"}}
 	require.Error(t, server.saveSite(ctx, invalid, invalidInput, true))
+	invalidInput.Spec = spec
+	invalidInput.Spec.ImageMirrors, invalidInput.Spec.BuildCaches = nil, spec.ImageMirrors
+	require.ErrorContains(t, server.saveSite(ctx, invalid, invalidInput, true), "wrong role")
 	require.Zero(t, registration.calls)
 	require.NoError(t, server.saveSite(ctx, site, input, true))
 	require.Equal(t, 1, registration.calls)
@@ -258,7 +260,9 @@ func TestAdminSiteRegistrationAndConcurrentEdit(t *testing.T) {
 	require.NoError(t, server.pruneCredentials(ctx))
 	require.True(t, apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(&old), &old)))
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(&credential), &credential))
-	require.ErrorContains(t, server.validateResourceDeletion(ctx, template), "selected by site")
+	for _, resource := range []client.Object{template, gateway, mirror, build} {
+		require.ErrorContains(t, server.validateResourceDeletion(ctx, resource), "selected by site")
+	}
 }
 
 func TestAdminRuntimeProjection(t *testing.T) {
@@ -394,9 +398,9 @@ func TestAdminComponentCredentialsFollowCommittedReferences(t *testing.T) {
 	gateway := &api.CodespaceComponent{ObjectMeta: metav1.ObjectMeta{Name: "gateway"}}
 	require.NoError(t, server.saveComponent(ctx, gateway, adminComponentWrite{adminWriteIdentity: adminWriteIdentity{Name: gateway.Name}, Spec: gatewaySpec}, true))
 	gatewaySecret := testComponentCredential(gateway, nil)
-	generated, err := newGatewayHostKeySecret(gatewaySecret.Name, namespace)
+	hostKey, err := generateGatewayHostKey()
 	require.NoError(t, err)
-	gatewaySecret.Data = generated.Data
+	gatewaySecret.Data = map[string][]byte{"hostKey": hostKey}
 	gatewaySecret.Data[gatewaySessionKey] = []byte("0123456789abcdef0123456789abcdef")
 	require.NoError(t, c.Create(ctx, gatewaySecret))
 	originalHostKey := append([]byte(nil), gatewaySecret.Data["hostKey"]...)
@@ -411,7 +415,7 @@ func TestAdminComponentCredentialsFollowCommittedReferences(t *testing.T) {
 	require.NotEqual(t, originalHostKey, gatewaySecret.Data["hostKey"])
 	require.Equal(t, originalSessionKey, gatewaySecret.Data[gatewaySessionKey])
 
-	cacheSpec := testCacheComponent("cache", "").Spec
+	cacheSpec := testBuildCacheComponent("cache", "").Spec
 	cacheSpec.Cache.Storage = api.CacheStorage{Driver: "s3", S3: api.CacheS3Storage{Endpoint: "https://s3.example.com", Region: "test", Bucket: "codespace"}}
 	cache := &api.CodespaceComponent{ObjectMeta: metav1.ObjectMeta{Name: "cache"}}
 	require.NoError(t, server.saveComponent(ctx, cache, adminComponentWrite{adminWriteIdentity: adminWriteIdentity{Name: cache.Name}, Spec: cacheSpec, S3AccessKey: "initial-access", S3SecretKey: "initial-secret"}, true))
@@ -425,7 +429,7 @@ func TestAdminComponentCredentialsFollowCommittedReferences(t *testing.T) {
 		require.NoError(t, c.Create(ctx, deployment))
 	}
 	now := metav1.NowMicro()
-	cacheLease := &coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Name: "cache-owner-" + cache.Name, Namespace: namespace, Labels: map[string]string{ComponentUIDLabel: string(cache.UID)}, Annotations: map[string]string{"codespace.gitea.dev/cache-bytes": "1024", "codespace.gitea.dev/mirror-bytes": "2048", "codespace.gitea.dev/cleanup-result": "complete"}, OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(cache, api.GroupVersion.WithKind("CodespaceComponent"))}}, Spec: coordinationv1.LeaseSpec{HolderIdentity: ptr.To(cacheOwnerHolder(string(cache.UID), "session", max(cache.Generation, 1))), RenewTime: &now, LeaseDurationSeconds: ptr.To(int32(cacheOwnerTTL / time.Second))}}
+	cacheLease := &coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Name: "cache-owner-" + cache.Name, Namespace: namespace, Labels: map[string]string{ComponentUIDLabel: string(cache.UID)}, Annotations: map[string]string{"codespace.gitea.dev/cache-bytes": "1024", "codespace.gitea.dev/cleanup-result": "complete"}, OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(cache, api.GroupVersion.WithKind("CodespaceComponent"))}}, Spec: coordinationv1.LeaseSpec{HolderIdentity: ptr.To(cacheOwnerHolder(string(cache.UID), "session", max(cache.Generation, 1))), RenewTime: &now, LeaseDurationSeconds: ptr.To(int32(cacheOwnerTTL / time.Second))}}
 	require.NoError(t, c.Create(ctx, cacheLease))
 	pending, err := server.componentStatus(ctx, cache)
 	require.NoError(t, err)
@@ -444,9 +448,10 @@ func TestAdminComponentCredentialsFollowCommittedReferences(t *testing.T) {
 		require.True(t, status.Available)
 		if item.Name == cache.Name {
 			require.EqualValues(t, 1024, status.CacheBytes)
-			require.EqualValues(t, 2048, status.MirrorBytes)
 			require.Equal(t, "complete", status.CleanupResult)
 			require.NotNil(t, status.LastHeartbeat)
+		} else {
+			require.Equal(t, gatewaySpec.Gateway.Replicas, status.DesiredReplicas)
 		}
 	}
 	encoded, err := json.Marshal(items)
@@ -455,7 +460,7 @@ func TestAdminComponentCredentialsFollowCommittedReferences(t *testing.T) {
 	require.NotContains(t, string(encoded), "initial-secret")
 	require.NotContains(t, string(encoded), string(originalHostKey))
 	require.NotContains(t, string(encoded), "PRIVATE KEY")
-	require.ErrorContains(t, server.validateResourceDeletion(ctx, cache), "disable the cache")
+	require.ErrorContains(t, server.validateResourceDeletion(ctx, cache), "disable the build cache")
 	disabled := cache.DeepCopy()
 	disabled.Spec.Cache.Enabled = false
 	require.ErrorContains(t, server.validateResourceDeletion(ctx, disabled), "active writer lease")

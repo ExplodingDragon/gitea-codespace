@@ -31,7 +31,7 @@ func TestCacheS3E2E(t *testing.T) {
 	for _, name := range []string{"CODESPACE_E2E_S3_REGION", "CODESPACE_E2E_S3_ENDPOINT", "CODESPACE_E2E_S3_ACCESS_KEY", "CODESPACE_E2E_S3_SECRET_KEY"} {
 		require.NotEmpty(t, os.Getenv(name), "%s must be set by the E2E runner", name)
 	}
-	config := configpkg.CacheConfig{ID: "s3-test", Name: "S3 test", Enabled: true, Storage: configpkg.CacheStorageConfig{Driver: "s3", S3: configpkg.CacheS3Config{
+	config := configpkg.CacheConfig{ID: "s3-test", Name: "S3 test", Role: configpkg.RoleBuildCache, Enabled: true, Storage: configpkg.CacheStorageConfig{Driver: "s3", S3: configpkg.CacheS3Config{
 		Bucket: bucket, Region: os.Getenv("CODESPACE_E2E_S3_REGION"), Endpoint: os.Getenv("CODESPACE_E2E_S3_ENDPOINT"),
 		AccessKey: os.Getenv("CODESPACE_E2E_S3_ACCESS_KEY"), SecretKey: os.Getenv("CODESPACE_E2E_S3_SECRET_KEY"),
 		ForcePathStyle: true, Prefix: "codespace-test-" + strings.ToLower(rand.Text()),
@@ -43,13 +43,13 @@ func TestCacheS3E2E(t *testing.T) {
 	defer func() { require.NoError(t, cache.Close()) }()
 	// This driver is rooted in a random test-only prefix, never the bucket root.
 	defer func() {
-		if err := cache.driver.Delete(t.Context(), "/docker"); err != nil {
+		if err := cache.drivers[""].Delete(t.Context(), "/docker"); err != nil {
 			t.Error(err)
 		}
 	}()
 	server := httptest.NewServer(cache.handler)
 	defer server.Close()
-	token := testRegistryToken(t, cache, "repo", configpkg.CachePolicy{Build: true})
+	token := testRegistryToken(t, cache, "repo")
 	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	do := func(method, target, body string, want int) *http.Response {
 		t.Helper()
@@ -84,7 +84,7 @@ func TestCacheS3E2E(t *testing.T) {
 	if err != nil || string(data) != content {
 		t.Fatalf("S3 cached content: %q, %v", data, err)
 	}
-	bytes, err := cacheBlobBytes(t.Context(), cache.driver)
+	bytes, err := cacheBlobBytes(t.Context(), cache.drivers[""])
 	if err != nil || bytes < int64(len(content)) {
 		t.Fatalf("S3 usage: %d, %v", bytes, err)
 	}
@@ -101,7 +101,7 @@ func TestCacheS3E2E(t *testing.T) {
 	if err := cache.prune(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	bytes, err = cacheBlobBytes(t.Context(), cache.driver)
+	bytes, err = cacheBlobBytes(t.Context(), cache.drivers[""])
 	if err != nil || bytes != 0 {
 		t.Fatalf("S3 expired cache cleanup: %d, %v", bytes, err)
 	}

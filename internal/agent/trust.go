@@ -159,7 +159,10 @@ func dockerRegistryHosts(cache *agentv1.RuntimeCache, giteaURL string) (map[stri
 	if cache == nil {
 		return registries, nil
 	}
-	values := []string{cache.BuildRegistry}
+	values := make([]string, 0, len(cache.Mirrors)+1)
+	if cache.BuildRegistry != "" {
+		values = append(values, cache.BuildRegistry)
+	}
 	for _, mirror := range cache.Mirrors {
 		values = append(values, mirror)
 	}

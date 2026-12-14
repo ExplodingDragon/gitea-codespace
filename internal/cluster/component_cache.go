@@ -39,7 +39,6 @@ const (
 	cacheOwnerTTL                = 30 * time.Second
 	cacheGCTTL                   = 10 * time.Minute
 	cacheBytesAnnotation         = "codespace.gitea.dev/cache-bytes"
-	cacheMirrorBytesAnnotation   = "codespace.gitea.dev/mirror-bytes"
 	cacheCleanupResultAnnotation = "codespace.gitea.dev/cleanup-result"
 	cacheOwnerSequenceAnnotation = "codespace.gitea.dev/cache-owner-sequence"
 )
@@ -54,45 +53,82 @@ type cacheMaterial struct {
 	secret    *corev1.Secret
 }
 
-func (s *ComponentServer) runtimeCache(ctx context.Context, cs *api.Codespace, operation *codespacev1.OperationPayload) (*agentv1.RuntimeCache, error) {
-	create := operation.GetCreate()
-	if create == nil || create.Repository == nil || create.GitIdentity == nil {
-		return nil, nil
-	}
-	var site api.GiteaSite
-	if err := s.Client.Get(ctx, types.NamespacedName{Name: cs.Spec.Site.Name}, &site); err != nil {
-		return nil, err
-	}
-	if site.UID != cs.Spec.Site.UID || !site.Spec.Enabled {
+func (s *ComponentServer) runtimeCache(ctx context.Context, site *api.GiteaSite, cs *api.Codespace, create *codespacev1.CreateOperationPayload) (*agentv1.RuntimeCache, error) {
+	if !site.Spec.Enabled || !site.DeletionTimestamp.IsZero() || site.UID != cs.Spec.Site.UID {
 		return nil, fmt.Errorf("site identity is no longer current")
 	}
-	for _, reference := range site.Spec.Caches {
+	repositoryID, userID := create.GetRepository().GetRepositoryId(), create.GetGitIdentity().GetUserId()
+	useBuildCache := cs.Spec.Runtime.DevContainer.BuildCache && repositoryID > 0 && userID > 0
+	result := &agentv1.RuntimeCache{Credentials: make(map[string]*agentv1.RegistryCredential, 2)}
+	expires := time.Now().Add(cacheCredentialTTL).Truncate(time.Second)
+	for _, role := range []string{configpkg.RoleImageMirror, configpkg.RoleBuildCache} {
+		if role == configpkg.RoleBuildCache && !useBuildCache {
+			continue
+		}
+		material := s.selectCache(ctx, role, siteComponentReferences(&site.Spec, role), expires)
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		material, err := s.cacheByReference(ctx, reference)
-		if err != nil || !material.config.Enabled {
-			log.FromContext(ctx).V(1).Info("Skip unavailable cache configuration", "cache", reference.Name, "error", err)
+		if material == nil {
 			continue
 		}
-		policy := configpkg.CachePolicy{Public: len(material.config.Upstreams) > 0, Build: cs.Spec.Runtime.DevContainer.BuildCache}
-		if !policy.Public && !policy.Build {
-			continue
+		namespace := ""
+		if role == configpkg.RoleBuildCache {
+			namespace = cachepkg.Namespace(material.secret.Data["registryKey"], string(site.UID), userID)
 		}
-		available, err := s.cacheAvailable(ctx, material)
-		if err != nil || !available {
-			log.FromContext(ctx).V(1).Info("Skip cache without an active service", "cache", reference.Name, "error", err)
-			continue
-		}
-		namespace := cachepkg.Namespace(material.secret.Data["registryKey"], string(site.UID), create.GitIdentity.UserId)
-		expires := time.Now().Add(cacheCredentialTTL).Truncate(time.Second)
-		token, err := cachepkg.SignCredential(material.secret.Data["tokenKey"], material.component.Name, namespace, policy, expires)
+		address := fmt.Sprintf("%s.%s.svc", material.component.Name, s.ManagementNamespace)
+		token, err := cachepkg.SignCredential(material.secret.Data["tokenKey"], material.component.Name, namespace, expires)
 		if err != nil {
 			return nil, err
 		}
-		// Register the entire credential lifetime before the client can use it.
-		// GC and issuance update the same Lease, including on Manager restart.
-		err = s.updateCacheLease(ctx, material.component, cacheGCLeaseName(material.component.Name), func(lease *coordinationv1.Lease) error {
+		result.Credentials[address] = &agentv1.RegistryCredential{Username: cachepkg.Username, Password: token}
+		if role == configpkg.RoleImageMirror {
+			result.Mirrors = make(map[string]string, len(material.config.Upstreams))
+			for upstream := range material.config.Upstreams {
+				result.Mirrors[upstream] = "https://" + address + "/mirror/" + configpkg.CacheUpstreamID(upstream)
+			}
+		} else {
+			result.BuildRegistry = "https://" + address + "/cache/" + namespace
+			// BuildKit replaces a reference on export. Separate repository configurations
+			// within the user's shared build namespace.
+			result.BuildScope = fmt.Sprintf("%d/template", repositoryID)
+			if source := create.DevContainer.GetRepositoryPath(); source != "" {
+				result.BuildScope = fmt.Sprintf("%d/repository:%s", repositoryID, path.Clean(source))
+			}
+		}
+		log.FromContext(ctx).Info("Selected runtime cache", "role", role, "cache", material.component.Name, "codespace", client.ObjectKeyFromObject(cs))
+	}
+	if len(result.Credentials) == 0 {
+		return nil, nil
+	}
+	return result, nil
+}
+
+// Each role has its own preference order. Register the credential lifetime
+// against the selected component's GC Lease before issuing any credentials.
+func (s *ComponentServer) selectCache(ctx context.Context, role string, refs []api.ResourceReference, expires time.Time) *cacheMaterial {
+	logger := log.FromContext(ctx).WithValues("role", role)
+	for _, reference := range refs {
+		if ctx.Err() != nil {
+			break
+		}
+		var component api.CodespaceComponent
+		err := s.Client.Get(ctx, types.NamespacedName{Name: reference.Name}, &component)
+		if err != nil || component.UID != reference.UID || component.Spec.Role != role {
+			logger.V(1).Info("Skip unavailable cache", "cache", reference.Name, "error", err)
+			continue
+		}
+		available, err := s.cacheWriterReady(ctx, &component)
+		if err != nil || !available {
+			logger.V(1).Info("Skip cache without an active writer", "cache", reference.Name, "error", err)
+			continue
+		}
+		material, err := s.cacheMaterial(ctx, &component)
+		if err != nil {
+			logger.Error(err, "Skip invalid cache configuration", "cache", reference.Name)
+			continue
+		}
+		err = s.updateCacheLease(ctx, &component, cacheGCLeaseName(reference.Name), func(lease *coordinationv1.Lease) error {
 			if time.Now().Before(cacheLeaseDeadline(lease)) {
 				return connect.NewError(connect.CodeResourceExhausted, "cache maintenance is in progress")
 			}
@@ -105,41 +141,16 @@ func (s *ComponentServer) runtimeCache(ctx context.Context, cs *api.Codespace, o
 			}
 			return nil
 		})
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			if connect.CodeOf(err) != connect.CodeResourceExhausted {
-				log.FromContext(ctx).Error(err, "Skip unavailable build cache", "cache", material.component.Name, "codespace", client.ObjectKeyFromObject(cs))
-			} else {
-				log.FromContext(ctx).Info("Skip cache during maintenance", "cache", material.component.Name)
-			}
-			continue
+		if err == nil {
+			return material
 		}
-		registryAddress := fmt.Sprintf("%s.%s.svc", material.component.Name, s.ManagementNamespace)
-		registryURL := "https://" + registryAddress
-		result := &agentv1.RuntimeCache{
-			Mirrors:     make(map[string]string, len(material.config.Upstreams)),
-			Credentials: make(map[string]*agentv1.RegistryCredential, 1),
+		if connect.CodeOf(err) == connect.CodeResourceExhausted {
+			logger.Info("Skip cache during maintenance", "cache", reference.Name)
+		} else if ctx.Err() == nil {
+			logger.Error(err, "Skip unavailable cache", "cache", reference.Name)
 		}
-		for upstream := range material.config.Upstreams {
-			result.Mirrors[upstream] = registryURL + "/mirror/" + configpkg.CacheUpstreamID(upstream)
-		}
-		result.Credentials[registryAddress] = &agentv1.RegistryCredential{Username: cachepkg.Username, Password: token}
-		if policy.Build {
-			result.BuildRegistry = registryURL + "/cache/" + namespace
-			// BuildKit exports replace one reference; keep each repository's
-			// configuration separate inside the shared personal namespace.
-			result.BuildScope = fmt.Sprintf("%d/template", create.Repository.RepositoryId)
-			if source := create.DevContainer.GetRepositoryPath(); source != "" {
-				result.BuildScope = fmt.Sprintf("%d/repository:%s", create.Repository.RepositoryId, path.Clean(source))
-			}
-		}
-		log.FromContext(ctx).Info("Selected runtime cache", "cache", material.component.Name, "codespace", client.ObjectKeyFromObject(cs))
-		return result, nil
 	}
-	log.FromContext(ctx).Info("Creating runtime without a cache", "configured_caches", len(site.Spec.Caches), "codespace", client.ObjectKeyFromObject(cs))
-	return nil, ctx.Err()
+	return nil
 }
 
 func cacheWorkloadReady(component *api.CodespaceComponent) bool {
@@ -149,18 +160,18 @@ func cacheWorkloadReady(component *api.CodespaceComponent) bool {
 		available.ObservedGeneration == component.Generation && available.Status == metav1.ConditionTrue
 }
 
-func (s *ComponentServer) cacheAvailable(ctx context.Context, material *cacheMaterial) (bool, error) {
-	if !cacheWorkloadReady(material.component) {
+func (s *ComponentServer) cacheWriterReady(ctx context.Context, component *api.CodespaceComponent) (bool, error) {
+	if !cacheWorkloadReady(component) {
 		return false, nil
 	}
 	var lease coordinationv1.Lease
-	if err := s.Client.Get(ctx, types.NamespacedName{Namespace: s.ManagementNamespace, Name: cacheOwnerLeaseName(material.component.Name)}, &lease); err != nil {
+	if err := s.Client.Get(ctx, types.NamespacedName{Namespace: s.ManagementNamespace, Name: cacheOwnerLeaseName(component.Name)}, &lease); err != nil {
 		if apierrors.IsNotFound(err) {
 			return false, nil
 		}
 		return false, err
 	}
-	return cacheOwnerLeaseValid(&lease, material.component, material.config.Revision, time.Now()), nil
+	return cacheOwnerLeaseValid(&lease, component, max(component.Generation, 1), time.Now()), nil
 }
 
 func cacheOwnerLeaseValid(lease *coordinationv1.Lease, component *api.CodespaceComponent, revision int64, now time.Time) bool {
@@ -179,19 +190,8 @@ func (s *ComponentServer) cacheForIdentity(ctx context.Context, identity compone
 	return s.cacheMaterial(ctx, component)
 }
 
-func (s *ComponentServer) cacheByReference(ctx context.Context, reference api.ResourceReference) (*cacheMaterial, error) {
-	var component api.CodespaceComponent
-	if err := s.Client.Get(ctx, types.NamespacedName{Name: reference.Name}, &component); err != nil {
-		return nil, err
-	}
-	if component.UID != reference.UID || component.Spec.Role != "cache" || !component.DeletionTimestamp.IsZero() {
-		return nil, fmt.Errorf("cache reference is no longer current")
-	}
-	return s.cacheMaterial(ctx, &component)
-}
-
 func (s *ComponentServer) cacheMaterial(ctx context.Context, component *api.CodespaceComponent) (*cacheMaterial, error) {
-	config, err := cacheComponentConfig(component)
+	config, err := component.CacheConfig()
 	if err != nil {
 		return nil, err
 	}
@@ -208,13 +208,6 @@ func (s *ComponentServer) cacheMaterial(ctx context.Context, component *api.Code
 	}
 	if len(secret.Data["registryKey"]) < 32 || len(secret.Data["tokenKey"]) < 32 {
 		return nil, fmt.Errorf("cache signing material is invalid")
-	}
-	if config.Storage.Driver == "s3" {
-		config.Storage.S3.AccessKey = string(secret.Data["s3AccessKey"])
-		config.Storage.S3.SecretKey = string(secret.Data["s3SecretKey"])
-	}
-	if err := config.Validate(); err != nil {
-		return nil, fmt.Errorf("cache configuration is invalid: %w", err)
 	}
 	return &cacheMaterial{component: component, config: config, secret: &secret}, nil
 }
@@ -293,7 +286,6 @@ func (s *ComponentServer) updateCacheOwner(ctx context.Context, material *cacheM
 		lease.Annotations[cacheOwnerSequenceAnnotation] = strconv.FormatUint(request.Sequence, 10)
 		if status := request.Status; status != nil {
 			lease.Annotations[cacheBytesAnnotation] = strconv.FormatInt(status.CacheBytes, 10)
-			lease.Annotations[cacheMirrorBytesAnnotation] = strconv.FormatInt(status.MirrorBytes, 10)
 			lease.Annotations[cacheCleanupResultAnnotation] = status.CleanupResult
 		}
 		return nil
@@ -308,7 +300,7 @@ func (s *ComponentServer) CacheControl(ctx context.Context, stream componentv1co
 	if first.SessionId == "" || strings.Contains(first.SessionId, "/") || first.Sequence == 0 {
 		return connect.NewError(connect.CodeInvalidArgument, "cache control identity is invalid")
 	}
-	identity, err := componentIdentityFromContext(ctx, "cache")
+	identity, err := componentIdentityFromContext(ctx, configpkg.RoleImageMirror, configpkg.RoleBuildCache)
 	if err != nil {
 		return err
 	}

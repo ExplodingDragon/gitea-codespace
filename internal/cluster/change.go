@@ -51,10 +51,9 @@ func watchCoordinationChanges(mgr manager.Manager, componentChanges, siteChanges
 			site = &sites.Items[0]
 		}
 		siteChanges.Notify(site.UID)
+		// Site and runtime changes affect gateway routes. Registry configuration
+		// is supplied solely by the component and its own Secret.
 		componentChanges.Notify(site.Spec.Gateway.UID)
-		for _, cache := range site.Spec.Caches {
-			componentChanges.Notify(cache.UID)
-		}
 	}
 	for _, object := range []client.Object{&api.GiteaSite{}, &api.Codespace{}, &api.CodespaceComponent{}, &corev1.Pod{}, &corev1.Secret{}} {
 		informer, err := mgr.GetCache().GetInformer(context.Background(), object)

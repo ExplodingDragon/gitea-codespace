@@ -19,6 +19,10 @@ import SiteNetworkFields from '../components/SiteNetworkFields.vue';
 import {cloneFormValue} from '../utils/form';
 import {measurementBaseValue, type MeasurementKind} from '../utils/measurement';
 
+const cacheGroups = [
+  {field: 'imageMirrors', role: 'image-mirror'},
+  {field: 'buildCaches', role: 'build-cache'},
+] as const;
 const sites = ref<Resource<Site>[]>([]);
 const {t} = useI18n();
 const environments = ref<Resource<Environment>[]>([]);
@@ -127,11 +131,13 @@ function edit(site?: Resource<Site>) {
         cleanupConcurrency: 16,
         templates: [],
         gateway: {name: '', uid: ''},
-        caches: [],
+        imageMirrors: [],
+        buildCaches: [],
         quota: {},
         network: {allowSameSite: false, egress: {allowInternet: false, internalCIDRs: [], allow: []}},
       };
-  form.value.caches ||= [];
+  form.value.imageMirrors ||= [];
+  form.value.buildCaches ||= [];
   quotaEnabled.value = Object.keys(form.value.quota ?? {}).length > 0;
   quotaDraft.value = quotaEnabled.value
     ? cloneFormValue(form.value.quota)
@@ -144,6 +150,17 @@ function close() {
   editing.value = false;
   registrationToken.value = '';
   dirty.endTracking();
+}
+function componentOptions(role: Component['role']) {
+  return components.value
+    .filter((item) => item.spec.role === role)
+    .map(({spec, uid, deleting}) => ({label: spec.displayName, value: uid, disabled: deleting}));
+}
+function componentReferences(values: string[], role: 'image-mirror' | 'build-cache') {
+  return values.flatMap((uid) => {
+    const item = components.value.find((component) => component.uid === uid && component.spec.role === role);
+    return item ? [{name: item.name, uid: item.uid}] : [];
+  });
 }
 async function save() {
   saving.value = true;
@@ -309,11 +326,7 @@ function remove(site: Resource<Site>) {
       <NFormItem :label="t('site.gateway')">
         <NSelect
           :value="form!.gateway.uid || null"
-          :options="
-            components
-              .filter((item) => item.spec.role === 'gateway')
-              .map((item) => ({label: item.spec.displayName, value: item.uid, disabled: item.deleting}))
-          "
+          :options="componentOptions('gateway')"
           @update:value="
             (value: string) => {
               const item = components.find((item) => item.uid === value)!;
@@ -323,20 +336,19 @@ function remove(site: Resource<Site>) {
         />
       </NFormItem>
       <NFormItem
+        v-for="{field, role} in cacheGroups"
+        :key="field"
         class="field-wide"
-        :label="t('site.caches')"
+        :label="t(`site.${field}`)"
+        :feedback="t(`site.${field}Help`)"
       >
         <NSelect
           multiple
-          :value="form!.caches.map((item) => item.uid)"
-          :options="
-            components
-              .filter((item) => item.spec.role === 'cache')
-              .map((item) => ({label: item.spec.displayName, value: item.uid, disabled: item.deleting}))
-          "
+          :value="form![field].map((item) => item.uid)"
+          :options="componentOptions(role)"
           @update:value="
             (values: string[]) => {
-              form!.caches = components.filter((item) => values.includes(item.uid)).map(({name, uid}) => ({name, uid}));
+              form![field] = componentReferences(values, role);
             }
           "
         />

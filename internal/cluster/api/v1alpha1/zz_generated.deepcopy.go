@@ -719,8 +719,13 @@ func (in *GiteaSiteSpec) DeepCopyInto(out *GiteaSiteSpec) {
 		copy(*out, *in)
 	}
 	out.Gateway = in.Gateway
-	if in.Caches != nil {
-		in, out := &in.Caches, &out.Caches
+	if in.ImageMirrors != nil {
+		in, out := &in.ImageMirrors, &out.ImageMirrors
+		*out = make([]ResourceReference, len(*in))
+		copy(*out, *in)
+	}
+	if in.BuildCaches != nil {
+		in, out := &in.BuildCaches, &out.BuildCaches
 		*out = make([]ResourceReference, len(*in))
 		copy(*out, *in)
 	}

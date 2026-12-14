@@ -21,10 +21,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	policyv1 "k8s.io/api/policy/v1"
-	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
-	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
@@ -35,7 +33,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
 
-// ComponentReconciler materializes one managed Gateway or Cache. The custom
+// ComponentReconciler materializes one gateway, image mirror or build cache. The custom
 // resource UID is the component identity, so a same-name replacement receives
 // new credentials and cannot reuse the previous component session.
 type ComponentReconciler struct {
@@ -83,19 +81,12 @@ func (r *ComponentReconciler) Reconcile(ctx context.Context, request ctrl.Reques
 		return ctrl.Result{}, err
 	}
 	role := component.Spec.Role
-	var cacheConfig *configpkg.CacheConfig
-	if role == "gateway" {
+	if role == configpkg.RoleGateway {
 		if _, err := gatewayComponentConfig(&component); err != nil {
 			return ctrl.Result{}, err
 		}
-	} else {
-		config, err := cacheComponentConfig(&component)
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-		cacheConfig = &config
 	}
-	credential, err := r.reconcileComponentCredential(ctx, &component, role)
+	credential, err := reconcileComponentCredential(ctx, r.Client, r.ManagementNamespace, &component, "", "")
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -107,7 +98,7 @@ func (r *ComponentReconciler) Reconcile(ctx context.Context, request ctrl.Reques
 		return ctrl.Result{}, err
 	}
 	registryTLSSecret := ""
-	if role == "cache" {
+	if configpkg.IsCacheRole(role) {
 		registryTLSSecret = cacheRegistryTLSSecretName(component.Name)
 		dnsName := component.Name + "." + r.ManagementNamespace + ".svc"
 		registryRenewAfter, err := reconcileServerCertificateSecret(ctx, r.Client, r.Identity, &component, r.ManagementNamespace, registryTLSSecret, dnsName,
@@ -117,46 +108,44 @@ func (r *ComponentReconciler) Reconcile(ctx context.Context, request ctrl.Reques
 		}
 		renewAfter = min(renewAfter, registryRenewAfter)
 	}
-	ports, err := r.reconcileService(ctx, &component, role)
+	ports, err := r.reconcileService(ctx, &component)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	if cacheConfig != nil && cacheConfig.Storage.Driver == "filesystem" {
+	if cache := component.Spec.Cache; cache != nil && cache.Storage.Driver == "filesystem" {
 		if err := r.reconcileCacheVolume(ctx, &component); err != nil {
 			return ctrl.Result{}, err
 		}
-	} else if cacheConfig != nil {
-		if err := r.deleteOwned(ctx, &component, &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: component.Name, Namespace: r.ManagementNamespace}}); err != nil {
-			return ctrl.Result{}, err
-		}
 	}
-	if err := r.reconcileDeployment(ctx, &component, role, identitySecret, registryTLSSecret, credential, ports, cacheConfig); err != nil {
+	if err := r.reconcileDeployment(ctx, &component, identitySecret, registryTLSSecret, credential, ports); err != nil {
 		return ctrl.Result{}, err
 	}
 	if err := r.reconcileGatewayDisruptionBudget(ctx, &component); err != nil {
 		return ctrl.Result{}, err
 	}
 	var exposureConditions []metav1.Condition
-	if role == "gateway" {
-		var err error
+	if role == configpkg.RoleGateway {
 		exposureConditions, err = r.reconcileGatewayExposure(ctx, &component)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
 	}
-	if err := r.reconcileNetworkPolicy(ctx, &component, role, ports); err != nil {
+	if err := r.reconcileNetworkPolicy(ctx, &component, ports); err != nil {
 		return ctrl.Result{}, err
 	}
 	var deployment appsv1.Deployment
 	if err := r.Client.Get(ctx, types.NamespacedName{Namespace: r.ManagementNamespace, Name: component.Name}, &deployment); err != nil {
 		return ctrl.Result{}, err
 	}
-	desired := ptr.Deref(deployment.Spec.Replicas, int32(1))
-	available := role == "gateway" && deployment.Status.ReadyReplicas > 0 || role == "cache" && deployment.Status.ReadyReplicas == 1
-	condition := metav1.Condition{Type: "Available", Status: metav1.ConditionFalse, Reason: "DeploymentPending", Message: fmt.Sprintf("Component workload has %d of %d replicas ready", deployment.Status.ReadyReplicas, desired), ObservedGeneration: component.Generation}
-	if available {
+	desired := componentReplicas(&component.Spec)
+	ready := deployment.Status.ReadyReplicas
+	condition := metav1.Condition{Type: "Available", Status: metav1.ConditionFalse, Reason: "DeploymentPending", Message: fmt.Sprintf("Component workload has %d of %d replicas ready", ready, desired), ObservedGeneration: component.Generation}
+	if desired == 0 {
+		condition.Reason = "Disabled"
+		condition.Message = "Component is disabled"
+	} else if ready > 0 && (role == configpkg.RoleGateway || ready == 1) {
 		condition.Status, condition.Reason = metav1.ConditionTrue, "DeploymentReady"
-		if deployment.Status.ReadyReplicas < desired {
+		if ready < desired {
 			condition.Reason = "DeploymentDegraded"
 		}
 	}
@@ -178,76 +167,57 @@ func (r *ComponentReconciler) Reconcile(ctx context.Context, request ctrl.Reques
 	return ctrl.Result{RequeueAfter: min(renewAfter, componentReconcileInterval)}, nil
 }
 
-func (r *ComponentReconciler) reconcileComponentCredential(ctx context.Context, component *api.CodespaceComponent, role string) (*corev1.Secret, error) {
+func reconcileComponentCredential(ctx context.Context, c client.Client, namespace string, component *api.CodespaceComponent, accessKey, secretKey string) (*corev1.Secret, error) {
+	gateway := component.Spec.Role == configpkg.RoleGateway
 	name := component.Name + "-cache"
-	if role == "gateway" {
+	if gateway {
 		name = gatewayHostKeySecretName(component.Name)
 	}
-	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: r.ManagementNamespace}}
-	err := r.Client.Get(ctx, client.ObjectKeyFromObject(secret), secret)
-	if err == nil {
-		if !metav1.IsControlledBy(secret, component) || secret.Labels[ComponentUIDLabel] != string(component.UID) {
-			return nil, fmt.Errorf("component credential ownership conflicts")
-		}
-		if role != "gateway" {
-			previous := secret.DeepCopy().Data
-			secret.Data = updateProxySecretData(secret.Data, component.Spec.Cache.Proxy)
-			if !apiequality.Semantic.DeepEqual(previous, secret.Data) {
-				if err := r.Client.Update(ctx, secret); err != nil {
-					return nil, err
+	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace}}
+	_, err := controllerutil.CreateOrUpdate(ctx, c, secret, func() error {
+		if secret.ResourceVersion == "" {
+			secret.Labels = map[string]string{ComponentUIDLabel: string(component.UID)}
+			if err := controllerutil.SetControllerReference(component, secret, c.Scheme()); err != nil {
+				return err
+			}
+			if gateway {
+				hostKey, err := generateGatewayHostKey()
+				if err != nil {
+					return err
+				}
+				secret.Data = map[string][]byte{"hostKey": hostKey}
+			} else {
+				secret.Data = map[string][]byte{"s3AccessKey": {}, "s3SecretKey": {}}
+				for _, key := range []string{"registryKey", "tokenKey"} {
+					secret.Data[key] = make([]byte, 32)
+					if _, err := rand.Read(secret.Data[key]); err != nil {
+						return err
+					}
 				}
 			}
-			return secret, nil
+		} else if !metav1.IsControlledBy(secret, component) || secret.Labels[ComponentUIDLabel] != string(component.UID) || !secret.DeletionTimestamp.IsZero() {
+			return fmt.Errorf("component credential ownership conflicts")
 		}
-		if len(secret.Data[gatewaySessionKey]) == 32 {
-			return secret, nil
+		if gateway {
+			if len(secret.Data[gatewaySessionKey]) != 32 {
+				sessionKey := make([]byte, 32)
+				if _, err := rand.Read(sessionKey); err != nil {
+					return err
+				}
+				if secret.Data == nil {
+					secret.Data = make(map[string][]byte)
+				}
+				secret.Data[gatewaySessionKey] = sessionKey
+			}
+			return nil
 		}
-		if secret.Data == nil {
-			secret.Data = make(map[string][]byte)
-		}
-		sessionKey := make([]byte, 32)
-		if _, err := rand.Read(sessionKey); err != nil {
-			return nil, err
-		}
-		secret.Data[gatewaySessionKey] = sessionKey
-		if err := r.Client.Update(ctx, secret); err != nil {
-			return nil, err
-		}
-		return secret, nil
-	}
-	if !apierrors.IsNotFound(err) {
-		return nil, err
-	}
-	secret.Labels = map[string]string{ComponentUIDLabel: string(component.UID)}
-	if role == "gateway" {
-		generated, err := newGatewayHostKeySecret(name, r.ManagementNamespace)
-		if err != nil {
-			return nil, err
-		}
-		secret.Data = generated.Data
-		sessionKey := make([]byte, 32)
-		if _, err := rand.Read(sessionKey); err != nil {
-			return nil, err
-		}
-		secret.Data[gatewaySessionKey] = sessionKey
-	} else {
-		registryKey, tokenKey := make([]byte, 32), make([]byte, 32)
-		if _, err := rand.Read(registryKey); err != nil {
-			return nil, err
-		}
-		if _, err := rand.Read(tokenKey); err != nil {
-			return nil, err
-		}
-		secret.Data = map[string][]byte{"registryKey": registryKey, "tokenKey": tokenKey, "s3AccessKey": {}, "s3SecretKey": {}}
 		secret.Data = updateProxySecretData(secret.Data, component.Spec.Cache.Proxy)
-	}
-	if err := controllerutil.SetControllerReference(component, secret, r.Client.Scheme()); err != nil {
-		return nil, err
-	}
-	if err := r.Client.Create(ctx, secret); err != nil {
-		return nil, err
-	}
-	return secret, nil
+		if accessKey != "" {
+			secret.Data["s3AccessKey"], secret.Data["s3SecretKey"] = []byte(accessKey), []byte(secretKey)
+		}
+		return nil
+	})
+	return secret, err
 }
 
 func (r *ComponentReconciler) deleteOwned(ctx context.Context, component *api.CodespaceComponent, object client.Object) error {
@@ -333,7 +303,7 @@ func (r *ComponentReconciler) reconcileGatewayIngress(ctx context.Context, compo
 		if err := controllerutil.SetControllerReference(component, ingress, r.Client.Scheme()); err != nil {
 			return err
 		}
-		ingress.Labels = map[string]string{ComponentLabel: "gateway", ComponentUIDLabel: string(component.UID)}
+		ingress.Labels = map[string]string{ComponentLabel: configpkg.RoleGateway, ComponentUIDLabel: string(component.UID)}
 		ingress.Annotations = annotations
 		ingress.Spec = networkingv1.IngressSpec{
 			IngressClassName: ptr.To(spec.HTTPExposure.Ingress.ClassName),
@@ -357,10 +327,10 @@ func (r *ComponentReconciler) reconcileGatewaySSHLoadBalancer(ctx context.Contex
 		if err := controllerutil.SetControllerReference(component, service, r.Client.Scheme()); err != nil {
 			return err
 		}
-		service.Labels = map[string]string{ComponentLabel: "gateway", ComponentUIDLabel: string(component.UID)}
+		service.Labels = map[string]string{ComponentLabel: configpkg.RoleGateway, ComponentUIDLabel: string(component.UID)}
 		service.Spec.Type = corev1.ServiceTypeLoadBalancer
 		service.Spec.ExternalTrafficPolicy = corev1.ServiceExternalTrafficPolicyLocal
-		service.Spec.Selector = map[string]string{ComponentLabel: "gateway", ComponentUIDLabel: string(component.UID)}
+		service.Spec.Selector = map[string]string{ComponentLabel: configpkg.RoleGateway, ComponentUIDLabel: string(component.UID)}
 		service.Spec.Ports = []corev1.ServicePort{{Name: "ssh", Port: gatewaySSHServicePort, TargetPort: intstr.FromString("ssh")}}
 		return nil
 	})
@@ -399,18 +369,19 @@ func gatewayTLSSecretReady(ctx context.Context, reader client.Reader, namespace,
 	return secret.Type == corev1.SecretTypeTLS && len(secret.Data[corev1.TLSCertKey]) > 0 && len(secret.Data[corev1.TLSPrivateKeyKey]) > 0, nil
 }
 
-func (r *ComponentReconciler) reconcileService(ctx context.Context, component *api.CodespaceComponent, role string) ([]int32, error) {
+func (r *ComponentReconciler) reconcileService(ctx context.Context, component *api.CodespaceComponent) ([]corev1.ContainerPort, error) {
+	role := component.Spec.Role
 	var ports []corev1.ServicePort
-	var containerPorts []int32
-	if role == "gateway" {
-		containerPorts = []int32{gatewayHTTPPort, gatewaySSHPort}
+	var containerPorts []corev1.ContainerPort
+	if role == configpkg.RoleGateway {
+		containerPorts = []corev1.ContainerPort{{Name: "http", ContainerPort: gatewayHTTPPort}, {Name: "ssh", ContainerPort: gatewaySSHPort}}
 		http := "http"
 		ports = []corev1.ServicePort{
 			{Name: "http", Port: gatewayHTTPServicePort, TargetPort: intstr.FromString("http"), AppProtocol: &http},
 			{Name: "ssh", Port: gatewaySSHServicePort, TargetPort: intstr.FromString("ssh")},
 		}
 	} else {
-		containerPorts = []int32{cacheContainerPort}
+		containerPorts = []corev1.ContainerPort{{Name: cacheHTTPSPortName, ContainerPort: api.CacheRegistryPort}}
 		https := cacheHTTPSPortName
 		ports = []corev1.ServicePort{{Name: cacheHTTPSPortName, Port: cacheServicePort, TargetPort: intstr.FromString(cacheHTTPSPortName), AppProtocol: &https}}
 	}
@@ -430,9 +401,9 @@ func (r *ComponentReconciler) reconcileService(ctx context.Context, component *a
 
 func (r *ComponentReconciler) reconcileCacheVolume(ctx context.Context, component *api.CodespaceComponent) error {
 	storage := component.Spec.Cache.Storage
-	volumeSize, err := resource.ParseQuantity(storage.VolumeSize)
-	if err != nil || volumeSize.Sign() <= 0 {
-		return fmt.Errorf("cache volume size must be a positive Kubernetes quantity")
+	volumeSize, err := storage.VolumeCapacity()
+	if err != nil {
+		return err
 	}
 	claim := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: component.Name, Namespace: r.ManagementNamespace}}
 	_, err = controllerutil.CreateOrPatch(ctx, r.Client, claim, func() error {
@@ -449,24 +420,27 @@ func (r *ComponentReconciler) reconcileCacheVolume(ctx context.Context, componen
 		if err := controllerutil.SetControllerReference(component, claim, r.Client.Scheme()); err != nil {
 			return err
 		}
-		claim.Labels = map[string]string{ComponentLabel: "cache", ComponentUIDLabel: string(component.UID)}
+		claim.Labels = map[string]string{ComponentLabel: component.Spec.Role, ComponentUIDLabel: string(component.UID)}
 		if !existing {
 			claim.Spec.AccessModes = []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}
-			claim.Spec.Resources.Requests = corev1.ResourceList{}
 			if storage.StorageClassName != "" {
 				claim.Spec.StorageClassName = ptr.To(storage.StorageClassName)
 			}
 		}
-		if claim.Spec.Resources.Requests == nil {
-			claim.Spec.Resources.Requests = corev1.ResourceList{}
+		// PVCs may grow independently of the component's requested capacity.
+		if claim.Spec.Resources.Requests.Storage().Cmp(volumeSize) < 0 {
+			if claim.Spec.Resources.Requests == nil {
+				claim.Spec.Resources.Requests = corev1.ResourceList{}
+			}
+			claim.Spec.Resources.Requests[corev1.ResourceStorage] = volumeSize
 		}
-		claim.Spec.Resources.Requests[corev1.ResourceStorage] = volumeSize
 		return nil
 	})
 	return err
 }
 
-func (r *ComponentReconciler) reconcileDeployment(ctx context.Context, component *api.CodespaceComponent, role, identitySecret, registryTLSSecret string, credential *corev1.Secret, ports []int32, cache *configpkg.CacheConfig) error {
+func (r *ComponentReconciler) reconcileDeployment(ctx context.Context, component *api.CodespaceComponent, identitySecret, registryTLSSecret string, credential *corev1.Secret, ports []corev1.ContainerPort) error {
+	role := component.Spec.Role
 	pullPolicy, err := platformImagePullPolicy(r.PlatformImage)
 	if err != nil {
 		return err
@@ -478,7 +452,7 @@ func (r *ComponentReconciler) reconcileDeployment(ctx context.Context, component
 			return err
 		}
 		deployment.Labels = labels
-		deployment.Spec.Replicas = ptr.To(int32(1))
+		deployment.Spec.Replicas = ptr.To(componentReplicas(&component.Spec))
 		deployment.Spec.Strategy = appsv1.DeploymentStrategy{Type: appsv1.RecreateDeploymentStrategyType}
 		deployment.Spec.Selector = &metav1.LabelSelector{MatchLabels: labels}
 		container := corev1.Container{
@@ -493,7 +467,7 @@ func (r *ComponentReconciler) reconcileDeployment(ctx context.Context, component
 			SecurityContext: &corev1.SecurityContext{AllowPrivilegeEscalation: ptr.To(false), ReadOnlyRootFilesystem: ptr.To(true), Capabilities: &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}}},
 			VolumeMounts:    []corev1.VolumeMount{{Name: "identity", MountPath: "/var/run/codespace/identity", ReadOnly: true}},
 		}
-		container.Ports = append(container.Ports, corev1.ContainerPort{Name: "health", ContainerPort: healthcheck.DefaultPort})
+		container.Ports = append(ports, corev1.ContainerPort{Name: "health", ContainerPort: healthcheck.DefaultPort})
 		container.ReadinessProbe = &corev1.Probe{
 			ProbeHandler:     corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{Path: "/readyz", Port: intstr.FromString("health")}},
 			PeriodSeconds:    2,
@@ -515,26 +489,17 @@ func (r *ComponentReconciler) reconcileDeployment(ctx context.Context, component
 			SecurityContext:  &corev1.PodSecurityContext{RunAsNonRoot: ptr.To(true), RunAsUser: ptr.To(int64(65532)), RunAsGroup: ptr.To(int64(65532)), FSGroup: ptr.To(int64(65532)), SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault}},
 			Containers:       []corev1.Container{container}, Volumes: volumes,
 		}}
-		switch role {
-		case "gateway":
-			return configureGatewayDeployment(component, deployment, credential, ports)
-		case "cache":
-			if cache == nil {
-				return fmt.Errorf("cache component configuration is missing")
-			}
-			return configureCacheDeployment(component, deployment, credential, registryTLSSecret, ports, cache)
-		default:
-			return fmt.Errorf("unsupported component role %q", role)
+		if role == configpkg.RoleGateway {
+			configureGatewayDeployment(component, deployment, credential)
+		} else {
+			configureCacheDeployment(component, deployment, credential, registryTLSSecret)
 		}
+		return nil
 	})
 	return err
 }
 
-func configureGatewayDeployment(component *api.CodespaceComponent, deployment *appsv1.Deployment, credential *corev1.Secret, ports []int32) error {
-	if len(ports) != 2 {
-		return fmt.Errorf("gateway workload requires HTTP and SSH ports")
-	}
-	deployment.Spec.Replicas = ptr.To(component.Spec.Gateway.Replicas)
+func configureGatewayDeployment(component *api.CodespaceComponent, deployment *appsv1.Deployment, credential *corev1.Secret) {
 	deployment.Spec.Strategy = appsv1.DeploymentStrategy{
 		Type: appsv1.RollingUpdateDeploymentStrategyType,
 		RollingUpdate: &appsv1.RollingUpdateDeployment{
@@ -552,28 +517,20 @@ func configureGatewayDeployment(component *api.CodespaceComponent, deployment *a
 		}}}}
 	}
 	container := &deployment.Spec.Template.Spec.Containers[0]
-	container.Ports = append([]corev1.ContainerPort{
-		corev1.ContainerPort{Name: "http", ContainerPort: ports[0]},
-		corev1.ContainerPort{Name: "ssh", ContainerPort: ports[1]},
-	}, container.Ports...)
 	container.VolumeMounts = append(container.VolumeMounts, corev1.VolumeMount{Name: "ssh-host-key", MountPath: "/var/run/codespace/gateway", ReadOnly: true})
 	deployment.Spec.Template.Spec.Volumes = append(deployment.Spec.Template.Spec.Volumes, corev1.Volume{Name: "ssh-host-key", VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{
 		SecretName: credential.Name, DefaultMode: ptr.To(int32(0o440)),
 		Items: []corev1.KeyToPath{{Key: "hostKey", Path: "ssh-host-key"}, {Key: gatewaySessionKey, Path: "session-key"}},
 	}}})
-	return nil
 }
 
-func configureCacheDeployment(component *api.CodespaceComponent, deployment *appsv1.Deployment, credential *corev1.Secret, registryTLSSecret string, ports []int32, cache *configpkg.CacheConfig) error {
-	if len(ports) != 1 {
-		return fmt.Errorf("cache workload requires one HTTPS port")
-	}
+func configureCacheDeployment(component *api.CodespaceComponent, deployment *appsv1.Deployment, credential *corev1.Secret, registryTLSSecret string) {
+	cache := component.Spec.Cache
 	container := &deployment.Spec.Template.Spec.Containers[0]
-	container.Args = append(container.Args, "--id", component.Name)
-	if component.Spec.Cache.Proxy != nil {
+	container.Args = []string{"cache", "--id", component.Name}
+	if cache.Proxy != nil {
 		container.Env = append(container.Env, proxyEnvironmentFromSecret(credential.Name)...)
 	}
-	container.Ports = append([]corev1.ContainerPort{{Name: cacheHTTPSPortName, ContainerPort: ports[0]}}, container.Ports...)
 	items := []corev1.KeyToPath{{Key: "registryKey", Path: "registry-key"}, {Key: "tokenKey", Path: "token-key"}}
 	if cache.Storage.Driver == "s3" {
 		items = append(items, corev1.KeyToPath{Key: "s3AccessKey", Path: "s3-access-key"}, corev1.KeyToPath{Key: "s3SecretKey", Path: "s3-secret-key"})
@@ -598,18 +555,17 @@ func configureCacheDeployment(component *api.CodespaceComponent, deployment *app
 		}}},
 	)
 	if cache.Storage.Driver == "filesystem" {
-		container.VolumeMounts = append(container.VolumeMounts, corev1.VolumeMount{Name: "storage", MountPath: cache.Storage.Path})
+		container.VolumeMounts = append(container.VolumeMounts, corev1.VolumeMount{Name: "storage", MountPath: api.CacheStoragePath})
 		deployment.Spec.Template.Spec.Volumes = append(deployment.Spec.Template.Spec.Volumes, corev1.Volume{Name: "storage", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: component.Name}}})
 	}
-	return nil
 }
 
 func (r *ComponentReconciler) reconcileGatewayDisruptionBudget(ctx context.Context, component *api.CodespaceComponent) error {
 	budget := &policyv1.PodDisruptionBudget{ObjectMeta: metav1.ObjectMeta{Name: component.Name, Namespace: r.ManagementNamespace}}
-	if component.Spec.Role != "gateway" || component.Spec.Gateway.Replicas <= 1 {
+	if component.Spec.Role != configpkg.RoleGateway || component.Spec.Gateway.Replicas <= 1 {
 		return r.deleteOwned(ctx, component, budget)
 	}
-	labels := map[string]string{"app.kubernetes.io/name": "codespace", ComponentLabel: "gateway", ComponentUIDLabel: string(component.UID)}
+	labels := map[string]string{"app.kubernetes.io/name": "codespace", ComponentLabel: configpkg.RoleGateway, ComponentUIDLabel: string(component.UID)}
 	_, err := controllerutil.CreateOrPatch(ctx, r.Client, budget, func() error {
 		if err := controllerutil.SetControllerReference(component, budget, r.Client.Scheme()); err != nil {
 			return err
@@ -631,7 +587,8 @@ func localObjectReferences(names []string) []corev1.LocalObjectReference {
 	return references
 }
 
-func (r *ComponentReconciler) reconcileNetworkPolicy(ctx context.Context, component *api.CodespaceComponent, role string, ports []int32) error {
+func (r *ComponentReconciler) reconcileNetworkPolicy(ctx context.Context, component *api.CodespaceComponent, ports []corev1.ContainerPort) error {
+	role := component.Spec.Role
 	policy := &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: component.Name, Namespace: r.ManagementNamespace}}
 	_, err := controllerutil.CreateOrPatch(ctx, r.Client, policy, func() error {
 		if err := controllerutil.SetControllerReference(component, policy, r.Client.Scheme()); err != nil {
@@ -642,11 +599,14 @@ func (r *ComponentReconciler) reconcileNetworkPolicy(ctx context.Context, compon
 		policy.Spec.PolicyTypes = []networkingv1.PolicyType{networkingv1.PolicyTypeIngress}
 		ingressPorts := make([]networkingv1.NetworkPolicyPort, 0, len(ports))
 		for _, port := range ports {
-			ingressPorts = append(ingressPorts, networkingv1.NetworkPolicyPort{Protocol: ptr.To(corev1.ProtocolTCP), Port: ptr.To(intstr.FromInt32(port))})
+			ingressPorts = append(ingressPorts, networkingv1.NetworkPolicyPort{Protocol: ptr.To(corev1.ProtocolTCP), Port: ptr.To(intstr.FromInt32(port.ContainerPort))})
 		}
 		rule := networkingv1.NetworkPolicyIngressRule{Ports: ingressPorts}
-		if role == "cache" {
-			rule.From = []networkingv1.NetworkPolicyPeer{{NamespaceSelector: &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{Key: SiteUIDLabel, Operator: metav1.LabelSelectorOpExists}}}}}
+		if configpkg.IsCacheRole(role) {
+			rule.From = []networkingv1.NetworkPolicyPeer{{
+				NamespaceSelector: &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{Key: SiteUIDLabel, Operator: metav1.LabelSelectorOpExists}}},
+				PodSelector:       &metav1.LabelSelector{MatchLabels: map[string]string{ComponentLabel: "runtime"}},
+			}}
 		}
 		policy.Spec.Ingress = []networkingv1.NetworkPolicyIngressRule{rule}
 		return nil

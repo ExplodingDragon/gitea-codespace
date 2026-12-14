@@ -74,7 +74,8 @@ Open <http://127.0.0.1:18080> and sign in with the token stored in
 
 Complete the initial configuration in the administration interface:
 
-1. Create a Gateway and, when needed, a Cache for image mirrors or build results.
+1. Create a Gateway. Optionally add an [image mirror](charts/gitea-codespace/README.md#image-mirrors)
+   for public pulls, a build cache for private build results, or both.
 2. Create an environment template using a verified runtime and StorageClass.
    Enable [remote build caching](charts/gitea-codespace/README.md#remote-build-cache)
    in the template when personal cache sharing is appropriate for its repositories.

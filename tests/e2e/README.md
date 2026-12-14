@@ -1,7 +1,7 @@
 # Kubernetes E2E tests
 
-The suite runs real Manager, Gateway, Cache, Agent, storage, and Dev Container
-workloads against a small Gitea protocol fixture. A deterministic Web IDE image
+The suite runs Manager, Gateway, image mirror, build cache, Agent, storage, and
+Dev Container workloads against a small Gitea protocol fixture. A deterministic Web IDE image
 tests the provider contract independently of editor releases. CI runs Kata,
 Sysbox, and Native variants on fresh single-node k3s workers.
 
@@ -117,8 +117,11 @@ the test.
 
 ## Test coverage
 
-The component test switches Manager leaders with Gateway and Cache running and
-checks that the same Cache writer renews its lease after the switch.
+The component test scales the build cache down and back up while checking that
+the image mirror retains a valid writer lease. After a Manager leader change,
+both registries must renew their leases with the same writer identities. The
+lifecycle test pulls an OCI Feature through the mirror and publishes the
+resulting image and BuildKit cache to the build cache.
 
 Each runtime runs the shared lifecycle, network isolation, Docker persistence,
 SSH forwarding, and fake Web IDE scenarios. The SSH checks exercise TUN/TAP,

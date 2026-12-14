@@ -1556,6 +1556,7 @@ type CacheConfiguration struct {
 	MaxAgeMilliseconds     int64                                  `protobuf:"varint,8,opt,name=max_age_milliseconds,json=maxAgeMilliseconds,proto3" json:"max_age_milliseconds,omitempty"`
 	GcIntervalMilliseconds int64                                  `protobuf:"varint,9,opt,name=gc_interval_milliseconds,json=gcIntervalMilliseconds,proto3" json:"gc_interval_milliseconds,omitempty"`
 	Upstreams              map[string]*CacheUpstreamConfiguration `protobuf:"bytes,10,rep,name=upstreams,proto3" json:"upstreams,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	Role                   string                                 `protobuf:"bytes,11,opt,name=role,proto3" json:"role,omitempty"`
 	unknownFields          protoimpl.UnknownFields
 	sizeCache              protoimpl.SizeCache
 }
@@ -1658,6 +1659,13 @@ func (x *CacheConfiguration) GetUpstreams() map[string]*CacheUpstreamConfigurati
 		return x.Upstreams
 	}
 	return nil
+}
+
+func (x *CacheConfiguration) GetRole() string {
+	if x != nil {
+		return x.Role
+	}
+	return ""
 }
 
 type CacheStorageConfiguration struct {
@@ -1851,7 +1859,6 @@ func (x *CacheUpstreamConfiguration) GetAllow() []string {
 type CacheStatus struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	CacheBytes    int64                  `protobuf:"varint,2,opt,name=cache_bytes,json=cacheBytes,proto3" json:"cache_bytes,omitempty"`
-	MirrorBytes   int64                  `protobuf:"varint,3,opt,name=mirror_bytes,json=mirrorBytes,proto3" json:"mirror_bytes,omitempty"`
 	CleanupResult string                 `protobuf:"bytes,6,opt,name=cleanup_result,json=cleanupResult,proto3" json:"cleanup_result,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -1890,13 +1897,6 @@ func (*CacheStatus) Descriptor() ([]byte, []int) {
 func (x *CacheStatus) GetCacheBytes() int64 {
 	if x != nil {
 		return x.CacheBytes
-	}
-	return 0
-}
-
-func (x *CacheStatus) GetMirrorBytes() int64 {
-	if x != nil {
-		return x.MirrorBytes
 	}
 	return 0
 }
@@ -2211,7 +2211,7 @@ const file_component_v1_service_proto_rawDesc = "" +
 	"\bsequence\x18\x02 \x01(\x04R\bsequence\x12A\n" +
 	"\x1dpermit_valid_for_milliseconds\x18\x03 \x01(\x03R\x1apermitValidForMilliseconds\x128\n" +
 	"\x06config\x18\x04 \x01(\v2 .component.v1.CacheConfigurationR\x06config\x125\n" +
-	"\bgc_grant\x18\x05 \x01(\v2\x1a.component.v1.CacheGCGrantR\agcGrant\"\x87\x04\n" +
+	"\bgc_grant\x18\x05 \x01(\v2\x1a.component.v1.CacheGCGrantR\agcGrant\"\x9b\x04\n" +
 	"\x12CacheConfiguration\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x1a\n" +
@@ -2223,7 +2223,8 @@ const file_component_v1_service_proto_rawDesc = "" +
 	"\x14max_age_milliseconds\x18\b \x01(\x03R\x12maxAgeMilliseconds\x128\n" +
 	"\x18gc_interval_milliseconds\x18\t \x01(\x03R\x16gcIntervalMilliseconds\x12M\n" +
 	"\tupstreams\x18\n" +
-	" \x03(\v2/.component.v1.CacheConfiguration.UpstreamsEntryR\tupstreams\x1af\n" +
+	" \x03(\v2/.component.v1.CacheConfiguration.UpstreamsEntryR\tupstreams\x12\x12\n" +
+	"\x04role\x18\v \x01(\tR\x04role\x1af\n" +
 	"\x0eUpstreamsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12>\n" +
 	"\x05value\x18\x02 \x01(\v2(.component.v1.CacheUpstreamConfigurationR\x05value:\x028\x01\"\xa1\x01\n" +
@@ -2239,11 +2240,10 @@ const file_component_v1_service_proto_rawDesc = "" +
 	"\x06prefix\x18\x04 \x01(\tR\x06prefix\x12(\n" +
 	"\x10force_path_style\x18\x05 \x01(\bR\x0eforcePathStyle\"2\n" +
 	"\x1aCacheUpstreamConfiguration\x12\x14\n" +
-	"\x05allow\x18\x01 \x03(\tR\x05allow\"x\n" +
+	"\x05allow\x18\x01 \x03(\tR\x05allow\"U\n" +
 	"\vCacheStatus\x12\x1f\n" +
 	"\vcache_bytes\x18\x02 \x01(\x03R\n" +
-	"cacheBytes\x12!\n" +
-	"\fmirror_bytes\x18\x03 \x01(\x03R\vmirrorBytes\x12%\n" +
+	"cacheBytes\x12%\n" +
 	"\x0ecleanup_result\x18\x06 \x01(\tR\rcleanupResult\"\xb7\x01\n" +
 	"\fCacheGCGrant\x12\x19\n" +
 	"\bcache_id\x18\x01 \x01(\tR\acacheId\x12\x0e\n" +

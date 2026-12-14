@@ -37,7 +37,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/crypto/ssh"
-	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -454,12 +453,14 @@ func testKubernetesProductLifecycle(t *testing.T, usbIPE2E bool) {
 	if usbIPE2E {
 		suffix += "-usbip"
 	}
-	templateName, gatewayName, cacheName, siteName := "e2e-env-"+suffix, "e2e-gateway-"+suffix, "e2e-cache-"+suffix, "e2e-site-"+suffix
+	templateName, siteName := "e2e-env-"+suffix, "e2e-site-"+suffix
+	gatewayName, imageMirrorName, buildCacheName := "e2e-gateway-"+suffix, "e2e-mirror-"+suffix, "e2e-build-"+suffix
+	componentNames := []string{gatewayName, imageMirrorName, buildCacheName}
 	remote.environmentName = templateName
 	namespace := "codespace-" + siteName
 	externalGatewayService := "e2e-gateway-nodeport-" + suffix
 	t.Cleanup(func() {
-		cleanupLifecycleResources(t, c, managementNamespace, siteName, namespace, templateName, gatewayName, cacheName, externalGatewayService)
+		cleanupLifecycleResources(t, c, managementNamespace, siteName, namespace, templateName, externalGatewayService, componentNames)
 	})
 
 	runtimeConfiguration := runtime.environmentConfiguration()
@@ -507,15 +508,20 @@ func testKubernetesProductLifecycle(t *testing.T, usbIPE2E bool) {
 	gatewaySpec.Gateway.SSHExternalAddress = gatewayName + ".test:22"
 	require.NoError(t, admin.saveComponent(ctx, gateway, adminComponentWrite{adminWriteIdentity: adminWriteIdentity{Name: gatewayName}, Spec: gatewaySpec}, true))
 
-	cache := &api.CodespaceComponent{ObjectMeta: metav1.ObjectMeta{Name: cacheName, Labels: map[string]string{e2eRunLabel: cluster.runID}}}
-	cacheSpec := testCacheComponent(cacheName, "").Spec
-	cacheSpec.DisplayName, cacheSpec.Cache.MaxSize = "Lifecycle E2E cache", "4GiB"
-	cacheSpec.Cache.Storage.VolumeSize = "5Gi"
-	cacheSpec.Cache.Upstreams = map[string]api.CacheUpstream{
+	imageMirror := &api.CodespaceComponent{ObjectMeta: metav1.ObjectMeta{Name: imageMirrorName, Labels: map[string]string{e2eRunLabel: cluster.runID}}}
+	imageMirrorSpec := testImageMirrorComponent(imageMirrorName, "").Spec
+	imageMirrorSpec.DisplayName, imageMirrorSpec.Cache.MaxSize = "Lifecycle E2E image mirror", "4GiB"
+	imageMirrorSpec.Cache.Storage.VolumeSize = "5Gi"
+	imageMirrorSpec.Cache.Upstreams = map[string]api.CacheUpstream{
 		"docker.io": {Allow: []string{"library/debian*"}},
 		"ghcr.io":   {Allow: []string{"devcontainers/features/common-utils*"}},
 	}
-	require.NoError(t, admin.saveComponent(ctx, cache, adminComponentWrite{adminWriteIdentity: adminWriteIdentity{Name: cacheName}, Spec: cacheSpec}, true))
+	require.NoError(t, admin.saveComponent(ctx, imageMirror, adminComponentWrite{adminWriteIdentity: adminWriteIdentity{Name: imageMirrorName}, Spec: imageMirrorSpec}, true))
+	buildCache := &api.CodespaceComponent{ObjectMeta: metav1.ObjectMeta{Name: buildCacheName, Labels: map[string]string{e2eRunLabel: cluster.runID}}}
+	buildCacheSpec := testBuildCacheComponent(buildCacheName, "").Spec
+	buildCacheSpec.DisplayName, buildCacheSpec.Cache.MaxSize = "Lifecycle E2E build cache", "4GiB"
+	buildCacheSpec.Cache.Storage.VolumeSize = "5Gi"
+	require.NoError(t, admin.saveComponent(ctx, buildCache, adminComponentWrite{adminWriteIdentity: adminWriteIdentity{Name: buildCacheName}, Spec: buildCacheSpec}, true))
 
 	require.NoError(t, c.Get(ctx, types.NamespacedName{Name: gatewayName}, gateway))
 	nodePortService := &corev1.Service{
@@ -542,16 +548,17 @@ func testKubernetesProductLifecycle(t *testing.T, usbIPE2E bool) {
 		return admin.saveComponent(ctx, gateway, adminComponentWrite{adminWriteIdentity: adminWriteIdentity{Name: gatewayName}, Spec: gatewaySpec}, false)
 	}))
 
-	for _, name := range []string{gatewayName, cacheName} {
+	// The Runtime selects caches by workload readiness and writer permit, not
+	// just the Deployment replica count.
+	for _, component := range []*api.CodespaceComponent{gateway, imageMirror, buildCache} {
 		require.Eventually(t, func() bool {
-			var deployment appsv1.Deployment
-			if c.Get(ctx, types.NamespacedName{Namespace: managementNamespace, Name: name}, &deployment) != nil {
+			if err := c.Get(ctx, client.ObjectKeyFromObject(component), component); err != nil {
 				return false
 			}
-			return deployment.Status.ObservedGeneration == deployment.Generation && deployment.Spec.Replicas != nil && deployment.Status.ReadyReplicas == *deployment.Spec.Replicas
-		}, 3*time.Minute, time.Second, "component %s did not become ready", name)
+			status, err := admin.componentStatus(ctx, component)
+			return err == nil && status.Available && status.ReadyReplicas == status.DesiredReplicas
+		}, 3*time.Minute, time.Second, "component %s did not become ready", component.Name)
 	}
-	require.NoError(t, c.Get(ctx, types.NamespacedName{Name: cacheName}, cache))
 
 	quota := corev1.ResourceList{
 		corev1.ResourcePods: resource.MustParse("2"), corev1.ResourcePersistentVolumeClaims: resource.MustParse("2"), corev1.ResourceRequestsStorage: resource.MustParse("10Gi"),
@@ -559,8 +566,11 @@ func testKubernetesProductLifecycle(t *testing.T, usbIPE2E bool) {
 	}
 	siteSpec := adminSiteSpec{
 		DisplayName: "Lifecycle E2E site", URL: remote.baseURL, Enabled: true, AcceptCreates: true, StartupConcurrency: 1, CleanupConcurrency: 1,
-		Templates: []api.ResourceReference{{Name: template.Name, UID: template.UID}}, Gateway: api.ResourceReference{Name: gateway.Name, UID: gateway.UID}, Caches: []api.ResourceReference{{Name: cache.Name, UID: cache.UID}},
-		Quota: quota,
+		Templates:    []api.ResourceReference{{Name: template.Name, UID: template.UID}},
+		Gateway:      api.ResourceReference{Name: gateway.Name, UID: gateway.UID},
+		ImageMirrors: []api.ResourceReference{{Name: imageMirror.Name, UID: imageMirror.UID}},
+		BuildCaches:  []api.ResourceReference{{Name: buildCache.Name, UID: buildCache.UID}},
+		Quota:        quota,
 		Network: api.SiteNetwork{Egress: api.SiteEgress{AllowInternet: true, Allow: []api.NetworkDestination{
 			{CIDR: host + "/32", Protocols: []corev1.Protocol{corev1.ProtocolTCP}, Ports: []api.NetworkPort{{Port: int32(port)}}},
 		}}},
@@ -604,12 +614,8 @@ func testKubernetesProductLifecycle(t *testing.T, usbIPE2E bool) {
 	createLog := strings.Join(remote.logs[1], "\n")
 	remote.mu.Unlock()
 	require.Contains(t, createLog, "Dev Container Feature ghcr.io/devcontainers/features/common-utils:2 fetched through mirror")
-	if !strings.Contains(createLog, "[INFO] [build] Published features image cache") {
-		t.Fatalf("Dev Container feature image cache was not published; create log:\n%s", createLog)
-	}
-	if !strings.Contains(createLog, "Import and export features build cache (export failures are non-fatal)") {
-		t.Fatalf("BuildKit registry cache was not configured; create log:\n%s", createLog)
-	}
+	require.Contains(t, createLog, "[INFO] [build] Published features image cache")
+	require.Contains(t, createLog, "Import and export features build cache (export failures are non-fatal)")
 
 	key := types.NamespacedName{Namespace: namespace, Name: "codespace-1"}
 	var codespace api.Codespace
@@ -1187,7 +1193,7 @@ func verifyGatewayPublicEndpoint(ctx context.Context, node string, port int32, d
 	return fmt.Errorf("gateway public endpoint availability %t was not observed; last response was %s", available, lastStatus)
 }
 
-func cleanupLifecycleResources(t *testing.T, c client.Client, managementNamespace, siteName, namespace, templateName, gatewayName, cacheName, externalService string) {
+func cleanupLifecycleResources(t *testing.T, c client.Client, managementNamespace, siteName, namespace, templateName, externalService string, componentNames []string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
@@ -1235,7 +1241,7 @@ func cleanupLifecycleResources(t *testing.T, c client.Client, managementNamespac
 	if c.Get(ctx, types.NamespacedName{Namespace: managementNamespace, Name: externalService}, &service) == nil {
 		_ = c.Delete(ctx, &service, client.Preconditions{UID: &service.UID})
 	}
-	for _, name := range []string{gatewayName, cacheName} {
+	for _, name := range componentNames {
 		var component api.CodespaceComponent
 		if c.Get(ctx, types.NamespacedName{Name: name}, &component) == nil {
 			_ = c.Delete(ctx, &component, client.Preconditions{UID: &component.UID})

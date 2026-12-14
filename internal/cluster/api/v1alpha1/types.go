@@ -71,7 +71,9 @@ type GiteaSiteSpec struct {
 	// +kubebuilder:validation:MaxItems=64
 	Templates []ResourceReference `json:"templates"`
 	Gateway   ResourceReference   `json:"gateway"`
-	Caches    []ResourceReference `json:"caches,omitempty"`
+	// Cache candidates are tried in order, independently for each role.
+	ImageMirrors []ResourceReference `json:"imageMirrors,omitempty"`
+	BuildCaches  []ResourceReference `json:"buildCaches,omitempty"`
 	// Quota is empty when Kubernetes admission alone manages site capacity.
 	Quota   corev1.ResourceList `json:"quota,omitempty"`
 	Network SiteNetwork         `json:"network,omitempty"`
@@ -264,12 +266,12 @@ type GatewaySSHAuth struct {
 	MaxAttemptsPerIPCodespace int32 `json:"maxAttemptsPerIPCodespace"`
 	// +kubebuilder:validation:Minimum=1
 	MaxAttemptsPerPublicKey int32 `json:"maxAttemptsPerPublicKey"`
-	// +kubebuilder:validation:Pattern=`^[0-9]+(ns|us|ms|s|m|h)$`
+	// +kubebuilder:validation:Pattern=`^([0-9]+ms|[0-9]+(\.[0-9]+)?(s|m|h))$`
 	FailureWindow string `json:"failureWindow"`
 }
 
 type GatewaySSHSettings struct {
-	// +kubebuilder:validation:Pattern=`^[0-9]+(ns|us|ms|s|m|h)$`
+	// +kubebuilder:validation:Pattern=`^([0-9]+ms|[0-9]+(\.[0-9]+)?(s|m|h))$`
 	HandshakeTimeout string `json:"handshakeTimeout"`
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=1024
@@ -278,11 +280,11 @@ type GatewaySSHSettings struct {
 }
 
 type GatewaySessions struct {
-	// +kubebuilder:validation:Pattern=`^[0-9]+(ns|us|ms|s|m|h)$`
+	// +kubebuilder:validation:Pattern=`^([0-9]+ms|[0-9]+(\.[0-9]+)?(s|m|h))$`
 	TTL string `json:"ttl"`
-	// +kubebuilder:validation:Pattern=`^[0-9]+(ns|us|ms|s|m|h)$`
+	// +kubebuilder:validation:Pattern=`^([0-9]+ms|[0-9]+(\.[0-9]+)?(s|m|h))$`
 	IdleTimeout string `json:"idleTimeout"`
-	// +kubebuilder:validation:Pattern=`^[0-9]+(ns|us|ms|s|m|h)$`
+	// +kubebuilder:validation:Pattern=`^([0-9]+ms|[0-9]+(\.[0-9]+)?(s|m|h))$`
 	RevalidateInterval string `json:"revalidateInterval"`
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=10000
@@ -335,6 +337,7 @@ type CacheS3Storage struct {
 }
 
 type CacheStorage struct {
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="cache storage driver is immutable"
 	// +kubebuilder:validation:Enum=filesystem;s3
 	Driver string `json:"driver"`
 	// VolumeSize is the persistent volume capacity. Cache eviction is governed
@@ -354,16 +357,16 @@ type CacheComponentSpec struct {
 	Enabled bool         `json:"enabled"`
 	Storage CacheStorage `json:"storage"`
 	MaxSize string       `json:"maxSize,omitempty"`
-	// +kubebuilder:validation:Pattern=`^[0-9]+(ns|us|ms|s|m|h)$`
+	// +kubebuilder:validation:Pattern=`^([0-9]+ms|[0-9]+(\.[0-9]+)?(s|m|h))$`
 	MaxAge string `json:"maxAge"`
-	// +kubebuilder:validation:Pattern=`^[0-9]+(ns|us|ms|s|m|h)$`
+	// +kubebuilder:validation:Pattern=`^([0-9]+ms|[0-9]+(\.[0-9]+)?(s|m|h))$`
 	GCInterval string                   `json:"gcInterval"`
 	Upstreams  map[string]CacheUpstream `json:"upstreams,omitempty"`
 	Proxy      *OutboundProxy           `json:"proxy,omitempty"`
 }
 
 type CodespaceComponentSpec struct {
-	// +kubebuilder:validation:Enum=gateway;cache
+	// +kubebuilder:validation:Enum=gateway;image-mirror;build-cache
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="component role is immutable"
 	Role string `json:"role"`
 	// +kubebuilder:validation:MinLength=1
@@ -386,6 +389,7 @@ type CodespaceComponentStatus struct {
 // +kubebuilder:subresource:status
 // +kubebuilder:validation:XValidation:rule="size(self.metadata.name) <= 50 && !self.metadata.name.contains('.')",message="component name must be a Kubernetes DNS label of at most 50 characters"
 // +kubebuilder:validation:XValidation:rule="self.spec.role == 'gateway' ? has(self.spec.gateway) && !has(self.spec.cache) : has(self.spec.cache) && !has(self.spec.gateway)",message="component role must select exactly one configuration"
+// +kubebuilder:validation:XValidation:rule="(self.spec.role == 'image-mirror') == (has(self.spec.cache) && has(self.spec.cache.upstreams) && size(self.spec.cache.upstreams) > 0)",message="only image mirrors require upstream registries"
 type CodespaceComponent struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`

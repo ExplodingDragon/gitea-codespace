@@ -1,9 +1,9 @@
 # Build caching
 
-Remote build caching reuses build results between Codespaces. The administrator
-assigns a Cache to the site and enables **Remote build cache** in the environment
-template. The setting is off by default and is saved when an instance is created;
-later template changes apply to new instances.
+Remote build caching reuses build results between Codespaces. To enable it, an
+administrator assigns a build cache to the site and turns on **Remote build
+cache** in the environment template. This setting is off by default. Each
+instance keeps the template setting it had at creation.
 
 ## Configure a repository
 
@@ -23,11 +23,15 @@ permits it. This controls platform-added BuildKit cache imports and exports and
 Feature image reuse and publishing for Dockerfile, Compose, and generated build
 stages. Explicit Dev Container `build.cacheFrom`, Compose cache settings, and
 build options keep their standard behavior. Public image mirrors and certificate
-trust operate independently.
+trust operate independently. If no build cache is available when a Codespace is
+created, it builds locally.
 
 ## Sharing and credentials
 
-Build caches are shared by the same user across repositories within a Gitea site.
+A build cache can reuse results across repositories for the same site UID and
+user ID. Recreating the site starts a separate cache namespace even if its
+name stays the same.
+
 Matching Feature build inputs reuse completed images; BuildKit cache references
 are separate by repository and build configuration. This improves reuse without
 one repository overwriting another's build-layer cache.

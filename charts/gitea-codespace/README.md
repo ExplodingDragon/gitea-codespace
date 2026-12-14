@@ -2,7 +2,7 @@
 
 This chart installs Codespace Manager and its administration service. Use the
 administration page to connect Gitea and configure workspace environments,
-Gateway, and Cache components.
+Gateways, image mirrors, and build caches.
 
 ## Requirements
 
@@ -281,13 +281,13 @@ when Internet access is enabled. CIDR rules apply to destination IP addresses,
 so account for the addresses a hostname resolves to. Successful Manager
 registration verifies its control connection, not the Runtime's outbound path.
 
-Gateway, Manager, Cache, and cluster DNS retain their required connections.
+Gateway, Manager, both cache services, and cluster DNS retain their required connections.
 The same-site switch permits bidirectional TCP/UDP between Runtime Pods,
 including different users' Codespaces. Changes apply to existing and new Pods
 through the cluster's NetworkPolicy controller. The network plugin must enforce
 `endPort` for port ranges; existing connections may survive a policy update.
 NetworkPolicy does not isolate a Pod from its resident node, and a permitted
-proxy or Cache makes its own upstream connections. Keep their access rules
+proxy or image mirror makes its own upstream connections. Keep their access rules
 appropriate for the services they expose.
 
 ### Verify
@@ -303,7 +303,7 @@ appropriate for the services they expose.
 
 ### Component availability
 
-Gateway and Cache reconnect automatically after a Manager leader change.
+Gateway, image mirrors, and build caches reconnect after a Manager leader change.
 Existing traffic can continue while the current permit is valid, but requests
 that need fresh authorization may temporarily return HTTP 503. If a component
 stays unready, check the `codespace-manager` Lease in the management namespace,
@@ -346,12 +346,34 @@ the Dev Container.
 - Check HTTPS access to the required public and enterprise services from the
   primary container, then repeat after stop and resume to verify its trust bundle.
 
+### Image mirrors
+
+In **Components**, create an **Image mirror** for public OCI images and Dev
+Container Features. Add at least one upstream registry and its allowed
+repositories. An exact name such as `library/debian` selects one repository;
+`devcontainers/*` matches a prefix. Workspaces have read-only access. The mirror
+contacts the upstream without forwarding workspace credentials, so configure
+its outbound proxy and allowed repositories accordingly.
+
+In the site settings, select **Image mirrors** in priority order. Manager picks
+the first available mirror when creating a workspace. Include the same required
+upstreams on each fallback mirror: the list selects one service, not a chain of
+per-registry rules. If the mirror is unavailable or a pull fails, the Runtime
+uses the original registry, subject to the site's network policy, authentication
+and certificate trust. Dockerfile references such as `FROM` are resolved by
+BuildKit separately.
+
 ### Remote build cache
 
-Assign a Cache to the site, then enable **Remote build cache** on the environment
-template (`runtime.devContainer.buildCache`). It is off by default and is saved
-in each new instance's configuration snapshot. Public image mirrors operate
-independently, so a Cache can serve mirrors with remote build caching disabled.
+Create a **Build cache** and select it under **Build caches** on the site.
+Manager chooses the first available service in this list independently of the
+image mirror. Both lists are optional; a site with just a Gateway can build
+locally and pull directly from upstream registries.
+
+Enable **Remote build cache** on the environment template
+(`runtime.devContainer.buildCache`). It is off by default and is saved in each
+new instance's configuration snapshot. Turning it off leaves image pulls through
+the site's mirror available.
 
 Build caches are private to a site UID and user ID. Within that scope, identical
 Feature build inputs reuse the completed image across repositories. BuildKit
@@ -368,44 +390,41 @@ through the maintenance policy below.
 
 ### Cache maintenance
 
-Cache is cluster-internal and uses Manager's internal CA. Use a persistent
-volume for the local backend or shared object storage for the S3 backend.
+Each mirror or build cache runs one registry inside the cluster using Manager's
+internal CA. Budget resources, storage and retention separately for each
+component. Use a PVC for filesystem storage or an S3 bucket with an appropriate
+prefix. To change the storage driver or an existing PVC's StorageClass, create a
+replacement and update the site's selection. The component's role and driver are
+fixed at creation so an edit cannot silently replace its storage.
 
-To delete a Cache, remove it from every site that references it, disable it,
-and wait for the writer lease to expire (up to 30 seconds after the last
-renewal). Then delete it in the administration interface. Waiting prevents a
-new writer from taking over storage while the old writer still has permission
-to use it. Deleting a filesystem Cache also removes its PVC.
+To expand a PVC, first check that the StorageClass supports expansion. To
+reduce disk usage, lower the maximum cache size; the PVC keeps its allocated
+capacity.
 
-The maximum cache size covers committed blobs in both build and mirror storage.
-It is a soft limit checked during maintenance; the free-space reserve checks
-actual filesystem space, including temporary uploads. Retention age is measured
-from repository updates, not reads. Under disk pressure, already cached digests
-remain readable, while mirror tag refreshes and cache misses fall back upstream.
+The maximum size is a soft limit on the component's committed blobs, checked
+during cleanup. Retention age is measured from repository updates, not reads.
+The filesystem reserve also accounts for temporary uploads. Under disk pressure,
+the mirror serves only locally cached digests. For a tag or a miss, the Runtime
+retries the original registry.
 
-Cleanup checks for reclaimable data before pausing new use of that Cache.
-Existing uploads can continue while their credentials remain valid; cleanup
-starts after that window and has a limited duration. When a Cache is unavailable,
-including when its access credentials cannot be prepared safely, new workspaces
-use another available Cache or continue without cache acceleration. Direct image
-pulls and OCI Feature downloads through a mirror fall back to the original
-registry after two minutes without progress; ongoing transfers can take longer.
-Feature image cache transfers use the same idle deadline, and cache publishing
-failures preserve the built image.
-Dockerfile image references are resolved by BuildKit; build-layer cache reuse
-and direct image mirroring are separate paths. Direct registry access still
-follows the site's outbound network policy and the registry's authentication and
-certificate requirements.
+Maintenance pauses new use of the affected component while existing credentials
+expire. New workspaces use the next available candidate of that role or proceed
+without that acceleration. Direct mirror pulls and Feature image transfers time
+out after two minutes without progress. A failed cache export preserves the local
+build result.
 
-The StorageClass of a Cache PVC is selected when the PVC is created and then
-becomes part of the running storage configuration. The administration page
-shows the actual class for an existing PVC; changing it requires creating a new
-Cache and rebinding the site because Kubernetes does not migrate an existing
-PVC between StorageClasses. Cache data is reproducible, so this operation does
-not require a data migration workflow.
+Disable a component to stop new grants and scale its Deployment to zero while
+keeping its credentials and storage. Re-enable it to reuse the data. To delete
+it, remove all site references, disable it and wait for its writer lease to
+expire (up to 30 seconds from the last renewal). **Deleting a filesystem cache
+also deletes its PVC.** The StorageClass reclaim policy determines what happens
+to the backing volume. For S3, manage retained objects under the component's
+prefix in the bucket.
 
-Check connectivity from a Runtime Pod to the Cache Service's `443/https`
-endpoint when diagnosing cache access.
+For an enabled but unavailable component, check its Deployment, the last
+heartbeat and the `cache-owner-<component-name>` Lease. A stopped writer's last
+usage report can remain visible after its lease expires. Verify that the Runtime
+Pod can reach the selected Service on `443/https`.
 
 ## Enable Kata USB/IP
 
@@ -540,6 +559,12 @@ lifecycle.
   mounted workspace filesystem, accounting for any shared storage.
 
 ## Upgrade
+
+If a site uses a single `cache` component for both roles, record its settings
+and detach it from all sites before applying the new CRDs. Disable it and wait
+for the writer to stop before deleting it. After upgrading, configure image
+mirrors and build caches separately. Cache data is repopulated on demand;
+workspace PVCs are independent.
 
 Helm does not upgrade CRDs placed in the chart's `crds` directory. Apply the
 CRDs from the target chart version before upgrading Manager so the API server

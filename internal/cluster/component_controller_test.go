@@ -11,6 +11,7 @@ import (
 
 	"gitea.dev/codespace/internal/certificates"
 	api "gitea.dev/codespace/internal/cluster/api/v1alpha1"
+	configpkg "gitea.dev/codespace/internal/config"
 	"gitea.dev/codespace/internal/healthcheck"
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
@@ -30,13 +31,13 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
-func TestComponentReconcilerMaterializesGatewayAndCache(t *testing.T) {
+func TestComponentReconcilerMaterializesGatewayAndBuildCache(t *testing.T) {
 	ctx := t.Context()
 	namespace := "codespace-system"
 	gateway := testGatewayComponent("gateway", "gateway-uid")
 	gateway.Spec.Gateway.HTTPExposure = api.GatewayHTTPExposure{Mode: "ingress", Ingress: &api.GatewayIngressExposure{ClassName: "nginx", TLS: api.GatewayIngressTLS{Source: "secret", SecretName: "wildcard-tls"}}}
 	gateway.Spec.Gateway.SSHExposure = api.GatewaySSHExposure{Mode: "loadBalancer"}
-	cache := testCacheComponent("cache", "cache-uid")
+	cache := testBuildCacheComponent("cache", "cache-uid")
 	cache.Spec.Cache.Proxy = &api.OutboundProxy{HTTPProxy: "http://proxy.example:3128", CABundle: string(newTestIdentityAuthority(t).authority.RootPEM())}
 	ingressClass := &networkingv1.IngressClass{ObjectMeta: metav1.ObjectMeta{Name: "nginx"}, Spec: networkingv1.IngressClassSpec{Controller: "k8s.io/ingress-nginx"}}
 	tlsSecret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "wildcard-tls", Namespace: namespace}, Type: corev1.SecretTypeTLS, Data: map[string][]byte{corev1.TLSCertKey: []byte("certificate"), corev1.TLSPrivateKeyKey: []byte("private-key")}}
@@ -55,7 +56,7 @@ func TestComponentReconcilerMaterializesGatewayAndCache(t *testing.T) {
 		var service corev1.Service
 		require.NoError(t, c.Get(ctx, key, &service))
 		require.Equal(t, string(component.UID), service.Spec.Selector[ComponentUIDLabel])
-		if component.Spec.Role == "gateway" {
+		if component.Spec.Role == configpkg.RoleGateway {
 			require.Equal(t, corev1.ServiceTypeClusterIP, service.Spec.Type)
 			require.Equal(t, []corev1.ServicePort{{Name: "http", Port: 80, TargetPort: intstr.FromString("http"), AppProtocol: ptr.To("http")}, {Name: "ssh", Port: 22, TargetPort: intstr.FromString("ssh")}}, service.Spec.Ports)
 		} else {
@@ -81,7 +82,7 @@ func TestComponentReconcilerMaterializesGatewayAndCache(t *testing.T) {
 		require.Equal(t, "/healthz", container.LivenessProbe.HTTPGet.Path)
 		require.Equal(t, intstr.FromString("health"), container.LivenessProbe.HTTPGet.Port)
 		require.Equal(t, int32(10), container.LivenessProbe.PeriodSeconds)
-		if component.Spec.Role == "gateway" {
+		if component.Spec.Role == configpkg.RoleGateway {
 			require.Equal(t, int32(2), ptr.Deref(deployment.Spec.Replicas, int32(0)))
 			require.Equal(t, appsv1.RollingUpdateDeploymentStrategyType, deployment.Spec.Strategy.Type)
 			require.Equal(t, intstr.FromInt(0), *deployment.Spec.Strategy.RollingUpdate.MaxUnavailable)
@@ -89,6 +90,7 @@ func TestComponentReconcilerMaterializesGatewayAndCache(t *testing.T) {
 			require.Len(t, deployment.Spec.Template.Spec.Affinity.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution, 1)
 		} else {
 			require.Contains(t, container.Ports, corev1.ContainerPort{Name: cacheHTTPSPortName, ContainerPort: 8443})
+			require.Equal(t, []string{"cache", "--id", component.Name}, container.Args)
 			require.Contains(t, container.VolumeMounts, corev1.VolumeMount{Name: "cache-secret", MountPath: certificates.ProxyCABundlePath, SubPath: proxyCAKey, ReadOnly: true})
 			require.Equal(t, int32(1), ptr.Deref(deployment.Spec.Replicas, int32(0)))
 			require.Equal(t, appsv1.RecreateDeploymentStrategyType, deployment.Spec.Strategy.Type)
@@ -98,6 +100,11 @@ func TestComponentReconcilerMaterializesGatewayAndCache(t *testing.T) {
 		var policy networkingv1.NetworkPolicy
 		require.NoError(t, c.Get(ctx, key, &policy))
 		require.Equal(t, string(component.UID), policy.Spec.PodSelector.MatchLabels[ComponentUIDLabel])
+		if configpkg.IsCacheRole(component.Spec.Role) {
+			peer := policy.Spec.Ingress[0].From[0]
+			require.Equal(t, "runtime", peer.PodSelector.MatchLabels[ComponentLabel])
+			require.Equal(t, SiteUIDLabel, peer.NamespaceSelector.MatchExpressions[0].Key)
+		}
 
 		identity := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: component.Name + "-identity", Namespace: namespace}}
 		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(identity), identity))
@@ -109,14 +116,14 @@ func TestComponentReconcilerMaterializesGatewayAndCache(t *testing.T) {
 		require.Equal(t, "spiffe://codespace/"+component.Spec.Role+"/"+string(component.UID), certificate.URIs[0].String())
 
 		credentialName := component.Name + "-cache"
-		if component.Spec.Role == "gateway" {
+		if component.Spec.Role == configpkg.RoleGateway {
 			credentialName = component.Name + "-ssh-host-key"
 		}
 		var credential corev1.Secret
 		require.NoError(t, c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: credentialName}, &credential))
 		require.True(t, metav1.IsControlledBy(&credential, component))
 		require.Equal(t, string(component.UID), credential.Labels[ComponentUIDLabel])
-		if component.Spec.Role == "cache" {
+		if configpkg.IsCacheRole(component.Spec.Role) {
 			var registryTLS corev1.Secret
 			require.NoError(t, c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: cacheRegistryTLSSecretName(component.Name)}, &registryTLS))
 			require.True(t, metav1.IsControlledBy(&registryTLS, component))
@@ -132,7 +139,7 @@ func TestComponentReconcilerMaterializesGatewayAndCache(t *testing.T) {
 				Items: []corev1.KeyToPath{{Key: "tls.crt", Path: "tls.crt"}, {Key: "tls.key", Path: "tls.key"}},
 			}}})
 		}
-		if component.Spec.Role == "gateway" {
+		if component.Spec.Role == configpkg.RoleGateway {
 			require.Len(t, credential.Data[gatewaySessionKey], 32)
 			var budget policyv1.PodDisruptionBudget
 			require.NoError(t, c.Get(ctx, key, &budget))
@@ -172,17 +179,10 @@ func TestComponentReconcilerMaterializesGatewayAndCache(t *testing.T) {
 	require.NoError(t, c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: gateway.Name}, &gatewayDeployment))
 	require.Equal(t, int32(1), ptr.Deref(gatewayDeployment.Spec.Replicas, int32(0)))
 	require.Nil(t, gatewayDeployment.Spec.Template.Spec.Affinity)
-
-	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(cache), cache))
-	cache.Spec.Cache.Storage = api.CacheStorage{Driver: "s3", S3: api.CacheS3Storage{Region: "test", Bucket: "codespace"}}
-	require.NoError(t, c.Update(ctx, cache))
-	_, err = reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cache)})
-	require.NoError(t, err)
-	require.True(t, apierrors.IsNotFound(c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: cache.Name}, &claim)))
 }
 
 func TestComponentReconcilerRejectsCredentialOwnershipConflict(t *testing.T) {
-	component := testCacheComponent("cache", "cache-uid")
+	component := testBuildCacheComponent("cache", "cache-uid")
 	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: component.Name + "-cache", Namespace: "codespace-system"}}
 	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(component, secret).Build()
 	reconciler := &ComponentReconciler{Client: c, ManagementNamespace: secret.Namespace, PlatformImage: "localhost/codespace@sha256:" + strings.Repeat("a", 64), PlatformRevision: "test"}
@@ -191,24 +191,59 @@ func TestComponentReconcilerRejectsCredentialOwnershipConflict(t *testing.T) {
 	require.ErrorContains(t, err, "credential ownership conflicts")
 }
 
-func TestComponentReconcilerRejectsCacheStorageClassChange(t *testing.T) {
-	component := testCacheComponent("cache", "cache-uid")
-	component.Spec.Cache.Storage.StorageClassName = "fast"
-	claim := managedCacheVolume(component, "slow")
-	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(claim).Build()
-	reconciler := &ComponentReconciler{Client: c, ManagementNamespace: claim.Namespace}
-	require.EqualError(t, reconciler.reconcileCacheVolume(t.Context(), component), `cache volume storage class is "slow", but configuration requests "fast"; storage class is immutable after PVC creation`)
+func TestComponentReconcilerScalesDownCache(t *testing.T) {
+	ctx := t.Context()
+	component := testImageMirrorComponent("mirror", "mirror-uid")
+	namespace := "codespace-system"
+	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithStatusSubresource(component).WithObjects(component).Build()
+	reconciler := &ComponentReconciler{
+		Client: c, Identity: newTestIdentityAuthority(t), ManagementNamespace: namespace,
+		ManagerURL: "https://manager.codespace-system.svc:8443", ManagerIdentity: "spiffe://codespace/manager/namespace-uid",
+		PlatformImage: "localhost/codespace@sha256:" + strings.Repeat("a", 64), PlatformRevision: "test",
+	}
+	request := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(component)}
+	key := types.NamespacedName{Namespace: namespace, Name: component.Name}
+	secretKey := types.NamespacedName{Namespace: namespace, Name: component.Name + "-cache"}
+	_, err := reconciler.Reconcile(ctx, request)
+	require.NoError(t, err)
+	var credential corev1.Secret
+	require.NoError(t, c.Get(ctx, secretKey, &credential))
+
+	require.NoError(t, c.Get(ctx, request.NamespacedName, component))
+	component.Spec.Cache.Enabled = false
+	require.NoError(t, c.Update(ctx, component))
+	_, err = reconciler.Reconcile(ctx, request)
+	require.NoError(t, err)
+	var deployment appsv1.Deployment
+	require.NoError(t, c.Get(ctx, key, &deployment))
+	require.Equal(t, int32(0), ptr.Deref(deployment.Spec.Replicas, -1))
+	require.NoError(t, c.Get(ctx, key, &corev1.PersistentVolumeClaim{}))
+	var retained corev1.Secret
+	require.NoError(t, c.Get(ctx, secretKey, &retained))
+	require.Equal(t, credential.Data, retained.Data)
+	require.NoError(t, c.Get(ctx, request.NamespacedName, component))
+	condition := meta.FindStatusCondition(component.Status.Conditions, "Available")
+	require.NotNil(t, condition)
+	require.Equal(t, metav1.ConditionFalse, condition.Status)
+	require.Equal(t, "Disabled", condition.Reason)
 }
 
-func TestComponentReconcilerKeepsDefaultStorageClassOnExistingCacheVolume(t *testing.T) {
-	component := testCacheComponent("cache", "cache-uid")
+func TestCacheVolumeReconciliation(t *testing.T) {
+	ctx := t.Context()
+	component := testBuildCacheComponent("cache", "cache-uid")
 	claim := managedCacheVolume(component, "slow")
 	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(claim).Build()
 	reconciler := &ComponentReconciler{Client: c, ManagementNamespace: claim.Namespace}
-	require.NoError(t, reconciler.reconcileCacheVolume(t.Context(), component))
-	var updated corev1.PersistentVolumeClaim
-	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(claim), &updated))
-	require.Equal(t, "slow", ptr.Deref(updated.Spec.StorageClassName, ""))
+	for _, size := range []struct{ requested, expected string }{{"1Gi", "2Gi"}, {"3Gi", "3Gi"}} {
+		component.Spec.Cache.Storage.VolumeSize = size.requested
+		require.NoError(t, reconciler.reconcileCacheVolume(ctx, component))
+		var updated corev1.PersistentVolumeClaim
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(claim), &updated))
+		require.Equal(t, size.expected, updated.Spec.Resources.Requests.Storage().String())
+		require.Equal(t, "slow", *updated.Spec.StorageClassName)
+	}
+	component.Spec.Cache.Storage.StorageClassName = "fast"
+	require.ErrorContains(t, reconciler.reconcileCacheVolume(ctx, component), "storage class is immutable")
 }
 
 func TestComponentReconcilerWaitsForCertManagerTLSSecret(t *testing.T) {

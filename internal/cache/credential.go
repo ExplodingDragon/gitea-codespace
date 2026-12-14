@@ -11,29 +11,22 @@ import (
 	"fmt"
 	"strings"
 	"time"
-
-	configpkg "gitea.dev/codespace/internal/config"
 )
 
 type credentialClaims struct {
 	CacheID   string `json:"c"`
 	Namespace string `json:"n"`
-	Policy    uint8  `json:"p"`
 	Expires   int64  `json:"e"`
 }
 
-// SignCredential creates a short-lived registry credential scoped to one
-// cache namespace. Each cache has a distinct key, so validation does not
-// require a Manager round trip.
-func SignCredential(secret []byte, cacheID, namespace string, policy configpkg.CachePolicy, expires time.Time) (string, error) {
+// SignCredential creates a short-lived credential for one cache component.
+// The component role determines the permitted repository paths. A mirror
+// credential has an empty namespace; a build credential includes its private
+// namespace. Each cache has a distinct key, so validation does not require a
+// Manager round trip.
+func SignCredential(secret []byte, cacheID, namespace string, expires time.Time) (string, error) {
 	claims := credentialClaims{CacheID: cacheID, Namespace: namespace, Expires: expires.Unix()}
-	if policy.Public {
-		claims.Policy |= 1
-	}
-	if policy.Build {
-		claims.Policy |= 2
-	}
-	if len(secret) < 32 || cacheID == "" || namespace == "" || claims.Policy == 0 || !expires.After(time.Now()) {
+	if len(secret) < 32 || cacheID == "" || !expires.After(time.Now()) {
 		return "", fmt.Errorf("invalid cache credential claims")
 	}
 	payload, err := json.Marshal(claims)
@@ -45,8 +38,8 @@ func SignCredential(secret []byte, cacheID, namespace string, policy configpkg.C
 	return base64.RawURLEncoding.EncodeToString(payload) + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil)), nil
 }
 
-// VerifyCredential checks the token locally and returns the build namespace
-// and permissions for build caches and public mirrors.
+// VerifyCredential checks the token locally. Authorization of the namespace
+// is performed by the cache service according to its configured role.
 func VerifyCredential(secret []byte, cacheID, token string, now time.Time) (Session, error) {
 	payloadText, signatureText, ok := strings.Cut(token, ".")
 	if !ok || len(secret) < 32 {
@@ -66,8 +59,8 @@ func VerifyCredential(secret []byte, cacheID, token string, now time.Time) (Sess
 		return Session{}, fmt.Errorf("invalid cache credential")
 	}
 	var claims credentialClaims
-	if err := json.Unmarshal(payload, &claims); err != nil || claims.CacheID != cacheID || claims.Namespace == "" || claims.Policy == 0 || claims.Expires <= now.Unix() {
+	if err := json.Unmarshal(payload, &claims); err != nil || claims.CacheID != cacheID || claims.Expires <= now.Unix() {
 		return Session{}, fmt.Errorf("expired or invalid cache credential")
 	}
-	return Session{CacheID: claims.CacheID, Namespace: claims.Namespace, Policy: configpkg.CachePolicy{Public: claims.Policy&1 != 0, Build: claims.Policy&2 != 0}, ExpiresAt: time.Unix(claims.Expires, 0)}, nil
+	return Session{Namespace: claims.Namespace, ExpiresAt: time.Unix(claims.Expires, 0)}, nil
 }

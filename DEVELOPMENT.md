@@ -28,7 +28,7 @@ by CI.
 | ------------------ | ----------------------------------------------------------- |
 | `cmd`              | Process entry points                                        |
 | `devcontainer`     | Dev Container specification parsing and execution           |
-| `internal`         | Manager, Agent, Gateway, Cache, and platform implementation |
+| `internal`         | Manager, Agent, Gateway, image mirrors, and build caches     |
 | `web`              | Administration interface                                    |
 | `providers`        | Independently built official Web IDE images                 |
 | `charts`, `deploy` | Helm resources, CRDs, and platform image                    |
@@ -44,7 +44,7 @@ Use the public Make targets because CI runs the same commands.
 | Command              | Purpose                                                                   |
 | -------------------- | ------------------------------------------------------------------------- |
 | `make format`        | Format platform Go, shell, protobuf, and administration frontend sources   |
-| `make lint`          | Check platform sources, generated files, workflows, administration frontend, Helm, and CRDs |
+| `make lint`          | Check code, generated files, workflows, frontend, Helm, and CRDs          |
 | `make test`          | Run all non-E2E Go tests                                                   |
 | `make test-frontend` | Run administration interface tests                                        |
 | `make build`         | Build the frontend and local binary                                       |

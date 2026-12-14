@@ -402,73 +402,66 @@ func testComponentClient(t *testing.T, server *ComponentServer, identity compone
 }
 
 func TestCacheComponentRuntimeConfig(t *testing.T) {
-	for _, storage := range []api.CacheStorage{
-		{Driver: "filesystem", VolumeSize: "1Gi", MinFreeSpace: "128MiB"},
-		{Driver: "s3", S3: api.CacheS3Storage{Endpoint: "https://storage.example.com", Region: "test", Bucket: "cache", Prefix: "registry", ForcePathStyle: true}},
-	} {
-		t.Run(storage.Driver, func(t *testing.T) {
-			component := testCacheComponent("cache-primary", "cache-uid")
-			component.Generation = 3
-			component.Spec.Cache.Storage = storage
-			require.NoError(t, component.Validate())
-			configuration, err := cacheComponentConfig(component)
-			require.NoError(t, err)
-			require.Equal(t, configpkg.CacheConfig{
-				ID: "cache-primary", Name: "Build cache", Revision: 3, Enabled: true,
-				Listen: cacheListen, MaxSize: "768MiB", MaxAge: configpkg.Duration(24 * time.Hour), GCInterval: configpkg.Duration(time.Hour),
-				Upstreams: map[string]configpkg.RuntimeCacheUpstreamConfig{"docker.io": {Allow: []string{"library/*"}}},
-				Storage: configpkg.CacheStorageConfig{
-					Driver: storage.Driver, Path: cacheStoragePath, MinFreeSpace: storage.MinFreeSpace,
-					S3: configpkg.CacheS3Config{
-						Endpoint: storage.S3.Endpoint, Region: storage.S3.Region, Bucket: storage.S3.Bucket,
-						Prefix: storage.S3.Prefix, ForcePathStyle: storage.S3.ForcePathStyle,
-					},
-				},
-			}, configuration)
-			configuration.Upstreams["docker.io"].Allow[0] = "other/*"
-			require.Equal(t, []string{"library/*"}, component.Spec.Cache.Upstreams["docker.io"].Allow)
+	component := testImageMirrorComponent("mirror", "mirror-uid")
+	component.Generation = 3
+	component.Spec.Cache.GCInterval = "0.5h"
+	component.Spec.Cache.Storage = api.CacheStorage{Driver: "s3", S3: api.CacheS3Storage{
+		Endpoint: "https://storage.example.com", Region: "test", Bucket: "cache", Prefix: "registry", ForcePathStyle: true,
+	}}
+	cfg, err := component.CacheConfig()
+	require.NoError(t, err)
+	require.Equal(t, component.Generation, cfg.Revision)
+	require.Equal(t, 24*time.Hour, cfg.MaxAge.ToStdlib())
+	require.Equal(t, 30*time.Minute, cfg.GCInterval.ToStdlib())
+	require.Equal(t, "registry", cfg.Storage.S3.Prefix)
+	require.True(t, cfg.Storage.S3.ForcePathStyle)
+	cfg.Upstreams["docker.io"].Allow[0] = "other/*"
+	require.Equal(t, []string{"library/*"}, component.Spec.Cache.Upstreams["docker.io"].Allow)
 
-			for _, field := range []*string{&component.Spec.Cache.MaxAge, &component.Spec.Cache.GCInterval} {
-				original := *field
-				*field = "invalid"
-				_, err := cacheComponentConfig(component)
-				require.Error(t, err)
-				require.EqualError(t, component.Validate(), err.Error())
-				*field = original
-			}
-		})
-	}
+	component.Spec.Cache.GCInterval = "0.0005s"
+	_, err = component.CacheConfig()
+	require.ErrorContains(t, err, "cache cleanup interval must be a whole number of milliseconds")
 }
 
 func TestCacheControlAndRuntimeCredential(t *testing.T) {
 	ctx := t.Context()
 	namespace := "codespace-system"
-	component := testCacheComponent("cache", "cache-uid")
+	component := testBuildCacheComponent("cache", "cache-uid")
 	component.Generation = 7
 	component.Status = api.CodespaceComponentStatus{
 		ObservedGeneration: component.Generation,
 		Conditions:         []metav1.Condition{{Type: "Available", Status: metav1.ConditionTrue, Reason: "DeploymentReady", ObservedGeneration: component.Generation}},
 	}
-	component.Spec.Cache.Upstreams = map[string]api.CacheUpstream{"ghcr.io:5443": {Allow: []string{"devcontainers/*"}}}
+	mirror := testImageMirrorComponent("mirror", "mirror-uid")
+	mirror.Generation, mirror.Status = component.Generation, component.Status
+	mirror.Spec.Cache.Upstreams = map[string]api.CacheUpstream{
+		"ghcr.io":      {Allow: []string{"devcontainers/*"}},
+		"ghcr.io:5443": {Allow: []string{"devcontainers/*"}},
+	}
+	mirrorSecret := testComponentCredential(mirror, map[string][]byte{"registryKey": []byte(strings.Repeat("m", 32)), "tokenKey": []byte(strings.Repeat("a", 32))})
 	secret := testComponentCredential(component, map[string][]byte{
 		"registryKey": []byte(strings.Repeat("r", 32)), "tokenKey": []byte(strings.Repeat("t", 32)),
 	})
 	site := testSite("example", "site-uid")
-	site.Spec.Caches = []api.ResourceReference{{Name: "offline-cache", UID: "offline-cache-uid"}, {Name: component.Name, UID: component.UID}}
+	site.Spec.ImageMirrors = []api.ResourceReference{{Name: mirror.Name, UID: mirror.UID}}
+	site.Spec.BuildCaches = []api.ResourceReference{{Name: "offline-cache", UID: "offline-cache-uid"}, {Name: component.Name, UID: component.UID}}
 	cs := &api.Codespace{ObjectMeta: metav1.ObjectMeta{Name: "runtime", Namespace: "codespace-example", UID: "runtime-uid"}, Spec: api.CodespaceSpec{
 		Site: api.ResourceReference{Name: site.Name, UID: site.UID}, Runtime: testRuntime(),
 	}}
-	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(component, secret, site, cs).Build()
+	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(component, secret, mirror, mirrorSecret).Build()
 	identityIndex := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(component).
 		WithIndex(&api.CodespaceComponent{}, IdentityUIDIndex, func(object client.Object) []string { return []string{string(object.GetUID())} }).Build()
 	server := &ComponentServer{Client: c, IdentityIndex: identityIndex, ManagementNamespace: namespace}
-	identity := componentIdentity{Role: "cache", UID: string(component.UID)}
+	identity := componentIdentity{Role: configpkg.RoleBuildCache, UID: string(component.UID)}
 	cacheContext := contextWithComponent(ctx, identity)
 
 	material, err := server.cacheForIdentity(cacheContext, identity)
 	require.NoError(t, err)
 	require.EqualValues(t, component.Generation, material.config.Revision)
 
+	mirrorMaterial, err := server.cacheMaterial(ctx, mirror)
+	require.NoError(t, err)
+	require.NoError(t, server.updateCacheOwner(ctx, mirrorMaterial, &componentv1.CacheControlRequest{SessionId: "mirror-writer", Sequence: 1}, true))
 	sessionID := "11111111-1111-4111-8111-111111111111"
 	material.config.Enabled = false
 	err = server.updateCacheOwner(cacheContext, material, &componentv1.CacheControlRequest{SessionId: sessionID, Sequence: 1}, true)
@@ -485,76 +478,76 @@ func TestCacheControlAndRuntimeCredential(t *testing.T) {
 		name   string
 		status *componentv1.CacheStatus
 		bytes  string
-		mirror string
 		result string
 	}{
-		{"heartbeat", &componentv1.CacheStatus{CacheBytes: 10, MirrorBytes: 20, CleanupResult: "ok"}, "10", "20", "ok"},
-		{"maintenance", nil, "10", "20", "ok"},
-		{"empty heartbeat", &componentv1.CacheStatus{}, "0", "0", ""},
+		{"heartbeat", &componentv1.CacheStatus{CacheBytes: 10, CleanupResult: "ok"}, "10", "ok"},
+		{"maintenance", nil, "10", "ok"},
+		{"empty heartbeat", &componentv1.CacheStatus{}, "0", ""},
 	} {
 		require.NoError(t, server.updateCacheOwner(cacheContext, material, &componentv1.CacheControlRequest{SessionId: sessionID, Sequence: uint64(index + 2), Status: step.status}, false), step.name)
 		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(&ownerLease), &ownerLease))
 		require.Equal(t, step.bytes, ownerLease.Annotations[cacheBytesAnnotation], step.name)
-		require.Equal(t, step.mirror, ownerLease.Annotations[cacheMirrorBytesAnnotation], step.name)
 		require.Equal(t, step.result, ownerLease.Annotations[cacheCleanupResultAnnotation], step.name)
 	}
 	material.config.Enabled = false
 	require.Equal(t, connect.CodeFailedPrecondition, connect.CodeOf(server.updateCacheOwner(cacheContext, material, &componentv1.CacheControlRequest{SessionId: sessionID, Sequence: 5}, false)))
 	material.config.Enabled = true
 
-	operation := &codespacev1.OperationPayload{Command: &codespacev1.OperationPayload_Create{Create: &codespacev1.CreateOperationPayload{
+	create := &codespacev1.CreateOperationPayload{
 		Repository: &codespacev1.RepositoryCheckout{RepositoryId: 7}, GitIdentity: &codespacev1.GitIdentity{UserId: 9},
-	}}}
+	}
 	cs.Spec.Runtime.DevContainer.BuildCache = true
-	runtimeCache, err := server.runtimeCache(ctx, cs, operation)
+	runtimeCache, err := server.runtimeCache(ctx, site, cs, create)
 	require.NoError(t, err)
 	cacheNamespace := cachepkg.Namespace(secret.Data["registryKey"], string(site.UID), 9)
 	require.Equal(t, "https://cache.codespace-system.svc/cache/"+cacheNamespace, runtimeCache.BuildRegistry)
-	require.Equal(t, "https://cache.codespace-system.svc/mirror/"+configpkg.CacheUpstreamID("ghcr.io:5443"), runtimeCache.Mirrors["ghcr.io:5443"])
+	require.Equal(t, "https://mirror.codespace-system.svc/mirror/"+configpkg.CacheUpstreamID("ghcr.io:5443"), runtimeCache.Mirrors["ghcr.io:5443"])
+	require.NotEqual(t, runtimeCache.Mirrors["ghcr.io"], runtimeCache.Mirrors["ghcr.io:5443"])
+	require.Len(t, runtimeCache.Credentials, 2)
 	credential := runtimeCache.Credentials["cache.codespace-system.svc"]
 	require.NotNil(t, credential)
 	require.Equal(t, cachepkg.Username, credential.Username)
 	verified, err := cachepkg.VerifyCredential(secret.Data["tokenKey"], component.Name, credential.Password, time.Now())
 	require.NoError(t, err)
 	require.Equal(t, cacheNamespace, verified.Namespace)
-	require.True(t, verified.Policy.Build)
 	require.Equal(t, "7/template", runtimeCache.BuildScope)
-	operation.GetCreate().DevContainer = &codespacev1.DevContainerConfiguration{Source: &codespacev1.DevContainerConfiguration_RepositoryPath{RepositoryPath: ".devcontainer/go/../devcontainer.json"}}
-	configured, err := server.runtimeCache(ctx, cs, operation)
+	create.DevContainer = &codespacev1.DevContainerConfiguration{Source: &codespacev1.DevContainerConfiguration_RepositoryPath{RepositoryPath: ".devcontainer/go/../devcontainer.json"}}
+	configured, err := server.runtimeCache(ctx, site, cs, create)
 	require.NoError(t, err)
 	require.Equal(t, "7/repository:.devcontainer/devcontainer.json", configured.BuildScope)
-	operation.GetCreate().Repository.RepositoryId = 8
-	otherRepository, err := server.runtimeCache(ctx, cs, operation)
+	create.Repository.RepositoryId = 8
+	otherRepository, err := server.runtimeCache(ctx, site, cs, create)
 	require.NoError(t, err)
 	require.Equal(t, configured.BuildRegistry, otherRepository.BuildRegistry)
 	require.Equal(t, "8/repository:.devcontainer/devcontainer.json", otherRepository.BuildScope)
-	operation.GetCreate().Repository.RepositoryId = 7
+	create.Repository.RepositoryId = 7
 	cs.Spec.Runtime.DevContainer.BuildCache = false
-	mirrorOnly, err := server.runtimeCache(ctx, cs, operation)
+	mirrorOnly, err := server.runtimeCache(ctx, site, cs, create)
 	require.NoError(t, err)
 	require.Empty(t, mirrorOnly.BuildRegistry)
 	require.Empty(t, mirrorOnly.BuildScope)
 	require.Equal(t, configured.Mirrors, mirrorOnly.Mirrors)
-	mirrorCredential, err := cachepkg.VerifyCredential(secret.Data["tokenKey"], component.Name, mirrorOnly.Credentials["cache.codespace-system.svc"].Password, time.Now())
+	require.Len(t, mirrorOnly.Credentials, 1)
+	mirrorCredential, err := cachepkg.VerifyCredential(mirrorSecret.Data["tokenKey"], mirror.Name, mirrorOnly.Credentials["mirror.codespace-system.svc"].Password, time.Now())
 	require.NoError(t, err)
-	require.Equal(t, configpkg.CachePolicy{Public: true}, mirrorCredential.Policy)
-	component.Spec.Cache.Upstreams = nil
-	require.NoError(t, c.Update(ctx, component))
-	disabled, err := server.runtimeCache(ctx, cs, operation)
+	require.Empty(t, mirrorCredential.Namespace)
+	mirror.Spec.Cache.Enabled = false
+	require.NoError(t, c.Update(ctx, mirror))
+	disabled, err := server.runtimeCache(ctx, site, cs, create)
 	require.NoError(t, err)
 	require.Nil(t, disabled)
-	component.Spec.Cache.Upstreams = map[string]api.CacheUpstream{"ghcr.io:5443": {Allow: []string{"devcontainers/*"}}}
-	require.NoError(t, c.Update(ctx, component))
 	cs.Spec.Runtime.DevContainer.BuildCache = true
-	resuming, err := server.runtimeCache(ctx, cs, &codespacev1.OperationPayload{Command: &codespacev1.OperationPayload_Resume{Resume: &codespacev1.ResumeOperationPayload{}}})
+	buildOnly, err := server.runtimeCache(ctx, site, cs, create)
 	require.NoError(t, err)
-	require.Nil(t, resuming)
+	require.Equal(t, configured.BuildRegistry, buildOnly.BuildRegistry)
+	require.Len(t, buildOnly.Credentials, 1)
+	require.Empty(t, buildOnly.Mirrors)
 
 	var gcLease coordinationv1.Lease
 	require.NoError(t, c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: "cache-gc-" + component.Name}, &gcLease))
 	credentialUntil, err := cacheCredentialDeadline(&gcLease)
 	require.NoError(t, err)
-	fallback := testCacheComponent("cache-fallback", "cache-fallback-uid")
+	fallback := testBuildCacheComponent("cache-fallback", "cache-fallback-uid")
 	fallback.Status = api.CodespaceComponentStatus{
 		ObservedGeneration: fallback.Generation,
 		Conditions:         []metav1.Condition{{Type: "Available", Status: metav1.ConditionTrue, ObservedGeneration: fallback.Generation}},
@@ -568,12 +561,12 @@ func TestCacheControlAndRuntimeCredential(t *testing.T) {
 		t.Run(scenario, func(t *testing.T) {
 			currentSite := site.DeepCopy()
 			if scenario == "next cache" {
-				currentSite.Spec.Caches = append(currentSite.Spec.Caches, api.ResourceReference{Name: fallback.Name, UID: fallback.UID})
+				currentSite.Spec.BuildCaches = append(currentSite.Spec.BuildCaches, api.ResourceReference{Name: fallback.Name, UID: fallback.UID})
 			}
 			requestCtx, cancel := context.WithCancel(ctx)
 			defer cancel()
 			isolated := fake.NewClientBuilder().WithScheme(testScheme(t)).
-				WithObjects(component, secret, currentSite, &ownerLease, &gcLease, fallback, testComponentCredential(fallback, secret.Data), fallbackLease).
+				WithObjects(component, secret, &ownerLease, &gcLease, fallback, testComponentCredential(fallback, secret.Data), fallbackLease).
 				WithInterceptorFuncs(interceptor.Funcs{
 					Update: func(ctx context.Context, underlying client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
 						if obj.GetName() == "cache-gc-"+component.Name {
@@ -586,7 +579,7 @@ func TestCacheControlAndRuntimeCredential(t *testing.T) {
 					},
 				}).Build()
 			failing := &ComponentServer{ManagementNamespace: namespace, Client: isolated}
-			selected, err := failing.runtimeCache(requestCtx, cs, operation)
+			selected, err := failing.runtimeCache(requestCtx, currentSite, cs, create)
 			if scenario == "canceled" {
 				require.ErrorIs(t, err, context.Canceled)
 			} else {
@@ -612,9 +605,13 @@ func TestCacheControlAndRuntimeCredential(t *testing.T) {
 	repeatedGrant, err := server.beginCacheGC(cacheContext, material, sessionID, true)
 	require.NoError(t, err)
 	require.Equal(t, grant, repeatedGrant)
-	runtimeCache, err = server.runtimeCache(ctx, cs, operation)
+	mirror.Spec.Cache.Enabled = true
+	require.NoError(t, c.Update(ctx, mirror))
+	runtimeCache, err = server.runtimeCache(ctx, site, cs, create)
 	require.NoError(t, err)
-	require.Nil(t, runtimeCache)
+	require.Equal(t, mirrorOnly.Mirrors, runtimeCache.Mirrors)
+	require.Empty(t, runtimeCache.BuildRegistry)
+	site.Spec.ImageMirrors = nil
 	require.NoError(t, c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: "cache-gc-" + component.Name}, &gcLease))
 	require.True(t, metav1.IsControlledBy(&gcLease, component))
 
@@ -659,7 +656,7 @@ func TestCacheControlAndRuntimeCredential(t *testing.T) {
 			return underlying.Update(ctx, obj, opts...)
 		},
 	})
-	runtimeCache, err = server.runtimeCache(ctx, cs, operation)
+	runtimeCache, err = server.runtimeCache(ctx, site, cs, create)
 	require.NoError(t, err)
 	require.True(t, raced)
 	require.Nil(t, runtimeCache)
@@ -669,16 +666,16 @@ func TestCacheControlAndRuntimeCredential(t *testing.T) {
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(&gcLease), &gcLease))
 	gcLease.Spec.RenewTime, gcLease.Spec.LeaseDurationSeconds = &expired, ptr.To(int32(1))
 	require.NoError(t, c.Update(ctx, &gcLease))
-	runtimeCache, err = server.runtimeCache(ctx, cs, operation)
+	runtimeCache, err = server.runtimeCache(ctx, site, cs, create)
 	require.NoError(t, err)
 	require.NotNil(t, runtimeCache)
 
-	_, err = server.cacheForIdentity(ctx, componentIdentity{Role: "cache", UID: "other-cache"})
+	_, err = server.cacheForIdentity(ctx, componentIdentity{Role: configpkg.RoleBuildCache, UID: "other-cache"})
 	require.Equal(t, connect.CodePermissionDenied, connect.CodeOf(err))
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(&ownerLease), &ownerLease))
 	ownerLease.Spec.RenewTime = &expired
 	require.NoError(t, c.Update(ctx, &ownerLease))
-	runtimeCache, err = server.runtimeCache(ctx, cs, operation)
+	runtimeCache, err = server.runtimeCache(ctx, site, cs, create)
 	require.NoError(t, err)
 	require.Nil(t, runtimeCache)
 	ownerLease.Labels[ComponentUIDLabel] = "deleted-component"

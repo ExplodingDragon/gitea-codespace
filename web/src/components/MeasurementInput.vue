@@ -68,6 +68,8 @@ function updateAmount(value: number | null) {
 function updateUnit(value: string) {
   if (amount.value !== null) amount.value = convertMeasurement(amount.value, unit.value, value, props.kind);
   unit.value = value;
+  // A display unit change must not round the saved duration (e.g. one second in hours).
+  if (props.kind === 'duration') return;
   emit('update:modelValue', formatMeasurement(amount.value, unit.value, props.kind));
 }
 </script>

@@ -1,7 +1,7 @@
 // Copyright 2026 The Gitea Authors. All rights reserved.
 // SPDX-License-Identifier: MIT
 
-// Package component connects managed Gateway and Cache workloads to the Manager.
+// Package component connects managed gateways, image mirrors and build caches to the Manager.
 package component
 
 import (
@@ -76,14 +76,14 @@ func (c *CacheComponentClient) ClaimCache(ctx context.Context, owner cachepkg.Ow
 	timer := time.AfterFunc(cacheControlAckTimeout, func() { cancel(context.DeadlineExceeded) })
 	defer timer.Stop()
 	if err := stream.Send(&componentv1.CacheControlRequest{SessionId: owner.ID, Sequence: sequence}); err != nil && !errors.Is(err, io.EOF) {
-		return cachepkg.Claim{}, fmt.Errorf("send cache claim %d: %w", sequence, err)
+		return cachepkg.Claim{}, fmt.Errorf("send cache claim: %w", err)
 	}
 	response, err := stream.Receive()
 	if !timer.Stop() {
-		return cachepkg.Claim{}, fmt.Errorf("cache claim %d: %w", sequence, context.DeadlineExceeded)
+		return cachepkg.Claim{}, fmt.Errorf("cache claim: %w", context.DeadlineExceeded)
 	}
 	if err != nil {
-		return cachepkg.Claim{}, fmt.Errorf("cache claim %d: %w", sequence, err)
+		return cachepkg.Claim{}, fmt.Errorf("cache claim: %w", err)
 	}
 	deadline := sent.Add(time.Duration(response.PermitValidForMilliseconds)*time.Millisecond - time.Second)
 	if response.Sequence != sequence || response.Config.GetId() != owner.CacheID || !response.Config.GetEnabled() || !time.Now().Before(deadline) {
@@ -212,7 +212,7 @@ func (c *CacheComponentClient) send(ctx context.Context, owner cachepkg.Owner, r
 
 func (c *CacheComponentClient) HeartbeatCache(ctx context.Context, owner cachepkg.Owner, status cachepkg.Status) (time.Time, error) {
 	_, deadline, err := c.send(ctx, owner, &componentv1.CacheControlRequest{Status: &componentv1.CacheStatus{
-		CacheBytes: status.CacheBytes, MirrorBytes: status.MirrorBytes, CleanupResult: status.CleanupResult,
+		CacheBytes: status.CacheBytes, CleanupResult: status.CleanupResult,
 	}})
 	return deadline, err
 }

@@ -21,7 +21,7 @@ import (
 
 func TestCacheWriterLeaseLifecycle(t *testing.T) {
 	ctx := t.Context()
-	component := testCacheComponent("cache", "cache-uid")
+	component := testBuildCacheComponent("cache", "cache-uid")
 	client := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(component).Build()
 	server := &ComponentServer{Client: client, ManagementNamespace: "codespace-system"}
 	material := &cacheMaterial{component: component, config: configpkg.CacheConfig{Enabled: true, Revision: component.Generation}}
@@ -38,7 +38,7 @@ func TestCacheWriterLeaseLifecycle(t *testing.T) {
 	require.Equal(t, int32(cacheOwnerTTL/time.Second), ptr.Deref(lease.Spec.LeaseDurationSeconds, 0))
 
 	component.Status = api.CodespaceComponentStatus{}
-	available, err := server.cacheAvailable(ctx, material)
+	available, err := server.cacheWriterReady(ctx, component)
 	require.NoError(t, err)
 	require.False(t, available)
 
@@ -46,7 +46,7 @@ func TestCacheWriterLeaseLifecycle(t *testing.T) {
 		ObservedGeneration: component.Generation,
 		Conditions:         []metav1.Condition{{Type: "Available", Status: metav1.ConditionTrue, ObservedGeneration: component.Generation}},
 	}
-	available, err = server.cacheAvailable(ctx, material)
+	available, err = server.cacheWriterReady(ctx, component)
 	require.NoError(t, err)
 	require.True(t, available)
 

@@ -41,11 +41,7 @@ spec:
             properties:
               acceptCreates:
                 type: boolean
-              caBundle:
-                description: CABundle extends the system trust store for this Gitea
-                  site.
-                type: string
-              caches:
+              buildCaches:
                 items:
                   description: ResourceReference pins an authorization to an object,
                     rather than a reusable name.
@@ -67,6 +63,10 @@ spec:
                   - uid
                   type: object
                 type: array
+              caBundle:
+                description: CABundle extends the system trust store for this Gitea
+                  site.
+                type: string
               cleanupConcurrency:
                 default: 16
                 format: int32
@@ -119,6 +119,30 @@ spec:
                 - name
                 - uid
                 type: object
+              imageMirrors:
+                description: Cache candidates are tried in order, independently for
+                  each role.
+                items:
+                  description: ResourceReference pins an authorization to an object,
+                    rather than a reusable name.
+                  properties:
+                    name:
+                      maxLength: 253
+                      minLength: 1
+                      type: string
+                    uid:
+                      description: |-
+                        UID is a type that holds unique ID values, including UUIDs.  Because we
+                        don't ONLY use UUIDs, this is an alias to string.  Being a type captures
+                        intent and helps make sure that UIDs and names do not get conflated.
+                      maxLength: 128
+                      minLength: 1
+                      type: string
+                  required:
+                  - name
+                  - uid
+                  type: object
+                type: array
               managerID:
                 format: int64
                 minimum: 1

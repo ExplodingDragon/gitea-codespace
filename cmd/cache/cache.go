@@ -28,7 +28,7 @@ func NewCommand() *cobra.Command {
 	var id string
 	command := &cobra.Command{
 		Use:   "cache",
-		Short: "Run a registry cache through the Manager API",
+		Short: "Run an image mirror or build cache configured by the Manager",
 		Args:  cobra.NoArgs,
 		RunE: func(command *cobra.Command, _ []string) error {
 			ctx, stop := signal.NotifyContext(command.Context(), syscall.SIGINT, syscall.SIGTERM)

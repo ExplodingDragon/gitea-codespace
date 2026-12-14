@@ -89,11 +89,16 @@ func TestRuntimeDockerRegistryHosts(t *testing.T) {
 	giteaURL := "https://gitea.example.com"
 	cache := &agentv1.RuntimeCache{
 		BuildRegistry: "https://cache.codespace-system.svc/cache/example",
-		Mirrors:       map[string]string{"ghcr.io": "https://cache.codespace-system.svc/mirror/" + configpkg.CacheUpstreamID("ghcr.io")},
+		Mirrors:       map[string]string{"ghcr.io": "https://mirror.codespace-system.svc/mirror/" + configpkg.CacheUpstreamID("ghcr.io")},
 	}
 	registries, err := dockerRegistryHosts(cache, giteaURL)
 	require.NoError(t, err)
-	require.Equal(t, map[string]struct{}{"gitea.example.com": {}, "cache.codespace-system.svc": {}}, registries)
+	require.Equal(t, map[string]struct{}{"gitea.example.com": {}, "cache.codespace-system.svc": {}, "mirror.codespace-system.svc": {}}, registries)
+
+	cache.BuildRegistry = ""
+	registries, err = dockerRegistryHosts(cache, giteaURL)
+	require.NoError(t, err)
+	require.Equal(t, map[string]struct{}{"gitea.example.com": {}, "mirror.codespace-system.svc": {}}, registries)
 
 	cache.BuildRegistry = "http://cache.codespace-system.svc/cache/example"
 	_, err = dockerRegistryHosts(cache, giteaURL)

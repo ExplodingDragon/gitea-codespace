@@ -18,6 +18,7 @@ import (
 	"connectrpc.com/connect/v2"
 	configpkg "gitea.dev/codespace/internal/config"
 	"gitea.dev/codespace/internal/healthcheck"
+	storagedriver "github.com/distribution/distribution/v3/registry/storage/driver"
 	"github.com/distribution/distribution/v3/registry/storage/driver/filesystem"
 	"github.com/stretchr/testify/require"
 )
@@ -25,8 +26,8 @@ import (
 func TestCacheAuthenticationExpiry(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		key := []byte(strings.Repeat("t", 32))
-		reader := &registryCache{id: "test", tokenKey: key}
-		token, err := SignCredential(key, "test", "repository", configpkg.CachePolicy{Build: true}, time.Now().Add(time.Second))
+		reader := &registryCache{id: "test", role: configpkg.RoleBuildCache, tokenKey: key}
+		token, err := SignCredential(key, "test", "repository", time.Now().Add(time.Second))
 		require.NoError(t, err)
 		_, err = reader.verifyToken(token)
 		require.NoError(t, err)
@@ -80,7 +81,7 @@ func startTestRegistry(t *testing.T, ctx context.Context, control *fakeCacheCont
 	t.Cleanup(server.Close)
 	control.claim = Claim{
 		Config: configpkg.CacheConfig{
-			ID: "test", Enabled: true, Listen: "127.0.0.1:0",
+			ID: "test", Role: configpkg.RoleBuildCache, Enabled: true, Listen: "127.0.0.1:0",
 			Storage: configpkg.CacheStorageConfig{Driver: "filesystem", Path: t.TempDir()},
 		},
 		RegistryKey: "test-key", TokenKey: []byte(strings.Repeat("t", 32)),
@@ -217,7 +218,7 @@ func TestCacheMaintenanceGrant(t *testing.T) {
 					beginSignal: make(chan struct{}), completeSignal: make(chan struct{}),
 				}
 				beginSignal, completeSignal := control.beginSignal, control.completeSignal
-				cache := &registryCache{id: "test", gcInterval: time.Hour, driver: driver}
+				cache := &registryCache{id: "test", gcInterval: time.Hour, drivers: map[string]storagedriver.StorageDriver{"": driver}}
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 				done := make(chan struct{})
