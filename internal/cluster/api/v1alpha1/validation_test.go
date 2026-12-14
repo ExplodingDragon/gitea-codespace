@@ -68,8 +68,10 @@ func TestNativeEnvironmentValidation(t *testing.T) {
 	require.ErrorContains(t, configuration.Validate(), "reserved for the Codespace runtime")
 
 	configuration.Native.DevicePlugins[0].HostAccess.ForwardEnvironment = nil
-	configuration.Native.DevicePlugins[0].HostAccess.Mounts = []runtimeplatform.MountMapping{{SourceScope: "node", Source: "/opt/toolkit", Target: "/var/lib/gitea-codespace/toolkit"}}
-	require.ErrorContains(t, configuration.Validate(), "reserved for the Codespace runtime")
+	for _, target := range []string{"/var/lib/gitea-codespace/toolkit", "/usr/local/bin/gitea-codespace-event", "/dev/net"} {
+		configuration.Native.DevicePlugins[0].HostAccess.Mounts = []runtimeplatform.MountMapping{{SourceScope: "node", Source: "/opt/toolkit", Target: target}}
+		require.ErrorContains(t, configuration.Validate(), "reserved for the Codespace runtime", target)
+	}
 	configuration.Native.DevicePlugins[0].HostAccess.Mounts = []runtimeplatform.MountMapping{{SourceScope: "runtime", Source: "/run/codespace", Target: "/opt/toolkit"}}
 	require.ErrorContains(t, configuration.Validate(), "host mount source")
 	configuration.Native.DevicePlugins[0].HostAccess = runtimeplatform.HostAccess{}

@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { PortsPanel } from '../src/client/PortsPanel.tsx'
 import type { Endpoint, EndpointInput } from '../src/types.ts'
 
-afterEach(cleanup)
+afterEach(() => { cleanup(); vi.unstubAllGlobals() })
 
 describe('Codespace Ports panel', () => {
   it('serializes refresh and mutations while preserving the editor draft', async () => {
@@ -40,6 +40,9 @@ describe('Codespace Ports panel', () => {
     fireEvent.click(screen.getByText('save'))
     expect(await screen.findByText('Reply timed out')).toBeDefined()
     expect(screen.getByDisplayValue('Web application')).toBeDefined()
+    vi.stubGlobal('navigator', { clipboard: { writeText: async () => { throw new Error('Clipboard requires HTTPS') } } })
+    fireEvent.click(screen.getByRole('button', { name: 'copyAddress' }))
+    expect(await screen.findByDisplayValue(endpoint.open_url)).toBeDefined()
     list.mockResolvedValueOnce([{ ...endpoint, label: 'Saved remotely' }])
     fireEvent.click(screen.getByRole('button', { name: 'retry' }))
     expect(await screen.findByText('Saved remotely')).toBeDefined()

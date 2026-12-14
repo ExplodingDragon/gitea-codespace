@@ -6,11 +6,8 @@ level, and stop publishing it. These actions are also available in the command p
 The port list refreshes when opened or when the editor regains focus; a failed
 refresh keeps the previous list and marks its status as out of date.
 Open and copy actions use the workspace opening address, so private ports reuse
-the browser's workspace session. Public ports also offer **Copy Public Address**
-in the context menu for sharing the application's direct address.
+the browser's workspace session. To share a public port directly, choose
+**Codespace: Copy Public Address** from its context menu.
 
-Compatible Kata runtimes also show **USB Devices**, with source groups,
-refresh, attach and detach actions. Local device status refreshes every ten
-seconds while the view is visible and the editor has focus. Establish a named
-USB/IP SSH reverse tunnel before attaching a device. Codespace installs and
-updates the extension automatically.
+Use **Codespace: Copy SSH Command** in the view toolbar to connect from your
+local computer. Codespace installs and updates the extension automatically.

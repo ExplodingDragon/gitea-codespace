@@ -1,12 +1,11 @@
-import { useId, useState } from 'react'
-import { Button, IconLinkOutlineRegular, IconQuestionOutlineRegular, SegmentedTabs, Tooltip } from '@deepseek-ai/dsh-client-ui-primitives'
+import { useState } from 'react'
+import { Button, IconLinkOutlineRegular, IconQuestionOutlineRegular, Tooltip } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { InjectFace, PropsLocale, PropsRuntime, TranslateNS } from '@deepseek-ai/dsh-client-ui-slots'
 import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 import type { SSHConnection } from '../types.ts'
 import { ConnectionHelp } from './ConnectionHelp.tsx'
 import type { ConnectionKey } from './connection-locales.ts'
 import { PortsPanel, type PortsPanelInjected } from './PortsPanel.tsx'
-import { USBPanel, type USBPanelInjected } from './USBPanel.tsx'
 import css from './CodespacePanel.module.css'
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
@@ -18,18 +17,12 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
 export interface CodespacePanelInjected {
   connection: SSHConnection | null
   ports: PortsPanelInjected
-  usb: USBPanelInjected | null
   portsT: TranslateNS<'codespace.ports'>
-  usbT: TranslateNS<'codespace.usb'>
 }
 
 export type CodespacePanelProps = PropsRuntime<'main'> & InjectFace<CodespacePanelInjected> & PropsLocale<'codespace.connection'>
 
-/** One navigation entry owns both tools and their shared connection help. */
-export function CodespacePanel({ connection, ports, usb, portsT, usbT, t }: CodespacePanelProps) {
-  const id = useId()
-  const [tab, setTab] = useState<'ports' | 'usb'>('ports')
-  const [usbVisited, setUSBVisited] = useState(false)
+export function CodespacePanel({ connection, ports, portsT, t }: CodespacePanelProps) {
   const [help, setHelp] = useState(false)
 
   return <section className={css.page} aria-label="Codespace">
@@ -42,20 +35,9 @@ export function CodespacePanel({ connection, ports, usb, portsT, usbT, t }: Code
           </Button>
         </Tooltip>
       </header>
-      {usb && <SegmentedTabs<'ports' | 'usb'> size="sm" className={css.tabs} label="Codespace" value={tab}
-        onChange={(value) => { setTab(value); if (value === 'usb') setUSBVisited(true) }}
-        items={[
-          { value: 'ports', label: portsT('title'), id: `${id}-ports-tab`, panelId: `${id}-ports` },
-          { value: 'usb', label: usbT('title'), id: `${id}-usb-tab`, panelId: `${id}-usb` },
-        ]} />}
-      <div id={`${id}-ports`} role={usb ? 'tabpanel' : undefined} aria-labelledby={usb ? `${id}-ports-tab` : undefined} hidden={tab !== 'ports'}>
-        <PortsPanel {...ports} t={portsT} />
-      </div>
-      {usb && <div id={`${id}-usb`} role="tabpanel" aria-labelledby={`${id}-usb-tab`} hidden={tab !== 'usb'}>
-        {usbVisited && <USBPanel {...usb} active={tab === 'usb'} t={usbT} />}
-      </div>}
+      <PortsPanel {...ports} t={portsT} />
     </div>
-    <ConnectionHelp open={help} onClose={() => { setHelp(false) }} connection={connection} usb={usb !== null} t={t} />
+    <ConnectionHelp open={help} onClose={() => { setHelp(false) }} connection={connection} t={t} />
   </section>
 }
 

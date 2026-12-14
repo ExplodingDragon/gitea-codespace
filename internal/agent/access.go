@@ -8,7 +8,6 @@ package agent
 import (
 	"context"
 	"crypto/ed25519"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -77,62 +76,145 @@ func (s *AccessServer) Access(ctx context.Context, stream agentv1connect.AgentAc
 	if open == nil || open.Ticket == "" {
 		return connect.NewError(connect.CodeInvalidArgument, "first access frame must open one capability")
 	}
-	target, state, secrets, capability, endpoint, err := s.Runtime.authorize(open)
+	runtime := s.Runtime
+	access, err := runtime.authorize(open)
 	if err != nil {
 		return connect.NewError(connect.CodePermissionDenied, err.Error()).WithCause(err)
 	}
-	return runAccess(ctx, stream, s.Runtime, state, secrets, target, capability, endpoint, open)
+	if access.isExec() {
+		return runtime.runAccessExec(ctx, stream, access, open)
+	}
+	ctx, cancel, err := runtime.networkAccessContext(ctx, access.target)
+	if err != nil {
+		return err
+	}
+	defer cancel()
+	switch access.capability {
+	case agentv1.AccessCapability_ACCESS_CAPABILITY_ENDPOINT:
+		return runtime.connectTCP(ctx, access.target, access.endpoint.ContainerId, access.endpoint.Port, stream)
+	case agentv1.AccessCapability_ACCESS_CAPABILITY_LOOPBACK_TCP:
+		return runtime.connectTCP(ctx, access.target, access.target.PrimaryContainerId, open.GetTcp().GetPort(), stream)
+	case agentv1.AccessCapability_ACCESS_CAPABILITY_REVERSE_TCP_LISTEN:
+		return runtime.listenReverse(ctx, access.target, open.GetReverseTcpListen(), stream)
+	case agentv1.AccessCapability_ACCESS_CAPABILITY_REVERSE_TCP_ACCEPT:
+		request := open.GetReverseTcpAccept()
+		connection, err := runtime.forwards.accept(request.GetListenerId(), request.GetConnectionId())
+		if err != nil {
+			return err
+		}
+		return bridgeTCPConnection(ctx, stream, connection)
+	default:
+		return connect.NewError(connect.CodeInvalidArgument, "access capability is invalid")
+	}
 }
 
-func (r *Runtime) authorize(open *agentv1.OpenAccess) (*agentv1.AccessTarget, *devcontainer.State, map[string]string, agentv1.AccessCapability, *agentv1.EndpointTarget, error) {
+func (r *Runtime) matchesTargetLocked(containerID string, version int64) bool {
+	return r.target != nil && r.target.PrimaryContainerId == containerID && r.target.Version == version
+}
+
+// Network streams and postAttach commands end with either the caller or the
+// workspace. Publishing another port only changes tickets for new requests.
+func (r *Runtime) accessContextLocked(ctx context.Context, containerID string, version int64) (context.Context, context.CancelFunc, error) {
+	if !r.matchesTargetLocked(containerID, version) {
+		return nil, nil, connect.NewError(connect.CodeFailedPrecondition, "runtime access target changed")
+	}
+	if r.accessCtx == nil {
+		r.accessCtx, r.cancelAccess = context.WithCancel(context.Background())
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(r.accessCtx, cancel)
+	return ctx, func() { stop(); cancel() }, nil
+}
+
+func (r *Runtime) networkAccessContext(ctx context.Context, target *agentv1.AccessTarget) (context.Context, context.CancelFunc, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.accessContextLocked(ctx, target.PrimaryContainerId, target.Version)
+}
+
+func (r *Runtime) setAccessState(target *agentv1.AccessTarget, secrets map[string]string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if target == nil || !r.matchesTargetLocked(target.PrimaryContainerId, target.Version) {
+		if r.cancelAccess != nil {
+			r.cancelAccess()
+			r.accessCtx, r.cancelAccess = nil, nil
+		}
+		r.forwards.close()
+	}
+	r.target = proto.CloneOf(target)
+	r.secrets = maps.Clone(secrets)
+}
+
+func (r *Runtime) closeAccess() {
+	r.setAccessState(nil, nil)
+	r.postAttachTasks.Wait()
+}
+
+// authorizedAccess keeps the verified capability and its target together. Only
+// process requests need the workspace secrets in their environment.
+type authorizedAccess struct {
+	capability agentv1.AccessCapability
+	target     *agentv1.AccessTarget
+	endpoint   *agentv1.EndpointTarget
+	state      *devcontainer.State
+	secrets    map[string]string
+}
+
+func (a *authorizedAccess) isExec() bool {
+	switch a.capability {
+	case agentv1.AccessCapability_ACCESS_CAPABILITY_SHELL, agentv1.AccessCapability_ACCESS_CAPABILITY_COMMAND, agentv1.AccessCapability_ACCESS_CAPABILITY_SFTP:
+		return true
+	default:
+		return false
+	}
+}
+
+func (r *Runtime) authorize(open *agentv1.OpenAccess) (*authorizedAccess, error) {
 	capability := accessCapability(open)
 	if capability == agentv1.AccessCapability_ACCESS_CAPABILITY_UNSPECIFIED {
-		return nil, nil, nil, capability, nil, fmt.Errorf("access capability is invalid")
+		return nil, fmt.Errorf("access capability is invalid")
 	}
 	r.mu.RLock()
-	var target *agentv1.AccessTarget
-	if r.target != nil {
-		target = proto.Clone(r.target).(*agentv1.AccessTarget)
+	target := proto.CloneOf(r.target)
+	access := &authorizedAccess{capability: capability, target: target}
+	if access.isExec() {
+		access.secrets = maps.Clone(r.secrets)
 	}
-	secrets := maps.Clone(r.secrets)
 	verificationKey := append([]byte(nil), r.verificationKey...)
 	r.mu.RUnlock()
 	if target == nil {
-		return nil, nil, nil, capability, nil, fmt.Errorf("runtime access target is not ready")
+		return nil, fmt.Errorf("runtime access target is not ready")
 	}
 	claims, err := accessticket.Verify(ed25519.PublicKey(verificationKey), open.Ticket, time.Now())
 	if err != nil {
-		return nil, nil, nil, capability, nil, err
+		return nil, err
 	}
 	identity := r.Journal.record.Identity
 	if claims.SiteUid != identity.SiteUID || claims.ResourceUid != identity.ResourceUID || claims.CodespaceId != identity.CodespaceID || claims.PodUid != r.PodUID || claims.TargetVersion != target.Version || claims.Capability != capability {
-		return nil, nil, nil, capability, nil, fmt.Errorf("access ticket does not match the current runtime target")
+		return nil, fmt.Errorf("access ticket does not match the current runtime target")
 	}
-	var selected *agentv1.EndpointTarget
 	if capability == agentv1.AccessCapability_ACCESS_CAPABILITY_ENDPOINT {
 		requested := open.GetEndpoint()
 		if requested == nil || requested.EndpointId != claims.EndpointId {
-			return nil, nil, nil, capability, nil, fmt.Errorf("endpoint access does not match its ticket")
+			return nil, fmt.Errorf("endpoint access does not match its ticket")
 		}
 		for _, item := range target.Endpoints {
 			if item.GetEndpoint().GetEndpointId() == requested.EndpointId {
-				selected = proto.Clone(item).(*agentv1.EndpointTarget)
+				access.endpoint = item
 				break
 			}
 		}
-		if selected == nil {
-			return nil, nil, nil, capability, nil, fmt.Errorf("endpoint is not in the current target")
+		if access.endpoint == nil {
+			return nil, fmt.Errorf("endpoint is not in the current target")
 		}
 	}
-	data, err := r.Journal.read("state/environment.json", 4*1024*1024)
-	if err != nil {
-		return nil, nil, nil, capability, nil, err
+	state, err := r.Journal.readEnvironment()
+	if err != nil || state.PrimaryContainerID != target.PrimaryContainerId {
+		return nil, fmt.Errorf("saved Dev Container does not match the access target")
 	}
-	state := &devcontainer.State{}
-	if err := json.Unmarshal(data, state); err != nil || state.Validate() != nil || state.OwnerID != identity.ResourceUID || state.PrimaryContainerID != target.PrimaryContainerId {
-		return nil, nil, nil, capability, nil, fmt.Errorf("saved Dev Container does not match the access target")
-	}
-	return target, state, secrets, capability, selected, nil
+	access.state = state
+	return access, nil
 }
 
 func accessCapability(open *agentv1.OpenAccess) agentv1.AccessCapability {
@@ -156,102 +238,73 @@ func accessCapability(open *agentv1.OpenAccess) agentv1.AccessCapability {
 	}
 }
 
-func prepareAccessExec(ctx context.Context, state *devcontainer.State, secrets map[string]string, target *agentv1.AccessTarget, capability agentv1.AccessCapability, open *agentv1.OpenAccess) (string, client.ExecCreateOptions, error) {
+func (a *authorizedAccess) execOptions(ctx context.Context, open *agentv1.OpenAccess) (client.ExecCreateOptions, error) {
+	state := a.state
 	var command []string
 	var terminal *agentv1.Terminal
 	commandValue := ""
-	switch capability {
+	switch a.capability {
 	case agentv1.AccessCapability_ACCESS_CAPABILITY_SHELL:
 		requestedShell := open.GetShell()
 		if requestedShell == nil {
-			return "", client.ExecCreateOptions{}, connect.NewError(connect.CodeInvalidArgument, "shell request is invalid")
+			return client.ExecCreateOptions{}, connect.NewError(connect.CodeInvalidArgument, "shell request is invalid")
 		}
 		terminal = requestedShell.Terminal
 	case agentv1.AccessCapability_ACCESS_CAPABILITY_COMMAND:
 		requestedCommand := open.GetCommand()
 		if requestedCommand == nil {
-			return "", client.ExecCreateOptions{}, connect.NewError(connect.CodeInvalidArgument, "command is invalid")
+			return client.ExecCreateOptions{}, connect.NewError(connect.CodeInvalidArgument, "command is invalid")
 		}
 		commandValue = requestedCommand.GetCommand()
 		if commandValue == "" || len(commandValue) > 32*1024 || strings.ContainsRune(commandValue, 0) {
-			return "", client.ExecCreateOptions{}, connect.NewError(connect.CodeInvalidArgument, "command is invalid")
+			return client.ExecCreateOptions{}, connect.NewError(connect.CodeInvalidArgument, "command is invalid")
 		}
 		terminal = requestedCommand.Terminal
 	case agentv1.AccessCapability_ACCESS_CAPABILITY_SFTP:
 		command = []string{devcontainerruntime.ContainerRuntimeBinary, "runtime", "sftp", "--workdir", state.RemoteWorkdir}
 	default:
-		return "", client.ExecCreateOptions{}, connect.NewError(connect.CodeInvalidArgument, "access capability is invalid")
+		return client.ExecCreateOptions{}, connect.NewError(connect.CodeInvalidArgument, "access capability is invalid")
 	}
 	if terminal != nil {
 		if terminal.Term == "" || len(terminal.Term) > 64 || strings.ContainsFunc(terminal.Term, func(r rune) bool { return r <= ' ' || r == 0x7f }) {
-			return "", client.ExecCreateOptions{}, connect.NewError(connect.CodeInvalidArgument, "terminal type is invalid")
+			return client.ExecCreateOptions{}, connect.NewError(connect.CodeInvalidArgument, "terminal type is invalid")
 		}
 	}
-	engine, err := containerdocker.New(ctx, io.Discard, io.Discard)
-	if err != nil {
-		return "", client.ExecCreateOptions{}, err
-	}
-	if capability != agentv1.AccessCapability_ACCESS_CAPABILITY_SFTP {
-		var loginShell string
-		loginShell, err = engine.ResolveRemoteUserShell(ctx, state)
-		if capability == agentv1.AccessCapability_ACCESS_CAPABILITY_SHELL {
+	if a.capability != agentv1.AccessCapability_ACCESS_CAPABILITY_SFTP {
+		engine, err := containerdocker.New(ctx, io.Discard, io.Discard)
+		if err != nil {
+			return client.ExecCreateOptions{}, err
+		}
+		loginShell, err := engine.ResolveRemoteUserShell(ctx, state)
+		if err = errors.Join(err, engine.Close()); err != nil {
+			return client.ExecCreateOptions{}, err
+		}
+		if a.capability == agentv1.AccessCapability_ACCESS_CAPABILITY_SHELL {
 			command = []string{loginShell, "-l"}
 		} else {
 			command = []string{loginShell, "-c", commandValue}
 		}
 	}
-	if err = errors.Join(err, engine.Close()); err != nil {
-		return "", client.ExecCreateOptions{}, err
-	}
-	values := devcontainer.ProcessEnvironment(state.RemoteEnvironment, secrets)
+	values := devcontainer.ProcessEnvironment(state.RemoteEnvironment, a.secrets)
 	if terminal != nil {
 		values["TERM"] = terminal.Term
 		values["COLORTERM"] = "truecolor"
 	}
-	options := client.ExecCreateOptions{User: state.RemoteUser, WorkingDir: state.RemoteWorkdir, Env: devcontainer.EnvironmentList(values), Cmd: command, AttachStdin: true, AttachStdout: true, AttachStderr: true, TTY: terminal != nil}
+	options := client.ExecCreateOptions{
+		User: state.RemoteUser, WorkingDir: state.RemoteWorkdir,
+		Env: devcontainer.EnvironmentList(values), Cmd: command,
+		AttachStdin: true, AttachStdout: true, AttachStderr: true, TTY: terminal != nil,
+	}
 	if terminal != nil && terminal.Size != nil && terminal.Size.Columns > 0 && terminal.Size.Rows > 0 {
 		options.ConsoleSize = client.ConsoleSize{Height: uint(terminal.Size.Rows), Width: uint(terminal.Size.Columns)}
 	}
-	return target.PrimaryContainerId, options, nil
+	return options, nil
 }
 
-func runAccess(ctx context.Context, stream agentv1connect.AgentAccessServiceAccessServerStream, runtime *Runtime, state *devcontainer.State, secrets map[string]string, target *agentv1.AccessTarget, capability agentv1.AccessCapability, endpoint *agentv1.EndpointTarget, open *agentv1.OpenAccess) error {
-	switch capability {
-	case agentv1.AccessCapability_ACCESS_CAPABILITY_ENDPOINT, agentv1.AccessCapability_ACCESS_CAPABILITY_LOOPBACK_TCP,
-		agentv1.AccessCapability_ACCESS_CAPABILITY_REVERSE_TCP_LISTEN, agentv1.AccessCapability_ACCESS_CAPABILITY_REVERSE_TCP_ACCEPT:
-		var cancel context.CancelFunc
-		var err error
-		ctx, cancel, err = runtime.networkAccessContext(ctx, target)
-		if err != nil {
-			return err
-		}
-		defer cancel()
-	}
-	switch capability {
-	case agentv1.AccessCapability_ACCESS_CAPABILITY_ENDPOINT:
-		return runtime.connectTCP(ctx, target, endpoint.GetContainerId(), endpoint.GetPort(), stream)
-	case agentv1.AccessCapability_ACCESS_CAPABILITY_LOOPBACK_TCP:
-		return runtime.connectTCP(ctx, target, target.PrimaryContainerId, open.GetTcp().GetPort(), stream)
-	case agentv1.AccessCapability_ACCESS_CAPABILITY_REVERSE_TCP_LISTEN:
-		request := open.GetReverseTcpListen()
-		if request == nil {
-			return connect.NewError(connect.CodeInvalidArgument, "reverse TCP listener is invalid")
-		}
-		return runtime.listenReverse(ctx, target, request, stream)
-	case agentv1.AccessCapability_ACCESS_CAPABILITY_REVERSE_TCP_ACCEPT:
-		request := open.GetReverseTcpAccept()
-		if request == nil {
-			return connect.NewError(connect.CodeInvalidArgument, "reverse TCP connection is invalid")
-		}
-		connection, err := runtime.forwards.accept(request.ListenerId, request.ConnectionId)
-		if err != nil {
-			return err
-		}
-		return bridgeTCPConnection(ctx, stream, connection)
-	}
+func (r *Runtime) runAccessExec(ctx context.Context, stream agentv1connect.AgentAccessServiceAccessServerStream, access *authorizedAccess, open *agentv1.OpenAccess) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	containerID, options, err := prepareAccessExec(ctx, state, secrets, target, capability, open)
+	options, err := access.execOptions(ctx, open)
 	if err != nil {
 		return err
 	}
@@ -260,7 +313,7 @@ func runAccess(ctx context.Context, stream agentv1connect.AgentAccessServiceAcce
 		return err
 	}
 	defer func() { _ = apiClient.Close() }()
-	created, err := apiClient.ExecCreate(ctx, containerID, options)
+	created, err := apiClient.ExecCreate(ctx, access.state.PrimaryContainerID, options)
 	if err != nil {
 		return err
 	}
@@ -274,7 +327,7 @@ func runAccess(ctx context.Context, stream agentv1connect.AgentAccessServiceAcce
 	if err := stream.Send(&agentv1.AccessResponse{Frame: &agentv1.AccessResponse_Accepted{Accepted: true}}); err != nil {
 		return err
 	}
-	runtime.startPostAttach(ctx, state, secrets, target.Version)
+	r.startPostAttach(ctx, access.state, access.secrets, access.target.Version)
 	inputErr := make(chan error, 1)
 	go func() {
 		err := receiveAccessInput(ctx, stream, apiClient, created.ID, &attached, options.TTY)
@@ -305,22 +358,17 @@ func (r *Runtime) startPostAttach(ctx context.Context, state *devcontainer.State
 		return
 	}
 	r.mu.Lock()
-	if r.target == nil || r.target.Version != version || r.target.PrimaryContainerId != state.PrimaryContainerID {
+	ctx, cancel, err := r.accessContextLocked(ctx, state.PrimaryContainerID, version)
+	if err != nil {
 		r.mu.Unlock()
 		return
 	}
-	if r.networkCtx == nil {
-		r.networkCtx, r.cancelNetwork = context.WithCancel(context.Background())
-	}
-	ctx, cancel := context.WithCancel(ctx)
-	stop := context.AfterFunc(r.networkCtx, cancel)
 	lifecycleDone := r.lifecycleDone
 	r.postAttachTasks.Add(1)
 	r.mu.Unlock()
 	go func() {
 		defer r.postAttachTasks.Done()
 		defer cancel()
-		defer stop()
 		if lifecycleDone != nil {
 			select {
 			case <-ctx.Done():

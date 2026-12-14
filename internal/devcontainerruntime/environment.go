@@ -28,6 +28,7 @@ const RuntimeSystemdDropInPath = "/run/codespace/environment/systemd.conf"
 const ContainerSystemdEnvironmentPath = "/var/lib/gitea-codespace/environment/systemd.env"
 
 const containerEnvironmentPath = "/var/lib/gitea-codespace/environment/env.sh"
+const containerProfilePath = "/etc/profile.d/gitea-codespace.sh"
 const containerSystemdDropInPath = "/etc/systemd/system/service.d/60-gitea-codespace-environment.conf"
 
 // RuntimeSystemdDropIn gives system services the same trust as interactive tools.
@@ -57,7 +58,7 @@ func prepareRuntimeAccess(ctx context.Context, engine *containerdocker.Engine, s
 		return fmt.Errorf("prepare runtime environment profile directory: %w", err)
 	}
 	profile := fmt.Sprintf("if [ -r %s ]; then\n  . %s\nfi\n", containerEnvironmentPath, containerEnvironmentPath)
-	if err := engine.CopyContent(ctx, state.PrimaryContainerID, "/etc/profile.d/gitea-codespace.sh", 0o644, []byte(profile)); err != nil {
+	if err := engine.CopyContent(ctx, state.PrimaryContainerID, containerProfilePath, 0o644, []byte(profile)); err != nil {
 		return fmt.Errorf("install runtime environment profile: %w", err)
 	}
 	return nil

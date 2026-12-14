@@ -1,46 +1,51 @@
 // @vitest-environment jsdom
 
-import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { CodespacePanel, type CodespacePanelProps } from '../src/client/CodespacePanel.tsx'
 import { apply } from '../src/client/index.tsx'
 
-afterEach(() => { cleanup(); vi.restoreAllMocks() })
+afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals() })
 
-it('keeps port drafts across lazy USB tabs and hides USB when unavailable', async () => {
-  const status = vi.fn(async () => ({ sources: [], devices: [] }))
+it('shows and copies the SSH command, then restores modal focus', async () => {
+  const writeText = vi.fn(async (_value: string) => {})
+  vi.stubGlobal('navigator', { clipboard: { writeText } })
+  const connection = { user: 'cs-933ef4a9-54c7-4f36-aad9-32ea72c4c986', host: 'ssh.example.com', port: 2222 }
   const props = {
-    connection: null, t: (key: string) => key,
-    portsT: (key: string) => `ports.${key}`, usbT: (key: string) => `usb.${key}`,
+    connection, t: (key: string) => key,
+    portsT: (key: string) => `ports.${key}`,
     ports: { list: async () => [], publish: vi.fn(), unpublish: vi.fn() },
-    usb: { status, list: vi.fn(), attach: vi.fn(), detach: vi.fn() },
   } as unknown as CodespacePanelProps
-  const { unmount } = render(<CodespacePanel {...props} />)
+  const { rerender } = render(<CodespacePanel {...props} />)
   await screen.findByText('ports.empty')
-  expect(status).not.toHaveBeenCalled()
-  fireEvent.click(screen.getByRole('button', { name: 'ports.publish' }))
-  fireEvent.change(screen.getByLabelText('ports.label'), { target: { value: 'Draft service' } })
-  fireEvent.click(screen.getByRole('tab', { name: 'usb.title' }))
-  await screen.findByText('usb.disconnected')
-  expect(screen.getByRole('tabpanel').getAttribute('aria-labelledby')).toBe(screen.getByRole('tab', { selected: true }).id)
-  fireEvent.click(screen.getByRole('tab', { name: 'ports.title' }))
-  expect(screen.getByDisplayValue('Draft service')).toBeDefined()
-  unmount()
-  render(<CodespacePanel {...props} usb={null} />)
-  await screen.findByText('ports.empty')
-  expect(screen.queryAllByRole('tab')).toHaveLength(0)
-  expect(screen.getByRole('button', { name: 'help' })).toBeDefined()
+  const trigger = screen.getByRole('button', { name: 'help' })
+  trigger.focus()
+  fireEvent.click(trigger)
+  const ssh = `ssh -p 2222 -l ${connection.user} ssh.example.com`
+  expect(screen.getByLabelText<HTMLTextAreaElement>('SSH command').value).toBe(ssh)
+  fireEvent.click(screen.getByRole('button', { name: 'copy SSH' }))
+  await waitFor(() => { expect(writeText).toHaveBeenCalledWith(ssh) })
+  expect((await screen.findByRole('status')).textContent).toBe('copied')
+
+  writeText.mockRejectedValueOnce(new Error('Clipboard requires HTTPS'))
+  fireEvent.click(screen.getByRole('button', { name: 'copy SSH' }))
+  expect((await screen.findByRole('alert')).textContent).toBe('copyManually')
+  fireEvent.keyDown(document, { key: 'Escape' })
+  expect(document.activeElement).toBe(trigger)
+  rerender(<CodespacePanel {...props} connection={null} />)
+  fireEvent.click(trigger)
+  expect(screen.getByRole('dialog').textContent).toContain('unavailable')
 })
 
-it('registers one management entry even when optional capability discovery fails', async () => {
-  const registered: { key?: string; id?: string; inject?: () => { usb: unknown } }[] = []
+it('registers one management entry', async () => {
+  const registered: { key?: string; id?: string; inject?: () => unknown }[] = []
   const disposeRemote = vi.fn()
   const disposeUI = vi.fn()
   vi.spyOn(console, 'warn').mockImplementation(() => {})
   const scope = {
     remote: {
       $mount: async () => disposeRemote,
-      codespace: { sshConnection: async () => ({ ok: true, value: null }), usbAvailable: async () => { throw new Error('Connection interrupted') } },
+      codespace: { sshConnection: async () => ({ ok: true, value: null }) },
     },
     locale: { register: () => {}, bind: () => (key: string) => key },
     slots: {
@@ -53,7 +58,6 @@ it('registers one management entry even when optional capability discovery fails
   }
   const dispose = await apply(scope as unknown as Parameters<typeof apply>[0])
   expect(registered.map(slot => slot.key ?? slot.id)).toEqual(['codespace', 'codespace'])
-  expect(registered[0]?.inject?.().usb).toBeNull()
   await dispose()
   expect(disposeUI).toHaveBeenCalledTimes(1)
   expect(disposeRemote).toHaveBeenCalledTimes(1)

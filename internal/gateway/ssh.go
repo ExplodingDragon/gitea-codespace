@@ -247,8 +247,6 @@ func (s *sshServer) serveConn(ctx context.Context, conn net.Conn) {
 	}
 }
 
-const usbIPReversePort uint32 = 3240
-
 type gatewayTCPIPForwardRequest struct {
 	Address string
 	Port    uint32
@@ -262,11 +260,11 @@ type gatewayReverseForward struct {
 	listener workspaceReverseListener
 	bind     gatewayTCPIPForwardRequest
 
-	mu       sync.Mutex
-	closing  bool
-	closeErr error
-	stopDone chan struct{}
-	opening  sync.WaitGroup
+	mu        sync.Mutex
+	closing   bool
+	closeErr  error
+	closeOnce sync.Once
+	opening   sync.WaitGroup
 }
 
 func (f *gatewayReverseForward) beginOpen() bool {
@@ -279,29 +277,6 @@ func (f *gatewayReverseForward) beginOpen() bool {
 	return true
 }
 
-func (f *gatewayReverseForward) endOpen() {
-	f.opening.Done()
-}
-
-func (f *gatewayReverseForward) stop() {
-	f.mu.Lock()
-	if f.closing {
-		stopDone := f.stopDone
-		f.mu.Unlock()
-		<-stopDone
-		return
-	}
-	f.closing = true
-	f.stopDone = make(chan struct{})
-	stopDone := f.stopDone
-	f.mu.Unlock()
-	closeErr := f.listener.Close()
-	f.mu.Lock()
-	f.closeErr = closeErr
-	f.mu.Unlock()
-	close(stopDone)
-}
-
 func (f *gatewayReverseForward) isStopping() bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -309,10 +284,13 @@ func (f *gatewayReverseForward) isStopping() bool {
 }
 
 func (f *gatewayReverseForward) close() error {
-	f.stop()
-	f.opening.Wait()
-	f.mu.Lock()
-	defer f.mu.Unlock()
+	f.closeOnce.Do(func() {
+		f.mu.Lock()
+		f.closing = true
+		f.mu.Unlock()
+		f.closeErr = f.listener.Close()
+		f.opening.Wait()
+	})
 	return f.closeErr
 }
 
@@ -391,8 +369,7 @@ func (s *sshServer) serveReverseConnections(ctx context.Context, auth gatewaySSH
 				s.logSSHBackendFailure(ctx, auth, "reverse_tcpip_accept", forward.bind.Port, err)
 				_ = sshConnection.Close()
 			}
-			forward.stop()
-			forward.opening.Wait()
+			_ = forward.close()
 			return
 		}
 		select {
@@ -416,7 +393,7 @@ func (s *sshServer) serveReverseConnections(ctx context.Context, auth gatewaySSH
 				OriginatorPort uint32
 			}{ConnectedHost: forward.bind.Address, ConnectedPort: forward.bind.Port, OriginatorHost: connection.OriginHost, OriginatorPort: connection.OriginPort}
 			channel, requests, err := sshConnection.OpenChannel("forwarded-tcpip", ssh.Marshal(payload))
-			forward.endOpen()
+			forward.opening.Done()
 			if err != nil {
 				return
 			}

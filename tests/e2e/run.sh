@@ -14,8 +14,7 @@ ARTIFACTS=${CODESPACE_E2E_ARTIFACTS:-".tmp/e2e/${RUN_ID}"}
 RUN_LABEL=codespace.gitea.dev/e2e-run
 PORT_FORWARD_PID=
 DEVICE_PLUGIN_PIDS=()
-USBIP_FIXTURE_PID=
-DEVICE_PLUGIN_DIRECTORY=/var/run/codespace-e2e-devices
+DEVICE_PLUGIN_DIRECTORY=
 
 if [[ $ARTIFACTS != /* ]]; then
 	ARTIFACTS="$PWD/$ARTIFACTS"
@@ -67,23 +66,26 @@ elif [[ -z ${CODESPACE_E2E_RUNTIME_CLASS:-} ]]; then
 	echo "CODESPACE_E2E_RUNTIME_CLASS is required for $CODESPACE_E2E_RUNTIME_ISOLATION" >&2
 	exit 1
 fi
-if [[ ${CODESPACE_E2E_USBIP:-0} == 1 ]]; then
-	if [[ $CODESPACE_E2E_RUNTIME_ISOLATION != kata ]]; then
-		echo "CODESPACE_E2E_USBIP requires the Kata runtime" >&2
-		exit 1
-	fi
-	if [[ -z ${CODESPACE_E2E_USBIP_RUNTIME_CLASS:-} || -z ${CODESPACE_E2E_USBIP_KERNEL_RELEASE:-} ]]; then
-		echo "CODESPACE_E2E_USBIP_RUNTIME_CLASS and CODESPACE_E2E_USBIP_KERNEL_RELEASE are required for the Kata USB/IP product E2E" >&2
-		exit 1
-	fi
-fi
-
 if ((${#MANAGER_NAME} > 63)); then
 	echo "CODESPACE_E2E_MANAGER_NAME must fit the Kubernetes 63-character name limit" >&2
 	exit 1
 fi
 
-mkdir -p "$ARTIFACTS/bin" "$ARTIFACTS/diagnostics"
+echo "Checking Kubernetes prerequisites"
+"$KUBECTL_BIN" version >/dev/null
+"$KUBECTL_BIN" get "storageclass/$CODESPACE_E2E_STORAGE_CLASS" >/dev/null
+if [[ $CODESPACE_E2E_RUNTIME_ISOLATION != native ]]; then
+	isolation=$("$KUBECTL_BIN" get "runtimeclass/$CODESPACE_E2E_RUNTIME_CLASS" -o 'jsonpath={.metadata.labels.codespace\.gitea\.dev/isolation}')
+	if [[ $isolation != "$CODESPACE_E2E_RUNTIME_ISOLATION" ]]; then
+		echo "RuntimeClass $CODESPACE_E2E_RUNTIME_CLASS requires label codespace.gitea.dev/isolation=$CODESPACE_E2E_RUNTIME_ISOLATION" >&2
+		exit 1
+	fi
+fi
+
+# Cleanup owns this directory, so an existing path must never be reused.
+mkdir -p "$(dirname "$ARTIFACTS")"
+mkdir "$ARTIFACTS"
+mkdir "$ARTIFACTS/bin" "$ARTIFACTS/diagnostics"
 
 collect_diagnostics() {
 	set +e
@@ -115,35 +117,37 @@ collect_diagnostics() {
 }
 
 cleanup() {
-	local status=$? cleanup_failed=0 namespace site_namespace pid mode
+	local status=$? cleanup_failed=0 namespace names pid
 	local -a namespaces kubectl=(timeout 15s "$KUBECTL_BIN" --request-timeout=10s)
 	trap - EXIT INT TERM
 	set +e
-	mapfile -t namespaces < <("${kubectl[@]}" get namespace -l "$RUN_LABEL=$RUN_ID" -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null)
-	site_namespace="codespace-e2e-site-$RUN_ID"
-	if "${kubectl[@]}" get namespace "$site_namespace" >/dev/null 2>&1; then
-		namespaces+=("$site_namespace")
+	if names=$("${kubectl[@]}" get namespace -l "$RUN_LABEL=$RUN_ID" -o jsonpath='{.items[*].metadata.name}'); then
+		read -r -a namespaces <<<"$names"
+	else
+		cleanup_failed=1
+		namespaces=("$MANAGEMENT_NAMESPACE")
 	fi
 	if ((status != 0)); then
-		collect_diagnostics "${namespaces[@]}"
+		# The site controller owns the workspace namespace. Include it in
+		# diagnostics by site UID, never in the runner's deletion list.
+		local site_uid site_namespace
+		site_uid=$("${kubectl[@]}" get giteasites -l "$RUN_LABEL=$RUN_ID" -o jsonpath='{.items[0].metadata.uid}' 2>/dev/null)
+		if [[ -n $site_uid ]]; then
+			site_namespace=$("${kubectl[@]}" get namespace -l "codespace.gitea.dev/site-uid=$site_uid" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)
+		fi
+		collect_diagnostics "${namespaces[@]}" "${site_namespace:-}"
 	fi
 	if [[ -n $PORT_FORWARD_PID ]]; then
 		kill "$PORT_FORWARD_PID" >/dev/null 2>&1
 		wait "$PORT_FORWARD_PID" >/dev/null 2>&1
 	fi
-	if [[ $CODESPACE_E2E_RUNTIME_ISOLATION == native ]]; then
+	if [[ -n $DEVICE_PLUGIN_DIRECTORY ]]; then
 		for pid in "${DEVICE_PLUGIN_PIDS[@]}"; do
 			sudo kill "$pid" >/dev/null 2>&1 || true
 			wait "$pid" >/dev/null 2>&1 || true
 		done
-		for mode in fuse nodes manual; do
-			sudo rm -f "/var/lib/kubelet/device-plugins/codespace-e2e-$mode.sock" "/var/run/cdi/codespace-e2e-$mode.yaml"
-		done
-		sudo rm -rf "$DEVICE_PLUGIN_DIRECTORY"
-	fi
-	if [[ -n $USBIP_FIXTURE_PID ]]; then
-		kill "$USBIP_FIXTURE_PID" >/dev/null 2>&1 || true
-		wait "$USBIP_FIXTURE_PID" >/dev/null 2>&1 || true
+		sudo rm -f /var/run/cdi/codespace-e2e-{fuse,nodes}.yaml || cleanup_failed=1
+		sudo rm -rf "$DEVICE_PLUGIN_DIRECTORY" || cleanup_failed=1
 	fi
 	if ! "${kubectl[@]}" delete codespacecomponents,giteasites,environmenttemplates -l "$RUN_LABEL=$RUN_ID" --wait=false >/dev/null 2>&1; then
 		cleanup_failed=1
@@ -151,11 +155,11 @@ cleanup() {
 	if ! "$KUBECTL_BIN" wait --for=delete codespacecomponents,giteasites,environmenttemplates -l "$RUN_LABEL=$RUN_ID" --timeout=2m >/dev/null 2>&1; then
 		cleanup_failed=1
 	fi
-	if ! "$HELM_BIN" uninstall "$RELEASE" -n "$MANAGEMENT_NAMESPACE" --wait >/dev/null 2>&1; then
+	if ! "$HELM_BIN" uninstall "$RELEASE" -n "$MANAGEMENT_NAMESPACE" --ignore-not-found --wait >/dev/null 2>&1; then
 		cleanup_failed=1
 	fi
 	for namespace in "${namespaces[@]}"; do
-		if ! "${kubectl[@]}" delete namespace "$namespace" --wait=false >/dev/null 2>&1; then
+		if ! "${kubectl[@]}" delete namespace "$namespace" --ignore-not-found --wait=false >/dev/null 2>&1; then
 			cleanup_failed=1
 		fi
 	done
@@ -170,72 +174,13 @@ cleanup() {
 		echo "E2E resources were not completely removed" >"$ARTIFACTS/diagnostics/cleanup.txt"
 	fi
 	if ((status == 0)); then
-		rm -rf "$ARTIFACTS"
+		rm -rf "$ARTIFACTS" || exit 1
 		echo "Codespace E2E completed successfully"
 	else
 		echo "Codespace E2E failed; diagnostics are available in $ARTIFACTS/diagnostics" >&2
 	fi
 	exit "$status"
 }
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-
-if [[ ${CODESPACE_E2E_USBIP:-0} == 1 ]]; then
-	if [[ -n ${CODESPACE_E2E_USBIP_FIXTURE:-} ]]; then
-		usbip_fixture=$CODESPACE_E2E_USBIP_FIXTURE
-		if [[ ! -x $usbip_fixture ]]; then
-			echo "CODESPACE_E2E_USBIP_FIXTURE must point to an executable fixture" >&2
-			exit 1
-		fi
-	else
-		if ! command -v cargo >/dev/null 2>&1; then
-			echo "cargo is required to build the Kata USB/IP product fixture" >&2
-			exit 1
-		fi
-		usbip_fixture="$ARTIFACTS/bin/codespace-usbip-echo"
-		echo "Building the pinned virtual CDC ACM USB/IP fixture"
-		CARGO_TARGET_DIR="$ARTIFACTS/usbip-target" cargo build --manifest-path tests/e2e/usbip/Cargo.toml --locked --release --bin codespace-usbip-echo
-		cp "$ARTIFACTS/usbip-target/release/codespace-usbip-echo" "$usbip_fixture"
-		chmod 0555 "$usbip_fixture"
-	fi
-	"$usbip_fixture" >"$ARTIFACTS/diagnostics/usbip-fixture.log" 2>&1 &
-	USBIP_FIXTURE_PID=$!
-	fixture_ready=0
-	for ((attempt = 0; attempt < 100; attempt++)); do
-		if ! kill -0 "$USBIP_FIXTURE_PID" 2>/dev/null; then
-			cat "$ARTIFACTS/diagnostics/usbip-fixture.log" >&2
-			exit 1
-		fi
-		if (exec 3<>/dev/tcp/127.0.0.1/3240) 2>/dev/null && (exec 3<>/dev/tcp/127.0.0.1/3241) 2>/dev/null; then
-			fixture_ready=1
-			break
-		fi
-		sleep 0.1
-	done
-	if ! kill -0 "$USBIP_FIXTURE_PID" 2>/dev/null; then
-		cat "$ARTIFACTS/diagnostics/usbip-fixture.log" >&2
-		exit 1
-	fi
-	if ((fixture_ready == 0)); then
-		echo "USB/IP fixture did not listen on 127.0.0.1 ports 3240 and 3241" >&2
-		exit 1
-	fi
-fi
-
-echo "Checking Kubernetes prerequisites"
-"$KUBECTL_BIN" version >/dev/null
-"$KUBECTL_BIN" get "storageclass/$CODESPACE_E2E_STORAGE_CLASS" >/dev/null
-if [[ $CODESPACE_E2E_RUNTIME_ISOLATION != native ]]; then
-	"$KUBECTL_BIN" get "runtimeclass/$CODESPACE_E2E_RUNTIME_CLASS" >/dev/null
-	"$KUBECTL_BIN" label "runtimeclass/$CODESPACE_E2E_RUNTIME_CLASS" \
-		"codespace.gitea.dev/isolation=$CODESPACE_E2E_RUNTIME_ISOLATION" --overwrite >/dev/null
-	if [[ ${CODESPACE_E2E_USBIP:-0} == 1 && $CODESPACE_E2E_USBIP_RUNTIME_CLASS != "$CODESPACE_E2E_RUNTIME_CLASS" ]]; then
-		"$KUBECTL_BIN" get "runtimeclass/$CODESPACE_E2E_USBIP_RUNTIME_CLASS" >/dev/null
-		"$KUBECTL_BIN" label "runtimeclass/$CODESPACE_E2E_USBIP_RUNTIME_CLASS" \
-			codespace.gitea.dev/isolation=kata --overwrite >/dev/null
-	fi
-fi
 
 if [[ -n ${CODESPACE_E2E_WEB_IDE_ARCHIVE:-} ]]; then
 	echo "Importing the fake Web IDE image"
@@ -260,12 +205,28 @@ echo "Building Runtime test binaries"
 "$GO_BIN" test -c -tags netgo,osusergo -o "$ARTIFACTS/bin/agent.test" ./internal/agent
 CGO_ENABLED=0 "$GO_BIN" test -c -o "$ARTIFACTS/bin/devcontainer.test" ./devcontainer/docker
 
+# Only an installation in a namespace created by this run belongs to us.
+"$KUBECTL_BIN" create namespace "$MANAGEMENT_NAMESPACE" --dry-run=client -o yaml |
+	"$KUBECTL_BIN" label --local -f - "$RUN_LABEL=$RUN_ID" -o yaml |
+	"$KUBECTL_BIN" create -f -
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 if [[ $CODESPACE_E2E_RUNTIME_ISOLATION == native ]]; then
 	echo "Registering the E2E CDI and manual Device Plugins"
 	sudo modprobe fuse
 	test -c /dev/fuse
 	CGO_ENABLED=0 "$GO_BIN" build -o "$ARTIFACTS/bin/device-plugin" ./tests/e2e/device-plugin
 	sudo install -d -m 0755 /var/run/cdi
+	for mode in fuse nodes; do
+		if [[ -e /var/run/cdi/codespace-e2e-$mode.yaml ]]; then
+			echo "E2E CDI definition already exists for $mode" >&2
+			exit 1
+		fi
+	done
+	sudo mkdir -m 0755 /var/run/codespace-e2e-devices
+	DEVICE_PLUGIN_DIRECTORY=/var/run/codespace-e2e-devices
 	{
 		printf 'cdiVersion: 0.8.0\nkind: e2e.codespace.gitea.dev/fuse\ndevices:\n'
 		for index in 0 1; do
@@ -281,7 +242,6 @@ if [[ $CODESPACE_E2E_RUNTIME_ISOLATION == native ]]; then
 EOF
 		done
 	} | sudo tee /var/run/cdi/codespace-e2e-fuse.yaml >/dev/null
-	sudo install -d -m 0755 "$DEVICE_PLUGIN_DIRECTORY"
 	printf 'node-mount-proof\n' | sudo tee "$DEVICE_PLUGIN_DIRECTORY/node.txt" >/dev/null
 	for index in 0 1; do
 		printf 'fuse%s\n' "$index" | sudo tee "$DEVICE_PLUGIN_DIRECTORY/fuse$index.txt" >/dev/null
@@ -312,6 +272,8 @@ EOF
 		done
 	} | sudo tee /var/run/cdi/codespace-e2e-nodes.yaml >/dev/null
 	for mode in fuse nodes manual; do
+		# The caller owns the diagnostic log; only the plugin needs root.
+		# shellcheck disable=SC2024
 		sudo "$ARTIFACTS/bin/device-plugin" --mode="$mode" >"$ARTIFACTS/diagnostics/device-plugin-$mode.log" 2>&1 &
 		pid=$!
 		DEVICE_PLUGIN_PIDS+=("$pid")
@@ -333,8 +295,6 @@ EOF
 	done
 fi
 
-"$KUBECTL_BIN" create namespace "$MANAGEMENT_NAMESPACE"
-"$KUBECTL_BIN" label namespace "$MANAGEMENT_NAMESPACE" "$RUN_LABEL=$RUN_ID"
 "$KUBECTL_BIN" create secret generic codespace-admin -n "$MANAGEMENT_NAMESPACE" \
 	--from-literal=token="e2e-admin-$RUN_ID-isolated-test-token"
 
@@ -421,6 +381,3 @@ wait "$PORT_FORWARD_PID" >/dev/null 2>&1 || true
 PORT_FORWARD_PID=
 
 run_cluster_tests "complete Codespace lifecycle" '^TestKubernetesE2EProductLifecycle$' 115m
-if [[ ${CODESPACE_E2E_USBIP:-0} == 1 ]]; then
-	run_cluster_tests "Kata USB-IP lifecycle" '^TestKubernetesE2EUSBIPLifecycle$' 115m
-fi

@@ -17,64 +17,43 @@ import (
 	"github.com/moby/moby/client"
 )
 
-func containerNetworkNamespace(ctx context.Context, containerID string) (ns.NetNS, error) {
+// Create the socket on a namespace-locked thread. Once created, it retains
+// the container's network namespace for the duration of the stream.
+func inContainerNetwork(ctx context.Context, containerID string, open func(ns.NetNS) error) error {
 	api, err := client.New(client.WithHost(DockerHost))
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer api.Close()
-	infoResult, err := api.ContainerInspect(ctx, containerID, client.ContainerInspectOptions{})
+	info, err := api.ContainerInspect(ctx, containerID, client.ContainerInspectOptions{})
 	if err != nil {
-		return nil, err
+		return err
 	}
-	info := infoResult.Container
-	if info.State == nil || !info.State.Running || info.State.Pid <= 0 {
-		return nil, connect.NewError(connect.CodeFailedPrecondition, "target container is not running")
+	state := info.Container.State
+	if state == nil || !state.Running || state.Pid <= 0 {
+		return connect.NewError(connect.CodeFailedPrecondition, "target container is not running")
 	}
-	return ns.GetNS(fmt.Sprintf("/proc/%d/ns/net", info.State.Pid))
-}
-
-// networkAccessContext binds pending dials and established streams to the
-// Runtime lifecycle, independently of an individual SSH reverse listener.
-func (r *Runtime) networkAccessContext(ctx context.Context, target *agentv1.AccessTarget) (context.Context, context.CancelFunc, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.target == nil || r.target.PrimaryContainerId != target.PrimaryContainerId || r.target.Version != target.Version {
-		return nil, nil, connect.NewError(connect.CodeFailedPrecondition, "runtime access target changed")
-	}
-	if r.networkCtx == nil {
-		r.networkCtx, r.cancelNetwork = context.WithCancel(context.Background())
-	}
-	ctx, cancel := context.WithCancel(ctx)
-	stop := context.AfterFunc(r.networkCtx, cancel)
-	return ctx, func() { stop(); cancel() }, nil
+	return ns.WithNetNSPath(fmt.Sprintf("/proc/%d/ns/net", state.Pid), open)
 }
 
 func (r *Runtime) connectTCP(ctx context.Context, target *agentv1.AccessTarget, containerID string, port uint32, stream tcpAccessStream) error {
 	if containerID == "" || port == 0 || port > 65535 {
 		return connect.NewError(connect.CodeInvalidArgument, "TCP target is invalid")
 	}
-	namespace, err := containerNetworkNamespace(ctx, containerID)
-	if err != nil {
-		return fmt.Errorf("open target container network namespace: %w", err)
-	}
 	var connection net.Conn
-	err = namespace.Do(func(ns.NetNS) error {
+	err := inContainerNetwork(ctx, containerID, func(ns.NetNS) error {
+		var err error
 		connection, err = dialLoopback(ctx, port)
 		return err
 	})
-	_ = namespace.Close()
 	if err != nil {
-		if connection != nil {
-			_ = connection.Close()
-		}
 		return fmt.Errorf("connect target container port %d: %w", port, err)
 	}
-	defer connection.Close()
 	r.mu.RLock()
-	current := r.target != nil && r.target.PrimaryContainerId == target.PrimaryContainerId && r.target.Version == target.Version
+	current := r.matchesTargetLocked(target.PrimaryContainerId, target.Version)
 	r.mu.RUnlock()
 	if !current {
+		_ = connection.Close()
 		return connect.NewError(connect.CodeFailedPrecondition, "runtime access target changed")
 	}
 	return bridgeTCPConnection(ctx, stream, connection)

@@ -135,15 +135,15 @@ func runWorker(parent context.Context, diagnostics io.Writer) (returnErr error) 
 	if err := os.Setenv("DOCKER_HOST", agentpkg.DockerHost); err != nil {
 		return err
 	}
-	usbIP, err := agentpkg.PrepareUSBIP(strings.TrimSpace(os.Getenv("CODESPACE_RUNTIME_ISOLATION")) == "kata")
-	if err != nil {
-		return fmt.Errorf("prepare Kata USB/IP: %w", err)
-	}
 	_, hierarchy, err := cgroup.Discover()
 	if err != nil {
 		slog.Warn("Discover Runtime cgroup", "error", err)
 	}
-	runtime := &agentpkg.Runtime{Debug: os.Getenv("CODESPACE_DEBUG") == "true", Isolation: os.Getenv("CODESPACE_RUNTIME_ISOLATION"), Cgroup: hierarchy, Journal: journal, PodUID: podUID, DockerDirectory: "/var/lib/codespace", Diagnostics: diagnostics, DevContainer: devContainer, NativeConfiguration: nativeConfiguration, USBIP: usbIP}
+	runtime := &agentpkg.Runtime{
+		Debug: os.Getenv("CODESPACE_DEBUG") == "true", Isolation: os.Getenv("CODESPACE_RUNTIME_ISOLATION"),
+		Cgroup: hierarchy, Journal: journal, PodUID: podUID, DockerDirectory: "/var/lib/codespace",
+		Diagnostics: diagnostics, DevContainer: devContainer, NativeConfiguration: nativeConfiguration,
+	}
 	runtime.ConnectionEnvironment = make(map[string]string, len(runtimeplatform.ConnectionEnvironmentNames))
 	for _, name := range runtimeplatform.ConnectionEnvironmentNames {
 		runtime.ConnectionEnvironment[name] = os.Getenv(name)
@@ -164,12 +164,6 @@ func runWorker(parent context.Context, diagnostics io.Writer) (returnErr error) 
 	group.Go(func() error { return serveRuntimeServer(groupCtx, runtimeListener, runtimeServer) })
 	group.Go(func() error { return client.Run(groupCtx) })
 	group.Go(func() error { return runtime.MonitorDocker(groupCtx) })
-	group.Go(func() error {
-		if err := runtime.USBIP.WatchDeviceChanges(groupCtx); err != nil {
-			slog.Warn("USB device change notifications stopped", "error", err)
-		}
-		return nil
-	})
 	err = group.Wait()
 	if errors.Is(err, context.Canceled) && ctx.Err() != nil {
 		return nil
@@ -202,14 +196,7 @@ func prepareRuntimeServer(ctx context.Context, runtime *agentpkg.Runtime, remote
 	}
 	rpcServer := connect.NewServer()
 	agentv1connect.RegisterRuntimeEndpointServiceHandler(rpcServer, &agentpkg.RuntimeEndpointServer{Runtime: runtime})
-	agentv1connect.RegisterRuntimeUSBIPServiceHandler(rpcServer, &agentpkg.RuntimeUSBIPServer{Runtime: runtime})
-	events := &agentpkg.RuntimeEventServer{Runtime: runtime, Remote: remote}
-	agentv1connect.RegisterRuntimeEventServiceHandler(rpcServer, events)
-	runtime.USBIP.ReportEvent = func(ctx context.Context, message string) {
-		if _, err := events.Emit(ctx, &agentv1.EmitRequest{Type: "usb", Message: message}); err != nil {
-			slog.Warn("Report USB event", "error", err)
-		}
-	}
+	agentv1connect.RegisterRuntimeEventServiceHandler(rpcServer, &agentpkg.RuntimeEventServer{Runtime: runtime, Remote: remote})
 	mux := http.NewServeMux()
 	connecthttp.Mount(mux, rpcServer, connecthttp.WithReadMaxBytes(128*1024))
 	server := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: 16 * 1024}

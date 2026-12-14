@@ -61,7 +61,6 @@ type gatewayTestBackend struct {
 	address       string
 	endpointError error
 	reverse       workspaceReverseListener
-	reverseOpen   func(string, uint32) (workspaceReverseListener, error)
 }
 
 func (gatewayTestBackend) OpenWorkspaceShell(context.Context, workspaceShellRequest) (workspaceCommandSession, error) {
@@ -80,10 +79,7 @@ func (b gatewayTestBackend) OpenWorkspaceTCP(ctx context.Context, _ string, _ ui
 	return (&net.Dialer{}).DialContext(ctx, "tcp", b.address)
 }
 
-func (b gatewayTestBackend) OpenWorkspaceReverseTCP(_ context.Context, _, address string, port uint32) (workspaceReverseListener, error) {
-	if b.reverseOpen != nil {
-		return b.reverseOpen(address, port)
-	}
+func (b gatewayTestBackend) OpenWorkspaceReverseTCP(context.Context, string, string, uint32) (workspaceReverseListener, error) {
 	if b.reverse == nil {
 		return nil, fmt.Errorf("reverse TCP is not available")
 	}

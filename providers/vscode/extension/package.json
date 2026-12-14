@@ -75,33 +75,9 @@
         "enablement": "!giteaCodespace.portsBusy"
       },
       {
-        "command": "giteaCodespace.usb.refresh",
-        "title": "%usb.refresh%",
-        "icon": "$(refresh)",
-        "enablement": "giteaCodespace.usbAvailable && !giteaCodespace.usbBusy"
-      },
-      {
-        "command": "giteaCodespace.usb.attach",
-        "title": "%usb.attach%",
-        "icon": "$(add)",
-        "enablement": "giteaCodespace.usbAvailable && giteaCodespace.usbStatusReady && !giteaCodespace.usbBusy"
-      },
-      {
-        "command": "giteaCodespace.usb.detach",
-        "title": "%usb.detach%",
-        "icon": "$(debug-disconnect)",
-        "enablement": "giteaCodespace.usbAvailable && giteaCodespace.usbStatusReady && !giteaCodespace.usbBusy"
-      },
-      {
         "command": "giteaCodespace.ssh.copy",
         "title": "%ssh.copy%",
         "icon": "$(copy)"
-      },
-      {
-        "command": "giteaCodespace.usb.copyTunnel",
-        "title": "%usb.copyTunnel%",
-        "icon": "$(copy)",
-        "enablement": "giteaCodespace.usbAvailable"
       }
     ],
     "views": {
@@ -110,12 +86,6 @@
           "id": "giteaCodespace.ports",
           "name": "%portsView%",
           "contextualTitle": "%displayName%"
-        },
-        {
-          "id": "giteaCodespace.usb",
-          "name": "%usb.view%",
-          "contextualTitle": "%displayName%",
-          "when": "giteaCodespace.usbAvailable"
         }
       ]
     },
@@ -138,23 +108,8 @@
           "group": "navigation@2"
         },
         {
-          "command": "giteaCodespace.usb.attach",
-          "when": "view == giteaCodespace.usb && giteaCodespace.usbAvailable",
-          "group": "navigation@1"
-        },
-        {
-          "command": "giteaCodespace.usb.refresh",
-          "when": "view == giteaCodespace.usb && giteaCodespace.usbAvailable",
-          "group": "navigation@2"
-        },
-        {
           "command": "giteaCodespace.ssh.copy",
           "when": "view == giteaCodespace.ports",
-          "group": "navigation@3"
-        },
-        {
-          "command": "giteaCodespace.usb.copyTunnel",
-          "when": "view == giteaCodespace.usb && giteaCodespace.usbAvailable",
           "group": "navigation@3"
         }
       ],
@@ -188,29 +143,6 @@
           "command": "giteaCodespace.ports.remove",
           "when": "view == giteaCodespace.ports",
           "group": "3_remove"
-        },
-        {
-          "command": "giteaCodespace.usb.detach",
-          "when": "view == giteaCodespace.usb && viewItem == codespaceUSBDevice",
-          "group": "inline@1"
-        }
-      ],
-      "commandPalette": [
-        {
-          "command": "giteaCodespace.usb.refresh",
-          "when": "giteaCodespace.usbAvailable"
-        },
-        {
-          "command": "giteaCodespace.usb.attach",
-          "when": "giteaCodespace.usbAvailable"
-        },
-        {
-          "command": "giteaCodespace.usb.detach",
-          "when": "giteaCodespace.usbAvailable"
-        },
-        {
-          "command": "giteaCodespace.usb.copyTunnel",
-          "when": "giteaCodespace.usbAvailable"
         }
       ]
     }

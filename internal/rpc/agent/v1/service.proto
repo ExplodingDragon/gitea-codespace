@@ -41,12 +41,6 @@ service RuntimeEndpointService {
   rpc Delete(RuntimeEndpointServiceDeleteRequest) returns (RuntimeEndpointServiceDeleteResponse);
 }
 
-// RuntimeUSBIPService runs on the Runtime Pod's private Unix socket.
-service RuntimeUSBIPService {
-  // Run executes one bounded USB/IP client operation in the Runtime.
-  rpc Run(RuntimeUSBIPServiceRunRequest) returns (RuntimeUSBIPServiceRunResponse);
-}
-
 // RuntimeEventService shares the Runtime's private Unix socket.
 service RuntimeEventService {
   rpc Emit(EmitRequest) returns (EmitResponse);
@@ -66,35 +60,6 @@ message ReportEventRequest {
 }
 
 message ReportEventResponse {}
-
-enum RuntimeUSBIPOperation {
-  RUNTIME_USBIP_OPERATION_UNSPECIFIED = 0;
-  RUNTIME_USBIP_OPERATION_LIST = 1;
-  RUNTIME_USBIP_OPERATION_ATTACH = 2;
-  RUNTIME_USBIP_OPERATION_STATUS = 3;
-  RUNTIME_USBIP_OPERATION_DETACH = 4;
-  RUNTIME_USBIP_OPERATION_SOURCES = 5;
-}
-
-message RuntimeUSBIPServiceRunRequest {
-  RuntimeUSBIPOperation operation = 2;
-  string argument = 3;
-  string source = 4;
-}
-
-message RuntimeUSBIPServiceRunResponse {
-  string output = 1;
-  repeated USBIPSource sources = 2;
-}
-
-// Sources are live SSH registrations, not remote service health checks.
-message USBIPSource {
-  string name = 1;
-  uint32 port = 2;
-  string output = 3;
-  string error = 4;
-  string listener_id = 5;
-}
 
 message RuntimeEndpointServiceListRequest {}
 
@@ -283,15 +248,9 @@ message LoopbackTCP {
 
 message ReverseTCPListen {
   string listener_id = 1;
-  oneof target {
-    ContainerTCPBind container = 2;
-    string usbip_source = 3;
-  }
-}
-
-message ContainerTCPBind {
-  string address = 1;
-  uint32 port = 2;
+  string address = 2;
+  // Zero requests an available port in the primary container.
+  uint32 port = 3;
 }
 
 message ReverseTCPReady {

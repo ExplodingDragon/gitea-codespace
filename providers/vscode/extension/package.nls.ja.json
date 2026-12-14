@@ -8,12 +8,7 @@
   "command.rename": "Codespace: ポート名を変更",
   "command.visibility": "Codespace: ポートの公開範囲を変更",
   "command.remove": "Codespace: ポートの公開を停止",
-  "usb.view": "USB デバイス",
-  "usb.refresh": "USB デバイスを更新",
-  "usb.attach": "USB デバイスを接続",
-  "usb.detach": "USB デバイスを切断",
   "ssh.copy": "Codespace: SSH コマンドをコピー",
-  "usb.copyTunnel": "USB トンネルコマンドをコピー",
   "command.open": "Codespace: ブラウザーでポートを開く",
   "command.copy": "Codespace: ポートを開くアドレスをコピー",
   "command.copyPublic": "Codespace: 公開アドレスをコピー"

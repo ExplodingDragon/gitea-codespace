@@ -23,15 +23,13 @@ ACTIONLINT_VERSION := v1.7.12
 STATICCHECK_VERSION := v0.8.2
 HELM_CHECK_ARGS := --kube-version 1.36.0 --set admin.tokenSecret.name=codespace-admin
 BASH_SCRIPTS := \
-	tests/e2e/build-kata-kernel.sh \
 	tests/e2e/run.sh \
 	tests/e2e/setup-k3s.sh
 POSIX_SCRIPTS := \
 	deploy/prepare-gitea-cli.sh \
 	tests/e2e/web-ide/prepare \
 	tests/e2e/web-ide/serve \
-	$(sort $(wildcard devcontainer/docker/builtin/*.sh internal/devcontainerruntime/builtin/*.sh)) \
-	internal/cluster/usbip-e2e.sh
+	$(sort $(wildcard devcontainer/docker/builtin/*.sh internal/devcontainerruntime/builtin/*.sh))
 GO_FILES := $(shell find . -type d \( -name .git -o -name .tmp -o -name node_modules \) -prune -o -type f -name '*.go' -print)
 
 define prepare-proto-workspace

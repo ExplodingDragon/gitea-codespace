@@ -103,9 +103,9 @@ adjust an existing codespace.
 
 ## Codespace ports
 
-The bundled Codespace plugin provides a **Codespace → Ports** tab for listing,
-publishing, opening, copying, editing, and removing Gateway endpoints. Changes
-are shared with the Dev Container command and other Codespace IDE plugins.
+Open **Codespace** in the sidebar to list, publish, open, copy, edit, or remove
+Gateway endpoints. The Dev Container command and other Codespace IDE plugins
+use the same port list.
 
 Use `/ports` in a DSH conversation to manage ports or print their opening addresses:
 
@@ -126,50 +126,15 @@ normal copy action returns this opening address; public ports also offer
 **Copy public address** for sharing the application directly. Command and model
 output includes the opening address and endpoint ID. Use the ID for removal or
 URL lookup when Compose services share a port number. The CLI's JSON output
-provides both addresses; see [Publish application ports](../../README.md#publish-application-ports).
+provides both addresses; see [Publish application ports](../../docs/ports.md).
 
 ## SSH access
 
 Open **Connection help** in the Codespace page to view and copy the current
 workspace's SSH command. Run it on your local computer. The command remains
-available for manual copying when the browser cannot access the clipboard. Help
-is available independently of USB support; see the [SSH guide](../../docs/ssh.md)
-for connection variables, SFTP, desktop editors, and port forwarding.
-
-## USB devices
-
-Compatible Kata runtimes expose a **USB Devices** tab in the Codespace page,
-with devices grouped by source and attach and detach actions. First establish
-the workstation's [SSH reverse tunnel](../../docs/usbip.md#connect-a-source)
-using the USB/IP command in **Connection help** and a source name (default:
-`workstation`). The tab and USB commands appear when the runtime provides the USB
-CLI; the tab remains available if the tunnel disconnects so you can inspect or
-detach imported devices.
-
-The tab refreshes automatically while open and provides a manual **Refresh**
-action. Imported devices are marked **Imported**. A failed source displays its
-error alongside the last device list while other sources remain usable. Unmount
-disks before confirming detach. See the
-[USB guide](../../docs/usbip.md#attach-and-detach-devices) for device status,
-refresh failures, and reconnecting a source.
-
-The conversation command uses the same CLI as the page:
-
-```text
-/usb status
-/usb sources
-/usb list
-/usb list --source workstation
-/usb attach 1-1 --source workstation
-/usb detach 0
-```
-
-`attach` takes a source name and remote bus ID from `list`; the source can be
-omitted when only one is registered. `detach` takes the VHCI port from
-`status`, which can be zero. Supported runtimes also provide the model tools
-`codespace_usb_sources`, `codespace_usb_list`, `codespace_usb_status`,
-`codespace_usb_attach`, and `codespace_usb_detach`. The list tool accepts an
-optional `source` to query one server.
+available for manual copying when the browser cannot access the clipboard. See
+the [SSH guide](../../docs/ssh.md) for connection variables, SFTP, desktop
+editors, and port forwarding.
 
 ## Development
 

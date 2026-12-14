@@ -96,20 +96,11 @@ func run(ctx context.Context, mode string) error {
 	}
 	devicePluginSocket := devicePluginDir + "/codespace-e2e-" + mode + ".sock"
 	resourceName := "e2e.codespace.gitea.dev/" + mode
-	if err := os.MkdirAll(devicePluginDir, 0o755); err != nil {
-		return err
-	}
-	if err := os.RemoveAll(devicePluginSocket); err != nil {
-		return err
-	}
 	listener, err := net.Listen("unix", devicePluginSocket)
 	if err != nil {
 		return err
 	}
-	defer func() {
-		_ = listener.Close()
-		_ = os.Remove(devicePluginSocket)
-	}()
+	defer listener.Close()
 
 	server := grpc.NewServer()
 	pluginapi.RegisterDevicePluginServer(server, &allocationPlugin{

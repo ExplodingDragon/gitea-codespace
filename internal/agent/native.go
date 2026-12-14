@@ -8,7 +8,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"reflect"
 	"slices"
 	"strings"
 
@@ -132,29 +131,27 @@ func prepareNativeDevices(configuration *runtimeplatform.NativeConfiguration, so
 		resolved.Env = append(resolved.Env, name+"="+value)
 	}
 	slices.Sort(resolved.Env)
-	targets := map[string]any{}
+	targets := devcontainerruntime.NativeTargets{}
 	nodes := resolved.DeviceNodes[:0]
 	for _, node := range resolved.DeviceNodes {
-		if previous, exists := targets[node.Path]; exists {
-			if !reflect.DeepEqual(previous, node) {
-				return nil, fmt.Errorf("conflicting native device target %s", node.Path)
-			}
-			continue
+		added, err := targets.Add(node.Path, node)
+		if err != nil {
+			return nil, err
 		}
-		targets[node.Path] = node
-		nodes = append(nodes, node)
+		if added {
+			nodes = append(nodes, node)
+		}
 	}
 	resolved.DeviceNodes = nodes
 	mounts := resolved.Mounts[:0]
 	for _, mount := range resolved.Mounts {
-		if previous, exists := targets[mount.ContainerPath]; exists {
-			if !reflect.DeepEqual(previous, mount) {
-				return nil, fmt.Errorf("conflicting native mount target %s", mount.ContainerPath)
-			}
-			continue
+		added, err := targets.Add(mount.ContainerPath, mount)
+		if err != nil {
+			return nil, err
 		}
-		targets[mount.ContainerPath] = mount
-		mounts = append(mounts, mount)
+		if added {
+			mounts = append(mounts, mount)
+		}
 	}
 	resolved.Mounts = mounts
 	if err := (&cdi.ContainerEdits{ContainerEdits: resolved}).Validate(); err != nil {

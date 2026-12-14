@@ -17,6 +17,7 @@ import (
 	"gitea.dev/codespace/devcontainer"
 	"gitea.dev/codespace/internal/certificates"
 	configpkg "gitea.dev/codespace/internal/config"
+	"gitea.dev/codespace/internal/devcontainerruntime"
 	"gitea.dev/codespace/internal/runtimeplatform"
 	"github.com/distribution/reference"
 	corev1 "k8s.io/api/core/v1"
@@ -43,20 +44,6 @@ var platformEnvironmentNames = func() map[string]struct{} {
 	}
 	return names
 }()
-
-var platformMountTargets = []string{
-	"/var/lib/gitea-codespace",
-	"/usr/local/bin/gitea-codespace-endpoint",
-	"/usr/local/libexec/gitea-codespace-runtime",
-}
-
-var platformRuntimePaths = []string{
-	"/etc/cdi",
-	"/run/codespace",
-	"/run/identity",
-	"/var/lib/codespace",
-	"/var/run/cdi",
-}
 
 const (
 	maxNoProxyEntries = 128
@@ -422,7 +409,7 @@ func validateNativeConfiguration(configuration *runtimeplatform.NativeConfigurat
 		}
 	}
 	resources := make(map[corev1.ResourceName]struct{}, len(configuration.DevicePlugins))
-	targets := map[string]any{}
+	targets := devcontainerruntime.NativeTargets{}
 	environments := map[string]corev1.ResourceName{}
 	for _, device := range configuration.DevicePlugins {
 		if len(validation.IsQualifiedName(string(device.ResourceName))) != 0 || !strings.Contains(string(device.ResourceName), "/") {
@@ -459,7 +446,7 @@ func validateNativeConfiguration(configuration *runtimeplatform.NativeConfigurat
 					return fmt.Errorf("native device resource %q requires CDI device node paths", device.ResourceName)
 				}
 				for _, pattern := range device.CDI.DeviceNodePaths {
-					if _, err := filepath.Match(pattern, ""); err != nil || !canonicalAbsolutePath(pattern) || !strings.HasPrefix(pattern, "/dev/") || platformMountTarget(pattern) {
+					if _, err := filepath.Match(pattern, ""); err != nil || !canonicalAbsolutePath(pattern) || !strings.HasPrefix(pattern, "/dev/") {
 						return fmt.Errorf("native device resource %q has invalid CDI device node pattern %q", device.ResourceName, pattern)
 					}
 				}
@@ -474,7 +461,7 @@ func validateNativeConfiguration(configuration *runtimeplatform.NativeConfigurat
 	return nil
 }
 
-func validateHostAccess(resourceName corev1.ResourceName, hostAccess runtimeplatform.HostAccess, targets map[string]any, environments map[string]corev1.ResourceName) error {
+func validateHostAccess(resourceName corev1.ResourceName, hostAccess runtimeplatform.HostAccess, targets devcontainerruntime.NativeTargets, environments map[string]corev1.ResourceName) error {
 	for _, device := range hostAccess.Devices {
 		if !canonicalAbsolutePath(device.Source) || !canonicalAbsolutePath(device.Target) || !strings.HasPrefix(device.Source, "/dev/") || device.Permissions == "" || strings.Trim(device.Permissions, "rwm") != "" {
 			return fmt.Errorf("native device resource %q has an invalid device mapping", resourceName)
@@ -486,13 +473,9 @@ func validateHostAccess(resourceName corev1.ResourceName, hostAccess runtimeplat
 		if len(device.Permissions) != len(permissions) {
 			return fmt.Errorf("native device resource %q has duplicated device permissions", resourceName)
 		}
-		if previous, exists := targets[device.Target]; exists && previous != device {
-			return fmt.Errorf("native device target %q has conflicting mappings", device.Target)
+		if _, err := targets.Add(device.Target, device); err != nil {
+			return err
 		}
-		if platformMountTarget(device.Target) {
-			return fmt.Errorf("native device target %q is reserved for the Codespace runtime", device.Target)
-		}
-		targets[device.Target] = device
 	}
 	for _, mount := range hostAccess.Mounts {
 		if mount.SourceScope != "runtime" && mount.SourceScope != "node" {
@@ -501,16 +484,12 @@ func validateHostAccess(resourceName corev1.ResourceName, hostAccess runtimeplat
 		if !canonicalAbsolutePath(mount.Source) || !canonicalAbsolutePath(mount.Target) {
 			return fmt.Errorf("native device resource %q has an invalid mount mapping", resourceName)
 		}
-		if pathWithin(mount.Source, platformRuntimePaths) {
+		if reservedRuntimeSource(mount.Source) {
 			return fmt.Errorf("native host mount source %q is reserved for the Codespace runtime", mount.Source)
 		}
-		if previous, exists := targets[mount.Target]; exists && previous != mount {
-			return fmt.Errorf("native device target %q has conflicting mappings", mount.Target)
+		if _, err := targets.Add(mount.Target, mount); err != nil {
+			return err
 		}
-		if platformMountTarget(mount.Target) {
-			return fmt.Errorf("native device target %q is reserved for the Codespace runtime", mount.Target)
-		}
-		targets[mount.Target] = mount
 	}
 	for _, name := range hostAccess.ForwardEnvironment {
 		if !environmentPattern.MatchString(name) {
@@ -527,12 +506,8 @@ func validateHostAccess(resourceName corev1.ResourceName, hostAccess runtimeplat
 	return nil
 }
 
-func platformMountTarget(target string) bool {
-	return pathWithin(target, platformMountTargets)
-}
-
-func pathWithin(path string, reservedPaths []string) bool {
-	for _, reserved := range reservedPaths {
+func reservedRuntimeSource(path string) bool {
+	for _, reserved := range []string{"/etc/cdi", "/run/codespace", "/run/identity", "/var/lib/codespace", "/var/run/cdi"} {
 		if path == reserved || strings.HasPrefix(path, reserved+"/") {
 			return true
 		}

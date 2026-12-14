@@ -111,9 +111,8 @@ func Apply(ctx context.Context, request Request, stdout, stderr io.Writer) (_ *O
 			return prepareContainerStart(ctx, engine, state, request, stdout)
 		}, request.RunLifecycle, ready)
 		if err != nil {
-			// Start may have started some or all containers before preparing
-			// Runtime-owned mounts and lifecycle hooks. Stop the saved environment
-			// on failure; cancellation hands shutdown to the Agent-owned Docker.
+			// Startup can fail after some containers are running. Stop the saved
+			// environment; on cancellation the Agent shuts down Docker.
 			if request.Debug {
 				engine.WriteDiagnostics(ctx, request.OwnerID)
 			}
@@ -169,16 +168,8 @@ func prepareContainerStart(ctx context.Context, engine *containerdocker.Engine, 
 	if err := prepareRuntimeAccess(ctx, engine, state); err != nil {
 		return err
 	}
-	if err := prepareUSBIPMessageQueue(ctx, engine, state, request.USBIP); err != nil {
-		return err
-	}
-	if request.StartUSBNetworkDelivery != nil {
-		if err := request.StartUSBNetworkDelivery(ctx, state.PrimaryContainerID); err != nil {
-			return fmt.Errorf("start USB network delivery: %w", err)
-		}
-	}
 	maps.Copy(state.RemoteEnvironment, request.Native.Environment)
-	if err := configureRuntimeCommands(ctx, engine, state, request); err != nil {
+	if err := configureRuntimeCommands(ctx, engine, state.PrimaryContainerID, request.DevContainer.GiteaCLI); err != nil {
 		return err
 	}
 	state.RemoteEnvironment["NODE_EXTRA_CA_CERTS"] = containerPlatformCAPath

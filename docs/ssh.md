@@ -1,13 +1,12 @@
 # Connect over SSH
 
 The Codespace page in Gitea shows the SSH connection details. The bundled
-VS Code extension provides **Copy SSH command** in its Ports view; DeepSeek
-Harness provides it through **Codespace → Connection help**.
-Run the copied command on your local computer with an SSH key registered in Gitea. The
-connection uses the existing Gateway authentication and SSH host-key verification.
-
-The SSH login selects the Codespace; commands run as its Dev Container remote
-user. It is different from both your Gitea username and the container account.
+VS Code extension provides **Codespace: Copy SSH Command** in the
+**Codespace Ports** view.
+DeepSeek Harness provides it through **Codespace → Connection help**.
+Run the copied command on your local computer with an SSH key registered in Gitea.
+Use the SSH username shown for this Codespace: it tells Gateway which workspace
+to open. Inside the workspace, commands run as the Dev Container's remote user.
 
 ## Connection information inside the Dev Container
 
@@ -32,14 +31,11 @@ This file also contains access credentials; source it rather than printing or
 publishing its contents. System services receive the corresponding
 `systemd.env` through the platform's service configuration.
 
-The variables describe the Gateway selected for the site when the Runtime Pod
-is created. They remain stable for that Pod. After an operator changes the
-public address, stop and resume the Codespace to refresh them. The same behavior
-applies to Kata, Sysbox, and Native environments. Platform-provided values take
-precedence over secrets with the same names so connection instructions identify
-the current workspace.
+The values come from the site's Gateway when the Runtime Pod is created and
+take precedence over secrets with the same names. After an operator changes
+the public address, stop and resume the Codespace to refresh them.
 
-## Other uses
+## Reuse a local SSH configuration
 
 Use the host, port, and user shown by Gitea or the IDE to create a local
 `~/.ssh/config` entry. Replace the example values:
@@ -67,8 +63,4 @@ Remote SSH. From your local computer:
 | Open a shell | `ssh my-codespace` |
 | Transfer files | `sftp my-codespace` |
 | Reach Dev Container port 8080 locally | `ssh -NT -L 127.0.0.1:8080:127.0.0.1:8080 my-codespace` |
-
-For remote USB devices, obtain the tunnel command through the
-[USB connection guide](usbip.md#connect-a-source). Copying a command only prepares
-instructions; the connection begins when you run it on the computer that can
-reach the USB/IP server.
+| Reach local port 3000 from the Dev Container | `ssh -NT -R 127.0.0.1:3000:127.0.0.1:3000 my-codespace` |

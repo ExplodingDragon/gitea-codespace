@@ -125,19 +125,11 @@ type PlatformDevices struct {
 	ProvidesGPU  bool
 }
 
-func appendUniqueCapabilities(base []string, additions ...[]string) []string {
+func appendUniqueCapabilities(base, additions []string) []string {
 	result := slices.Clone(base)
-	seen := make(map[string]struct{}, len(base))
-	for _, capability := range base {
-		seen[capability] = struct{}{}
-	}
-	for _, values := range additions {
-		for _, capability := range values {
-			if _, exists := seen[capability]; exists {
-				continue
-			}
+	for _, capability := range additions {
+		if !slices.Contains(result, capability) {
 			result = append(result, capability)
-			seen[capability] = struct{}{}
 		}
 	}
 	return result
@@ -210,20 +202,6 @@ func (c *startingAPIClient) ContainerStart(ctx context.Context, id string, optio
 // Close releases the Docker client connection.
 func (e *Engine) Close() error {
 	return e.client.Close()
-}
-
-// ContainerProcess returns the live process and IPC mode needed by
-// platform-owned namespace preparation.
-func (e *Engine) ContainerProcess(ctx context.Context, containerID string) (int, string, error) {
-	inspectResult, err := e.client.ContainerInspect(ctx, containerID, client.ContainerInspectOptions{})
-	if err != nil {
-		return 0, "", err
-	}
-	inspect := inspectResult.Container
-	if inspect.State == nil || inspect.State.Pid <= 0 || inspect.HostConfig == nil {
-		return 0, "", fmt.Errorf("dev container process is not running")
-	}
-	return inspect.State.Pid, string(inspect.HostConfig.IpcMode), nil
 }
 
 // Create resolves configuration, creates resources, and completes the first lifecycle.

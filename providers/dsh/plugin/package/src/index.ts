@@ -5,9 +5,7 @@ import type {} from '@deepseek-ai/dsh-tools'
 import { registerPortsCommand } from './commands.ts'
 import { EndpointClient } from './endpoint.ts'
 import { endpointTools } from './tools.ts'
-import { USBClient } from './usb.ts'
-import { registerUSBCommands } from './usb-commands.ts'
-import type { Endpoint, EndpointInput, SSHConnection, USBList, USBStatus } from './types.ts'
+import type { Endpoint, EndpointInput, SSHConnection } from './types.ts'
 import { readSSHConnection } from './connection.ts'
 
 export type * from './types.ts'
@@ -24,14 +22,12 @@ export class CodespaceEndpointService extends TypertRemoteService {
   static inject = ['commands', 'tools']
 
   private readonly endpoints = new EndpointClient()
-  private readonly usb = new USBClient()
 
   /** Install the service and its non-browser entry points. */
   constructor(ctx: Context) {
     super(ctx, 'codespaceEndpoints', { namespace: 'codespace' })
     registerPortsCommand(ctx, this.endpoints)
     for (const tool of endpointTools(this.endpoints)) ctx.tools.register(tool)
-    registerUSBCommands(ctx, this.usb)
   }
 
   /** List the current runtime endpoint declarations. */
@@ -55,32 +51,6 @@ export class CodespaceEndpointService extends TypertRemoteService {
   @Remote
   sshConnection(): SSHConnection | null {
     return readSSHConnection(process.env)
-  }
-
-  /** USB capability is fixed when the Runtime starts; tunnel state is separate. */
-  @Remote
-  usbAvailable(): boolean {
-    return this.usb.available
-  }
-
-  @Remote
-  usbList(signal: AbortSignal): Promise<USBList> {
-    return this.usb.list(signal)
-  }
-
-  @Remote
-  usbStatus(signal: AbortSignal): Promise<USBStatus> {
-    return this.usb.status(signal)
-  }
-
-  @Remote
-  usbAttach(busId: string, source: string): Promise<void> {
-    return this.usb.attach(busId, source, this.ctx.invocation?.signal)
-  }
-
-  @Remote
-  usbDetach(port: number): Promise<void> {
-    return this.usb.detach(port, this.ctx.invocation?.signal)
   }
 }
 

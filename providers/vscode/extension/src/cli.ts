@@ -2,8 +2,6 @@
 // SPDX-License-Identifier: MIT
 
 import { execFile } from "node:child_process";
-import { constants } from "node:fs";
-import { access } from "node:fs/promises";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -96,43 +94,46 @@ function validAddress(value: unknown): value is string {
   }
 }
 
-export class RuntimeCommand {
+export class EndpointClient {
   private readonly abortController = new AbortController();
 
-  constructor(
-    private readonly file: string,
-    private readonly timeout: number,
-    private readonly log: (message: string) => void,
-  ) {}
-
-  async available(): Promise<boolean> {
-    try {
-      await access(this.file, constants.X_OK);
-      return true;
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code === "ENOENT" || code === "EACCES") return false;
-      throw error;
-    }
-  }
+  constructor(private readonly log: (message: string) => void) {}
 
   dispose(): void {
     this.abortController.abort();
   }
 
-  protected async run(
-    arguments_: string[],
-  ): Promise<{ stdout: string; stderr: string }> {
-    this.log(`$ ${this.file} ${arguments_.map(shellQuote).join(" ")}`);
+  list(): Promise<Endpoint[]> {
+    return this.run(["list"]);
+  }
+
+  set(endpoint: EndpointInput): Promise<Endpoint[]> {
+    return this.run([
+      "set",
+      endpoint.id ?? String(endpoint.port),
+      "--label",
+      endpoint.label,
+      `--public=${endpoint.visibility === "public"}`,
+    ]);
+  }
+
+  delete(id: string): Promise<Endpoint[]> {
+    return this.run(["delete", id]);
+  }
+
+  private async run(args: string[]): Promise<Endpoint[]> {
+    const argv = [...args, "--format", "json"];
+    const command = argv.map(shellQuote).join(" ");
+    this.log(`$ ${endpointCLI} ${command}`);
     try {
-      const result = await execFileAsync(this.file, arguments_, {
+      const { stdout, stderr } = await execFileAsync(endpointCLI, argv, {
         encoding: "utf8",
         signal: this.abortController.signal,
-        timeout: this.timeout,
+        timeout: 5000,
         maxBuffer: 1024 * 1024,
       });
-      if (result.stderr.trim()) this.log(result.stderr.trimEnd());
-      return result;
+      if (stderr.trim()) this.log(stderr.trimEnd());
+      return parseEndpointList(stdout);
     } catch (error) {
       const stderr = (error as { stderr?: unknown } | null)?.stderr;
       const detail =
@@ -141,40 +142,10 @@ export class RuntimeCommand {
           : error instanceof Error
             ? error.message
             : String(error);
-      const message = `${arguments_.map(shellQuote).join(" ")}: ${detail}`;
+      const message = `${command}: ${detail}`;
       this.log(message);
       throw new Error(message, { cause: error });
     }
-  }
-}
-
-export class EndpointClient extends RuntimeCommand {
-  constructor(log: (message: string) => void) {
-    super(endpointCLI, 5000, log);
-  }
-
-  async list(): Promise<Endpoint[]> {
-    const { stdout } = await this.run(["list", "--format", "json"]);
-    return parseEndpointList(stdout);
-  }
-
-  async set(endpoint: EndpointInput): Promise<Endpoint[]> {
-    const arguments_ = [
-      "set",
-      endpoint.id ?? String(endpoint.port),
-      "--label",
-      endpoint.label,
-      `--public=${endpoint.visibility === "public"}`,
-      "--format",
-      "json",
-    ];
-    return parseEndpointList((await this.run(arguments_)).stdout);
-  }
-
-  async delete(id: string): Promise<Endpoint[]> {
-    return parseEndpointList(
-      (await this.run(["delete", id, "--format", "json"])).stdout,
-    );
   }
 }
 

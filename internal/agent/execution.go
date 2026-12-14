@@ -55,12 +55,6 @@ type Runtime struct {
 	DevContainer               devcontainerruntime.Configuration
 	NativeDevices              *NativeDevices
 	NativeConfiguration        *runtimeplatform.NativeConfiguration
-	USBIP                      *USBIPRuntime
-	forwards                   reverseForwards
-	networkCtx                 context.Context
-	cancelNetwork              context.CancelFunc
-	lifecycleDone              <-chan struct{}
-	postAttachTasks            sync.WaitGroup
 	systemCABundlePath         string
 	proxyCABundlePath          string
 	outboundCABundlePath       string
@@ -72,6 +66,11 @@ type Runtime struct {
 
 	mu              sync.RWMutex
 	target          *agentv1.AccessTarget
+	accessCtx       context.Context
+	cancelAccess    context.CancelFunc
+	forwards        reverseForwards
+	lifecycleDone   <-chan struct{}
+	postAttachTasks sync.WaitGroup
 	endpoints       []*codespacev1.RuntimeEndpoint
 	endpointsLoaded bool
 	targetChanged   chan struct{}
@@ -88,7 +87,7 @@ func (r *Runtime) Execute(ctx context.Context, response *agentv1.ControlResponse
 	defer close(lifecycleDone)
 	defer func() {
 		if returnErr != nil || ctx.Err() != nil {
-			r.closeNetworkAccess()
+			r.closeAccess()
 		}
 		if returnErr != nil && r.Debug {
 			writeFailureDiagnostics(stderr, r.Cgroup, r.Isolation == "kata")
@@ -164,8 +163,8 @@ func (r *Runtime) Execute(ctx context.Context, response *agentv1.ControlResponse
 		// message arrives first, stopping Docker resources shortens shutdown.
 		request := devcontainerruntime.Request{
 			Debug: r.Debug, Action: "delete", OwnerID: r.Journal.record.Identity.ResourceUID,
-			OperationVersion: operation.OperationRversion, USBIP: r.usbIPContainerConfiguration(),
-			BeforeContainerStop: r.closeNetworkAccess,
+			OperationVersion:    operation.OperationRversion,
+			BeforeContainerStop: r.closeAccess,
 		}
 		if operation.GetStop() != nil {
 			request.Action, request.DevContainer = "stop", r.DevContainer
@@ -258,7 +257,7 @@ func (r *Runtime) MonitorDocker(ctx context.Context) error {
 	if expected {
 		return nil
 	}
-	r.closeNetworkAccess()
+	r.closeAccess()
 	return errors.Join(errors.New("docker daemon exited unexpectedly"), daemon.err)
 }
 
@@ -273,15 +272,10 @@ func (r *Runtime) stopDocker() error {
 	return docker.Close()
 }
 
-// Close stops the Runtime-owned Docker daemon and releases Agent-owned USB/IP
-// mounts before the worker exits.
+// Close ends workspace access before shutting down the Runtime's Docker daemon.
 func (r *Runtime) Close() error {
-	r.closeNetworkAccess()
-	dockerErr := r.stopDocker()
-	if r.USBIP == nil {
-		return dockerErr
-	}
-	return errors.Join(dockerErr, r.USBIP.Close())
+	r.closeAccess()
+	return r.stopDocker()
 }
 
 func (r *Runtime) create(ctx context.Context, executor *Executor, response *agentv1.ControlResponse, trust runtimeTrust, report func(codespacev1.RuntimeBootStage, *agentv1.AccessTarget), stdout, stderr io.Writer) error {
@@ -352,7 +346,6 @@ func (r *Runtime) create(ctx context.Context, executor *Executor, response *agen
 		}
 	}
 	outcome, applyErr := executor.Apply(ctx, devcontainerruntime.Request{
-		StartUSBNetworkDelivery: r.USBIP.StartNetworkDelivery,
 		Ready: func(outcome *devcontainerruntime.Outcome) error {
 			endpoints, _, err := devcontainerruntime.ConfiguredEndpoints(outcome.Environment)
 			if err == nil {
@@ -367,7 +360,8 @@ func (r *Runtime) create(ctx context.Context, executor *Executor, response *agen
 		Action: "create", OwnerID: r.Journal.record.Identity.ResourceUID,
 		OperationVersion: operation.OperationRversion, Workspace: workspace, Source: source, HostUser: hostUser,
 		GitUserName: strings.TrimSpace(payload.GitIdentity.GiteaUsername), GitUserEmail: strings.TrimSpace(payload.GitIdentity.GitUserEmail),
-		GiteaURL: trust.giteaURL, LocalEnvironment: runtimeLocalEnvironment(hostUser, trust), Secrets: secrets, Cache: cache, DevContainer: r.DevContainer, Native: r.nativeContainerConfiguration(), USBIP: r.usbIPContainerConfiguration(),
+		GiteaURL: trust.giteaURL, LocalEnvironment: runtimeLocalEnvironment(hostUser, trust), Secrets: secrets,
+		Cache: cache, DevContainer: r.DevContainer, Native: r.nativeContainerConfiguration(),
 	})
 	cleanupErr := cleanupCredentials()
 	if applyErr != nil || cleanupErr != nil {
@@ -402,13 +396,14 @@ func (r *Runtime) resume(ctx context.Context, executor *Executor, response *agen
 	report(codespacev1.RuntimeBootStage_RUNTIME_BOOT_STAGE_PREPARE_WORKSPACE, nil)
 	report(codespacev1.RuntimeBootStage_RUNTIME_BOOT_STAGE_START_ENVIRONMENT, nil)
 	outcome, err := executor.Apply(ctx, devcontainerruntime.Request{
-		StartUSBNetworkDelivery: r.USBIP.StartNetworkDelivery,
 		Ready: func(outcome *devcontainerruntime.Outcome) error {
 			return r.publishAccess(response.Operation.OperationRversion, outcome, secrets, report, executor.Stdout)
 		},
 		Debug:  r.Debug,
 		Action: "resume", OwnerID: r.Journal.record.Identity.ResourceUID,
-		OperationVersion: response.Operation.OperationRversion, HostUser: hostUser, GiteaURL: trust.giteaURL, LocalEnvironment: runtimeLocalEnvironment(hostUser, trust), Secrets: secrets, DevContainer: r.DevContainer, Native: r.nativeContainerConfiguration(), USBIP: r.usbIPContainerConfiguration(),
+		OperationVersion: response.Operation.OperationRversion, HostUser: hostUser, GiteaURL: trust.giteaURL,
+		LocalEnvironment: runtimeLocalEnvironment(hostUser, trust), Secrets: secrets,
+		DevContainer: r.DevContainer, Native: r.nativeContainerConfiguration(),
 	})
 	if err != nil {
 		return err
@@ -436,40 +431,6 @@ func (r *Runtime) nativeContainerConfiguration() devcontainerruntime.NativeConta
 		return devcontainerruntime.NativeContainerConfiguration{}
 	}
 	return r.NativeDevices.DevContainer
-}
-
-func (r *Runtime) usbIPContainerConfiguration() devcontainerruntime.USBIPContainerConfiguration {
-	if r.USBIP == nil || !r.USBIP.Enabled() {
-		return devcontainerruntime.USBIPContainerConfiguration{}
-	}
-	return devcontainerruntime.USBIPContainerConfiguration{Enabled: true, DeviceRoot: USBIPDeviceRootPath, DevptsRoot: USBIPDevptsPath}
-}
-
-func (r *Runtime) closeNetworkAccess() {
-	r.USBIP.StopNetworkDelivery()
-	r.mu.Lock()
-	r.target = nil
-	if r.cancelNetwork != nil {
-		r.cancelNetwork()
-		r.networkCtx, r.cancelNetwork = nil, nil
-	}
-	r.forwards.close()
-	r.mu.Unlock()
-	r.postAttachTasks.Wait()
-}
-
-func (r *Runtime) setAccessState(target *agentv1.AccessTarget, secrets map[string]string) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.target != nil && (r.target.PrimaryContainerId != target.PrimaryContainerId || r.target.Version != target.Version) {
-		if r.cancelNetwork != nil {
-			r.cancelNetwork()
-			r.networkCtx, r.cancelNetwork = nil, nil
-		}
-		r.forwards.close()
-	}
-	r.target = proto.Clone(target).(*agentv1.AccessTarget)
-	r.secrets = maps.Clone(secrets)
 }
 
 func (r *Runtime) accessTarget(version int64, state *devcontainer.State, publishWebIDEEndpoint bool) (*agentv1.AccessTarget, error) {
@@ -502,7 +463,7 @@ func accessTargetForContainer(version int64, primaryContainerID, workspaceFolder
 			containerID = primaryContainerID
 		}
 		target.Endpoints = append(target.Endpoints, &agentv1.EndpointTarget{
-			Endpoint: proto.Clone(endpoint).(*codespacev1.RuntimeEndpoint), ContainerId: containerID, Port: endpoint.Port,
+			Endpoint: proto.CloneOf(endpoint), ContainerId: containerID, Port: endpoint.Port,
 		})
 	}
 	return target

@@ -7,7 +7,6 @@ import type {} from '@deepseek-ai/dsh-api-gateway/client'
 import codespaceRemote from '@gitea/codespace-dsh/remote'
 import { CodespacePanel, CodespacePanelIcon, type CodespacePanelInjected } from './CodespacePanel.tsx'
 import { de, en, es, fr, ja, NS, pt, ru, zh } from './locales.ts'
-import { USB_NS, usbLocales } from './usb-locales.ts'
 import type { SSHConnection } from '../types.ts'
 import { CONNECTION_NS, connectionLocales } from './connection-locales.ts'
 
@@ -33,28 +32,14 @@ export async function apply(ctx: Context): Promise<() => Promise<void>> {
     } catch (error) {
       console.warn('Codespace SSH connection query failed', error)
     }
-    let usbAvailable = false
-    try {
-      usbAvailable = await unwrap(() => scope.remote.codespace.usbAvailable())
-    } catch (error) {
-      console.warn('Codespace USB capability query failed', error)
-    }
-    scope.effect(() => scope.locale.register(USB_NS, usbLocales), 'codespace: USB dictionaries')
     const injected: CodespacePanelInjected = {
       connection,
       portsT: scope.locale.bind(NS),
-      usbT: scope.locale.bind(USB_NS),
       ports: {
         list: () => unwrap(() => scope.remote.codespace.list()),
         publish: endpoint => unwrap(() => scope.remote.codespace.publish(endpoint)),
-        unpublish: port => unwrap(() => scope.remote.codespace.unpublish(port)),
+        unpublish: id => unwrap(() => scope.remote.codespace.unpublish(id)),
       },
-      usb: usbAvailable ? {
-        status: signal => unwrap(() => scope.remote.codespace.usbStatus(signal)),
-        list: signal => unwrap(() => scope.remote.codespace.usbList(signal)),
-        attach: (busId, source) => unwrap(() => scope.remote.codespace.usbAttach(busId, source)),
-        detach: port => unwrap(() => scope.remote.codespace.usbDetach(port)),
-      } : null,
     }
     scope.effect(() => scope.slots.inject('main', () => scope.slots.register({
       name: 'main', key: PANEL_ID, locale: CONNECTION_NS, inject: () => injected,

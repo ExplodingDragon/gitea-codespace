@@ -16,8 +16,6 @@ configuration and can be used from a browser, a desktop editor, SSH, or SFTP.
 - Provides Web IDE, SSH, SFTP, and forwarded application access through a
   shared Gateway.
 - Supports Kata Containers, Sysbox, and the cluster's native container runtime.
-- Connects remote USB devices to compatible Kata environments through the
-  existing authenticated SSH endpoint.
 - Supports persistent build caching and registry mirrors for repeated builds.
 - Supplies official VS Code and DeepSeek Harness Web IDE providers while
   allowing compatible third-party providers.
@@ -127,48 +125,24 @@ unavailable for fork pull requests; manual values remain available to anyone
 allowed to create the Codespace. The code running in the environment can read
 the injected values.
 
-The Codespace page lists the available Web IDE, SSH connection, and forwarded
-application URLs. Once the runtime is ready, an editor preparation or launch
-submission failure is logged and leaves Web IDE access unavailable; SSH and
-other basic access remain available. Provider image pull or mount failures
-occur earlier and prevent the runtime from starting. Stopping a Codespace
-releases its runtime resources while retaining the workspace for its next start.
+The Codespace page lists the available Web IDE, SSH connection, and application
+URLs. If editor setup or launch fails inside the Dev Container, check the
+Codespace log and connect over SSH or SFTP. A provider image pull or mount
+failure prevents the Runtime Pod from starting. Stopping a Codespace releases
+its runtime resources and retains the workspace for the next start.
 
 ## Publish application ports
 
-The official Web IDE providers include a Ports interface. The same operations are
-available from any Dev Container through `gitea-codespace-endpoint`, which is
-useful for scripts and other editors:
+Start the application, then publish its port in the Web IDE or from the primary
+Dev Container:
 
 ```sh
-gitea-codespace-endpoint list
 gitea-codespace-endpoint set 3000 --label "Web application"
-gitea-codespace-endpoint set 8080 --label "Public preview" --public
 gitea-codespace-endpoint url 3000
-gitea-codespace-endpoint delete 8080
 ```
 
-Open or copy a port address from the IDE's Ports view, or use `url` in the CLI.
-The opening address reuses the browser's current workspace session for private
-ports. A browser without that session follows the normal Gitea sign-in flow.
-Public ports redirect directly to the application; use `--public` only for
-services intended to be accessible without a Gateway session. `url --direct`
-prints the application's direct address, which can be shared for public ports.
-
-`list --format json` returns each endpoint's `id`, `port`, `label`, `visibility`,
-`url`, and `open_url`. `set` and `delete` also accept the ID from this list, so
-Compose services using the same port can be managed separately. An ambiguous
-port number returns an error. When editing, omitted flags retain their current
-values; use `--public=false` to make a port private. Newly published routes may
-take a moment to reach the Gateway; retry the opening address if it reports
-that the port is not available yet.
-
-## Connect a remote USB device
-
-Compatible Kata environments can connect remote USB devices through the
-Codespace SSH endpoint. Manage devices from the bundled IDE plugins or the
-Dev Container command line. See [Connect USB devices](docs/usbip.md) for setup,
-multiple device sources, and reconnecting after a stop.
+New ports are private. See [Publish application ports](docs/ports.md) to open
+or share a service, manage Compose endpoints, and automate port changes.
 
 ## Report workspace events
 
@@ -198,7 +172,8 @@ for an existing installation.
 - [Choose and configure a Web IDE provider](providers/README.md)
 - [Configure build caching](docs/build-cache.md)
 - [Connect over SSH and SFTP](docs/ssh.md)
-- [Connect USB devices](docs/usbip.md)
+- [Publish application ports](docs/ports.md)
+- [Report workspace events](docs/events.md)
 - [Develop and test Gitea Codespace](DEVELOPMENT.md)
 - [Review the architecture and design](https://github.com/ExplodingDragon/gitea-dev/tree/main/src/codespace)
 

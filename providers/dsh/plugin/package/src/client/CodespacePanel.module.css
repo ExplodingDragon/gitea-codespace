@@ -14,18 +14,15 @@
   width: 100%;
   max-width: 960px;
   margin: 0 auto;
-  padding: 28px 32px 48px;
+  padding: 28px clamp(16px, 4%, 32px) 48px;
+  container-type: inline-size;
 }
 
-.header,
-.toolbar {
+.header {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-}
-
-.header {
   margin-bottom: 20px;
   padding-inline-start: var(--dsh-frame-leading-clearance, 0px);
 }
@@ -37,14 +34,7 @@
   font-weight: 500;
 }
 
-.tabs { width: min(100%, 300px); margin-bottom: 20px; }
-.toolbar { flex-wrap: wrap; min-height: 32px; margin-bottom: 16px; }
-.actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .iconButton { width: 32px; height: 32px; padding: 0; flex-shrink: 0; }
-.error { margin: 12px 0; color: var(--dsw-alias-state-error-primary); overflow-wrap: anywhere; }
-.error p { margin: 4px 0; }
-.status { margin: 0; color: var(--dsw-alias-label-secondary); font-size: 13px; }
-.feedback { margin: 24px 0; color: var(--dsw-alias-label-secondary); }
 
 @media (max-width: 767px) {
   .content { padding: 20px 16px 32px; }

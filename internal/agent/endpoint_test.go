@@ -53,7 +53,7 @@ func TestRuntimeEndpointStateUpdatesPublishedTarget(t *testing.T) {
 	accessCtx, release, err := runtime.networkAccessContext(t.Context(), target)
 	require.NoError(t, err)
 	defer release()
-	t.Cleanup(runtime.closeNetworkAccess)
+	t.Cleanup(runtime.closeAccess)
 
 	changes := runtime.TargetChanges()
 	err = runtime.setEndpoint(&codespacev1.RuntimeEndpoint{EndpointId: "port-8080", Label: "Preview", Public: true, Port: 8080, Url: "https://untrusted.example.test/"})
@@ -75,7 +75,6 @@ func TestRuntimeEndpointStateUpdatesPublishedTarget(t *testing.T) {
 	require.Empty(t, updated.Endpoints[2].Endpoint.Url)
 	require.Equal(t, runtimeendpoint.WorkspaceEndpointID, updated.Endpoints[0].Endpoint.EndpointId)
 	require.NoError(t, accessCtx.Err(), "endpoint publication preserves existing network streams")
-	require.Empty(t, accessTargetForContainer(1, "container", "/workspaces/project", false, nil, nil).Endpoints)
 
 	runtime.setAccessState(accessTargetForContainer(3, "container", "/workspaces/project", false, runtime.endpoints, nil), nil)
 	err = runtime.setEndpoint(&codespacev1.RuntimeEndpoint{EndpointId: "port-9090", Label: "Metrics", Port: 9090})

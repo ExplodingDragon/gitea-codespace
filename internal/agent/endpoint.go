@@ -67,10 +67,7 @@ func (r *Runtime) TargetChanges() <-chan struct{} {
 func (r *Runtime) CurrentAccessTarget() *agentv1.AccessTarget {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	if r.target == nil {
-		return nil
-	}
-	return proto.Clone(r.target).(*agentv1.AccessTarget)
+	return proto.CloneOf(r.target)
 }
 
 func (r *Runtime) listEndpoints() ([]*codespacev1.RuntimeEndpoint, error) {
@@ -240,7 +237,7 @@ func sortRuntimeEndpoints(endpoints []*codespacev1.RuntimeEndpoint) {
 func cloneEndpoints(endpoints []*codespacev1.RuntimeEndpoint) []*codespacev1.RuntimeEndpoint {
 	result := make([]*codespacev1.RuntimeEndpoint, 0, len(endpoints))
 	for _, endpoint := range endpoints {
-		result = append(result, proto.Clone(endpoint).(*codespacev1.RuntimeEndpoint))
+		result = append(result, proto.CloneOf(endpoint))
 	}
 	return result
 }

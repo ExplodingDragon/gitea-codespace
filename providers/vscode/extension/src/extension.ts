@@ -3,13 +3,10 @@
 
 import * as vscode from "vscode";
 import { registerPorts } from "./ports-view.js";
-import { registerUSB } from "./usb-view.js";
 import { readSSHConnection, sshCommand } from "./connection.js";
 import { showOperationError } from "./errors.js";
 
-export async function activate(
-  context: vscode.ExtensionContext,
-): Promise<void> {
+export function activate(context: vscode.ExtensionContext): void {
   const output = vscode.window.createOutputChannel("Gitea Codespace");
   context.subscriptions.push(
     output,
@@ -38,9 +35,4 @@ export async function activate(
     }),
   );
   registerPorts(context, output);
-  try {
-    await registerUSB(context, output);
-  } catch (error) {
-    output.appendLine(`USB initialization failed: ${String(error)}`);
-  }
 }

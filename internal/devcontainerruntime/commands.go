@@ -8,7 +8,6 @@ import (
 	_ "embed"
 	"fmt"
 
-	"gitea.dev/codespace/devcontainer"
 	containerdocker "gitea.dev/codespace/devcontainer/docker"
 )
 
@@ -17,9 +16,6 @@ var endpointScript []byte
 
 //go:embed builtin/event.sh
 var eventScript []byte
-
-//go:embed builtin/usbip.sh
-var usbIPScript []byte
 
 //go:embed builtin/gt.sh
 var giteaCLIWrapper []byte
@@ -32,13 +28,12 @@ const (
 	ContainerRuntimeBinary  = "/usr/local/libexec/gitea-codespace-runtime"
 	containerEndpointBinary = "/usr/local/bin/gitea-codespace-endpoint"
 	containerEventBinary    = "/usr/local/bin/gitea-codespace-event"
-	containerUSBIPBinary    = "/usr/local/bin/gitea-codespace-usbip"
 	platformGiteaCLIPath    = "/usr/local/libexec/gitea-codespace/gt"
 	containerGiteaCLIPath   = "/usr/local/bin/gt"
 )
 
-func configureRuntimeCommands(ctx context.Context, engine *containerdocker.Engine, state *devcontainer.State, request Request) error {
-	if err := engine.Run(ctx, state.PrimaryContainerID, "0", "/", []string{"mkdir", "-p", "/usr/local/libexec", "/usr/local/bin"}, nil, nil); err != nil {
+func configureRuntimeCommands(ctx context.Context, engine *containerdocker.Engine, containerID string, installGiteaCLI bool) error {
+	if err := engine.Run(ctx, containerID, "0", "/", []string{"mkdir", "-p", "/usr/local/libexec", "/usr/local/bin"}, nil, nil); err != nil {
 		return fmt.Errorf("prepare platform directories in Dev Container: %w", err)
 	}
 	for _, command := range []struct {
@@ -48,24 +43,15 @@ func configureRuntimeCommands(ctx context.Context, engine *containerdocker.Engin
 		{containerEndpointBinary, endpointScript},
 		{containerEventBinary, eventScript},
 	} {
-		if err := engine.CopyContent(ctx, state.PrimaryContainerID, command.path, 0o755, command.script); err != nil {
+		if err := engine.CopyContent(ctx, containerID, command.path, 0o755, command.script); err != nil {
 			return err
 		}
 	}
-	if request.USBIP.Enabled {
-		if err := engine.CopyContent(ctx, state.PrimaryContainerID, containerUSBIPBinary, 0o755, usbIPScript); err != nil {
-			return err
-		}
-	} else if err := engine.Run(ctx, state.PrimaryContainerID, "0", "/", []string{"rm", "-f", containerUSBIPBinary}, nil, nil); err != nil {
-		return err
-	}
-	if request.DevContainer.GiteaCLI {
-		if err := engine.Run(ctx, state.PrimaryContainerID, "0", "/", []string{"/bin/sh", "-c", installGiteaCLIScript}, nil, nil); err != nil {
+	if installGiteaCLI {
+		if err := engine.Run(ctx, containerID, "0", "/", []string{"/bin/sh", "-c", installGiteaCLIScript}, nil, nil); err != nil {
 			return fmt.Errorf("install Gitea CLI in Dev Container: %w", err)
 		}
-		if err := engine.CopyContent(ctx, state.PrimaryContainerID, containerGiteaCLIPath, 0o755, giteaCLIWrapper); err != nil {
-			return err
-		}
+		return engine.CopyContent(ctx, containerID, containerGiteaCLIPath, 0o755, giteaCLIWrapper)
 	}
 	return nil
 }

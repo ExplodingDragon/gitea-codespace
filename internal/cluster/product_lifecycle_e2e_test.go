@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -49,6 +50,7 @@ import (
 	"oras.land/oras-go/v2/content/oci"
 	"oras.land/oras-go/v2/registry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
 
 type e2eWebIDEImageResolver struct {
@@ -365,40 +367,12 @@ func (s *lifecycleRemote) waitFinal(t *testing.T, version int64, timeout time.Du
 }
 
 func TestKubernetesE2EProductLifecycle(t *testing.T) {
-	testKubernetesProductLifecycle(t, false)
-}
-
-func TestKubernetesE2EUSBIPLifecycle(t *testing.T) {
-	requireE2E(t)
-	if os.Getenv("CODESPACE_E2E_USBIP") != "1" {
-		t.Skip("requires the Kata USB/IP guest kernel and virtual device fixture")
-	}
-	testKubernetesProductLifecycle(t, true)
-}
-
-func testKubernetesProductLifecycle(t *testing.T, usbIPE2E bool) {
-	t.Helper()
 	requireE2E(t)
 	runtime := requireE2ERuntime(t)
 	listenAddress := requireE2EEnvironment(t, "CODESPACE_E2E_GITEA_LISTEN")
 	nodeAddress := requireE2EEnvironment(t, "CODESPACE_E2E_NODE_ADDRESS")
 	webIDEImage := requireE2EEnvironment(t, "CODESPACE_E2E_WEB_IDE_IMAGE")
 	webIDELayout := requireE2EEnvironment(t, "CODESPACE_E2E_WEB_IDE_LAYOUT")
-	kernelRelease := ""
-	if usbIPE2E {
-		require.Equal(t, api.IsolationKata, runtime.isolation)
-		runtime.runtimeClass = requireE2EEnvironment(t, "CODESPACE_E2E_USBIP_RUNTIME_CLASS")
-		kernelRelease = requireE2EEnvironment(t, "CODESPACE_E2E_USBIP_KERNEL_RELEASE")
-	}
-	usbIPE2EDevContainerContent := ""
-	if usbIPE2E {
-		usbIPE2EDevContainerContent = fmt.Sprintf(`{
-				"build":{"dockerfile":"../Dockerfile","context":".."},
-				"containerUser":"root","remoteUser":"vscode","overrideCommand":false,"init":false,
-				"containerEnv":{"CODESPACE_E2E_USBIP_KERNEL_RELEASE":%q},
-				"customizations":{"e2e":{"text":"repository","enabled":false,"count":4,"ratio":3.5,"mode":"safe","items":["repository"],"nested":{"value":"repository-nested"}}}
-		}`, kernelRelease)
-	}
 	require.NotEmpty(t, net.ParseIP(nodeAddress), "CODESPACE_E2E_NODE_ADDRESS must be a Kubernetes node IP")
 
 	listener, err := net.Listen("tcp4", listenAddress)
@@ -414,7 +388,7 @@ func testKubernetesProductLifecycle(t *testing.T, usbIPE2E bool) {
 	sshSigner, err := ssh.NewSignerFromKey(privateKey)
 	require.NoError(t, err)
 	remote.sshPublicKey = sshSigner.PublicKey().Marshal()
-	repositoryDirectory, commit := lifecycleGitRepository(t, usbIPE2E, usbIPE2EDevContainerContent)
+	repositoryDirectory, commit := lifecycleGitRepository(t)
 	rpcServer := connect.NewServer()
 	codespacev1connect.RegisterManagerServiceHandler(rpcServer, remote)
 	handler := http.NewServeMux()
@@ -450,17 +424,33 @@ func testKubernetesProductLifecycle(t *testing.T, usbIPE2E bool) {
 	require.NoError(t, err)
 	admin := &AdminServer{Client: c, Namespace: managementNamespace, WebIDEResolver: e2eWebIDEImageResolver{store: providerStore}}
 	suffix := cluster.runID
-	if usbIPE2E {
-		suffix += "-usbip"
-	}
 	templateName, siteName := "e2e-env-"+suffix, "e2e-site-"+suffix
 	gatewayName, imageMirrorName, buildCacheName := "e2e-gateway-"+suffix, "e2e-mirror-"+suffix, "e2e-build-"+suffix
-	componentNames := []string{gatewayName, imageMirrorName, buildCacheName}
 	remote.environmentName = templateName
-	namespace := "codespace-" + siteName
+	namespace, err := api.SiteNamespace(siteName, managementNamespace)
+	require.NoError(t, err)
 	externalGatewayService := "e2e-gateway-nodeport-" + suffix
+
+	// Keep the UIDs returned by creation, including when setup fails partway.
+	var resources []client.Object
 	t.Cleanup(func() {
-		cleanupLifecycleResources(t, c, managementNamespace, siteName, namespace, templateName, externalGatewayService, componentNames)
+		cleanup, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		defer cancel()
+		for _, obj := range slices.Backward(resources) {
+			uid := obj.GetUID()
+			if err := client.IgnoreNotFound(c.Delete(cleanup, obj, client.Preconditions{UID: &uid})); err != nil {
+				t.Errorf("delete %T %s: %v", obj, obj.GetName(), err)
+				continue
+			}
+			if site, ok := obj.(*api.GiteaSite); ok {
+				if t.Failed() {
+					cleanupFailedWorkspace(t, cleanup, c, site, namespace)
+				}
+				assert.Eventually(t, func() bool {
+					return apierrors.IsNotFound(c.Get(cleanup, client.ObjectKeyFromObject(site), &api.GiteaSite{}))
+				}, 2*time.Minute, time.Second, "site %s was not finalized", site.Name)
+			}
+		}
 	})
 
 	runtimeConfiguration := runtime.environmentConfiguration()
@@ -497,6 +487,7 @@ func testKubernetesProductLifecycle(t *testing.T, usbIPE2E bool) {
 	}
 	template := &api.EnvironmentTemplate{ObjectMeta: metav1.ObjectMeta{Name: templateName, Labels: map[string]string{e2eRunLabel: cluster.runID}}}
 	require.NoError(t, admin.saveEnvironment(ctx, template, adminEnvironmentWrite{adminWriteIdentity: adminWriteIdentity{Name: template.Name}, Spec: api.EnvironmentTemplateSpec{Description: "General development environment", Runtime: runtimeConfiguration}}, true))
+	resources = append(resources, template.DeepCopy())
 	require.Eventually(t, func() bool {
 		return c.Get(ctx, client.ObjectKeyFromObject(template), template) == nil && meta.IsStatusConditionTrue(template.Status.Conditions, "Ready")
 	}, time.Minute, time.Second)
@@ -507,6 +498,7 @@ func testKubernetesProductLifecycle(t *testing.T, usbIPE2E bool) {
 	gatewaySpec.Gateway.EndpointBaseURL = "http://" + gatewayName + ".test"
 	gatewaySpec.Gateway.SSHExternalAddress = gatewayName + ".test:22"
 	require.NoError(t, admin.saveComponent(ctx, gateway, adminComponentWrite{adminWriteIdentity: adminWriteIdentity{Name: gatewayName}, Spec: gatewaySpec}, true))
+	resources = append(resources, gateway.DeepCopy())
 
 	imageMirror := &api.CodespaceComponent{ObjectMeta: metav1.ObjectMeta{Name: imageMirrorName, Labels: map[string]string{e2eRunLabel: cluster.runID}}}
 	imageMirrorSpec := testImageMirrorComponent(imageMirrorName, "").Spec
@@ -517,11 +509,13 @@ func testKubernetesProductLifecycle(t *testing.T, usbIPE2E bool) {
 		"ghcr.io":   {Allow: []string{"devcontainers/features/common-utils*"}},
 	}
 	require.NoError(t, admin.saveComponent(ctx, imageMirror, adminComponentWrite{adminWriteIdentity: adminWriteIdentity{Name: imageMirrorName}, Spec: imageMirrorSpec}, true))
+	resources = append(resources, imageMirror.DeepCopy())
 	buildCache := &api.CodespaceComponent{ObjectMeta: metav1.ObjectMeta{Name: buildCacheName, Labels: map[string]string{e2eRunLabel: cluster.runID}}}
 	buildCacheSpec := testBuildCacheComponent(buildCacheName, "").Spec
 	buildCacheSpec.DisplayName, buildCacheSpec.Cache.MaxSize = "Lifecycle E2E build cache", "4GiB"
 	buildCacheSpec.Cache.Storage.VolumeSize = "5Gi"
 	require.NoError(t, admin.saveComponent(ctx, buildCache, adminComponentWrite{adminWriteIdentity: adminWriteIdentity{Name: buildCacheName}, Spec: buildCacheSpec}, true))
+	resources = append(resources, buildCache.DeepCopy())
 
 	require.NoError(t, c.Get(ctx, types.NamespacedName{Name: gatewayName}, gateway))
 	nodePortService := &corev1.Service{
@@ -536,6 +530,7 @@ func testKubernetesProductLifecycle(t *testing.T, usbIPE2E bool) {
 		},
 	}
 	require.NoError(t, c.Create(ctx, nodePortService))
+	resources = append(resources, nodePortService.DeepCopy())
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(nodePortService), nodePortService))
 	require.NotZero(t, nodePortService.Spec.Ports[0].NodePort)
 	require.NotZero(t, nodePortService.Spec.Ports[1].NodePort)
@@ -577,6 +572,7 @@ func testKubernetesProductLifecycle(t *testing.T, usbIPE2E bool) {
 	}
 	site := &api.GiteaSite{ObjectMeta: metav1.ObjectMeta{Name: siteName, Labels: map[string]string{e2eRunLabel: cluster.runID}}}
 	require.NoError(t, admin.saveSite(ctx, site, adminSiteWrite{adminWriteIdentity: adminWriteIdentity{Name: siteName}, Spec: siteSpec, RegistrationToken: strings.Repeat("r", 40)}, true))
+	resources = append(resources, site.DeepCopy())
 	require.Eventually(t, func() bool {
 		return c.Get(ctx, client.ObjectKeyFromObject(site), site) == nil && meta.IsStatusConditionTrue(site.Status.Conditions, "InfrastructureReady") && site.Status.CanonicalURL == remote.baseURL
 	}, 2*time.Minute, time.Second)
@@ -586,19 +582,15 @@ func testKubernetesProductLifecycle(t *testing.T, usbIPE2E bool) {
 		t.Fatal("site coordinator did not become online")
 	}
 
-	devContainerContent := `{
-				"image":"docker.io/library/debian:bookworm-slim","remoteUser":"root",
-				"customizations":{"e2e":{"text":"repository","enabled":false,"count":4,"ratio":3.5,"mode":"safe","items":["repository"],"nested":{"value":"repository-nested"}}}
-			}`
-	if usbIPE2E {
-		devContainerContent = usbIPE2EDevContainerContent
-	} else if runtime.isolation == api.IsolationNative {
-		devContainerContent = strings.Replace(devContainerContent, `"remoteUser":"root"`, `"remoteUser":"vscode"`, 1)
+	remoteUser := "root"
+	if runtime.isolation == api.IsolationNative {
+		remoteUser = "vscode"
 	}
+	devContainerContent := fmt.Sprintf(`{
+		"image":"docker.io/library/debian:bookworm-slim","remoteUser":%q,
+		"customizations":{"e2e":{"text":"repository","enabled":false,"count":4,"ratio":3.5,"mode":"safe","items":["repository"],"nested":{"value":"repository-nested"}}}
+	}`, remoteUser)
 	devContainer := &codespacev1.DevContainerConfiguration{Source: &codespacev1.DevContainerConfiguration_TemplateContent{TemplateContent: devContainerContent}}
-	if usbIPE2E {
-		devContainer.Source = &codespacev1.DevContainerConfiguration_RepositoryPath{RepositoryPath: ".devcontainer/devcontainer.json"}
-	}
 	remote.setOperation(&codespacev1.OperationPayload{
 		CodespaceId: 1, OperationRversion: 1, LeaseValidForMilliseconds: 60000,
 		Command: &codespacev1.OperationPayload_Create{Create: &codespacev1.CreateOperationPayload{
@@ -643,15 +635,6 @@ func testKubernetesProductLifecycle(t *testing.T, usbIPE2E bool) {
 	require.NoError(t, webIDEClient.verifyWebSocket(ctx))
 	serveCount := initialWebIDEState.ServeCount
 	require.NoError(t, verifyGatewaySSH(ctx, nodeAddress, nodePortService.Spec.Ports[1].NodePort, runtimeAlias, sshSigner, true, runtime.isolation == api.IsolationNative))
-	if usbIPE2E {
-		require.NoError(t, verifyGatewayUSBIP(t, ctx, nodeAddress, nodePortService.Spec.Ports[1].NodePort, runtimeAlias, privateKey, types.NamespacedName{Namespace: namespace, Name: codespace.Status.Pod.Name}))
-		require.Eventually(t, func() bool {
-			remote.mu.Lock()
-			defer remote.mu.Unlock()
-			log := strings.Join(remote.logs[1], "\n")
-			return strings.Contains(log, "[EVENT] [usb] USB device ") && strings.Contains(log, "appeared in the Kata guest") && strings.Contains(log, "disconnected from the Kata guest")
-		}, 15*time.Second, 100*time.Millisecond, "USB device changes did not reach Gitea logs")
-	}
 	require.NoError(t, verifyGatewayPublicEndpoint(ctx, nodeAddress, nodePortService.Spec.Ports[0].NodePort, gatewayName+".test", runtimeAlias, true))
 
 	remote.setOperation(&codespacev1.OperationPayload{CodespaceId: 1, OperationRversion: 2, LeaseValidForMilliseconds: 60000, Command: &codespacev1.OperationPayload_Stop{Stop: &codespacev1.StopOperationPayload{}}})
@@ -680,9 +663,6 @@ func testKubernetesProductLifecycle(t *testing.T, usbIPE2E bool) {
 	require.Equal(t, serveCount+1, resumedWebIDEState.ServeCount)
 	require.NoError(t, verifyGatewayPublicEndpoint(ctx, nodeAddress, nodePortService.Spec.Ports[0].NodePort, gatewayName+".test", runtimeAlias, true))
 	require.NoError(t, verifyGatewaySSH(ctx, nodeAddress, nodePortService.Spec.Ports[1].NodePort, runtimeAlias, sshSigner, false, runtime.isolation == api.IsolationNative))
-	if usbIPE2E {
-		require.NoError(t, verifyGatewayUSBIP(t, ctx, nodeAddress, nodePortService.Spec.Ports[1].NodePort, runtimeAlias, privateKey, types.NamespacedName{Namespace: namespace, Name: codespace.Status.Pod.Name}))
-	}
 	require.NoError(t, verifyGatewayPublicEndpoint(ctx, nodeAddress, nodePortService.Spec.Ports[0].NodePort, gatewayName+".test", runtimeAlias, false))
 
 	remote.setRuntimeSettings(&codespacev1.EffectiveCodespaceRuntimeSettings{IdleTimeoutSeconds: 2, InteractionGeneration: 3})
@@ -699,7 +679,7 @@ func testKubernetesProductLifecycle(t *testing.T, usbIPE2E bool) {
 	}, 2*time.Minute, time.Second)
 }
 
-func lifecycleGitRepository(t *testing.T, usbIPE2E bool, devContainerContent string) (string, string) {
+func lifecycleGitRepository(t *testing.T) (string, string) {
 	t.Helper()
 	root := t.TempDir()
 	worktree, bare := filepath.Join(root, "worktree"), filepath.Join(root, "repo.git")
@@ -714,11 +694,6 @@ func lifecycleGitRepository(t *testing.T, usbIPE2E bool, devContainerContent str
 	run(worktree, "config", "user.name", "Lifecycle E2E")
 	run(worktree, "config", "user.email", "e2e@example.test")
 	require.NoError(t, os.WriteFile(filepath.Join(worktree, "README.md"), []byte("# Lifecycle E2E\n"), 0o644))
-	if usbIPE2E {
-		require.NoError(t, os.WriteFile(filepath.Join(worktree, "Dockerfile"), usbIPE2EDevContainerDockerfile, 0o644))
-		require.NoError(t, os.Mkdir(filepath.Join(worktree, ".devcontainer"), 0o755))
-		require.NoError(t, os.WriteFile(filepath.Join(worktree, ".devcontainer", "devcontainer.json"), []byte(devContainerContent), 0o644))
-	}
 	run(worktree, "add", ".")
 	run(worktree, "commit", "-m", "initial")
 	commit := run(worktree, "rev-parse", "HEAD")
@@ -1193,69 +1168,38 @@ func verifyGatewayPublicEndpoint(ctx context.Context, node string, port int32, d
 	return fmt.Errorf("gateway public endpoint availability %t was not observed; last response was %s", available, lastStatus)
 }
 
-func cleanupLifecycleResources(t *testing.T, c client.Client, managementNamespace, siteName, namespace, templateName, externalService string, componentNames []string) {
+// A failed fixture may never send the Gitea delete operation that normally
+// releases the runtime finalizers. Only unblock this test site's own writers.
+func cleanupFailedWorkspace(t *testing.T, ctx context.Context, c client.Client, site *api.GiteaSite, namespace string) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-	defer cancel()
 	var ns corev1.Namespace
-	if c.Get(ctx, types.NamespacedName{Name: namespace}, &ns) == nil {
-		_ = c.Delete(ctx, &ns, client.Preconditions{UID: &ns.UID})
-		for range 60 {
-			if apierrors.IsNotFound(c.Get(ctx, types.NamespacedName{Name: namespace}, &ns)) {
-				break
-			}
-			time.Sleep(time.Second)
-		}
-		if c.Get(ctx, types.NamespacedName{Name: namespace}, &ns) == nil {
-			for range 60 {
-				var pods corev1.PodList
-				if c.List(ctx, &pods, client.InNamespace(namespace)) == nil {
-					for i := range pods.Items {
-						pods.Items[i].Finalizers = nil
-						_ = c.Update(ctx, &pods.Items[i])
-					}
-				}
-				var codespaces api.CodespaceList
-				if c.List(ctx, &codespaces, client.InNamespace(namespace)) == nil {
-					for i := range codespaces.Items {
-						codespaces.Items[i].Finalizers = nil
-						_ = c.Update(ctx, &codespaces.Items[i])
-					}
-				}
-				if apierrors.IsNotFound(c.Get(ctx, types.NamespacedName{Name: namespace}, &ns)) {
-					break
-				}
-				time.Sleep(time.Second)
+	if err := c.Get(ctx, types.NamespacedName{Name: namespace}, &ns); err != nil {
+		assert.NoError(t, client.IgnoreNotFound(err))
+		return
+	}
+	if !assert.Equal(t, string(site.UID), ns.Labels[SiteUIDLabel], "site namespace ownership changed") {
+		return
+	}
+	if !assert.NoError(t, client.IgnoreNotFound(c.Delete(ctx, &ns, client.Preconditions{UID: &ns.UID}))) {
+		return
+	}
+	var pods corev1.PodList
+	if assert.NoError(t, c.List(ctx, &pods, client.InNamespace(namespace), client.MatchingLabels{SiteUIDLabel: string(site.UID)})) {
+		for i := range pods.Items {
+			pod := &pods.Items[i]
+			if controllerutil.RemoveFinalizer(pod, WriterFinalizer) {
+				assert.NoError(t, client.IgnoreNotFound(c.Update(ctx, pod)))
 			}
 		}
 	}
-	var site api.GiteaSite
-	if c.Get(ctx, types.NamespacedName{Name: siteName}, &site) == nil {
-		site.Spec.Enabled = false
-		_ = c.Update(ctx, &site)
-		site.Finalizers = nil
-		_ = c.Update(ctx, &site)
-		_ = c.Delete(ctx, &site, client.Preconditions{UID: &site.UID})
-	}
-	var service corev1.Service
-	if c.Get(ctx, types.NamespacedName{Namespace: managementNamespace, Name: externalService}, &service) == nil {
-		_ = c.Delete(ctx, &service, client.Preconditions{UID: &service.UID})
-	}
-	for _, name := range componentNames {
-		var component api.CodespaceComponent
-		if c.Get(ctx, types.NamespacedName{Name: name}, &component) == nil {
-			_ = c.Delete(ctx, &component, client.Preconditions{UID: &component.UID})
+	var instances api.CodespaceList
+	if assert.NoError(t, c.List(ctx, &instances, client.InNamespace(namespace))) {
+		for i := range instances.Items {
+			cs := &instances.Items[i]
+			if cs.Spec.Site.UID == site.UID && controllerutil.RemoveFinalizer(cs, RuntimeFinalizer) {
+				assert.NoError(t, client.IgnoreNotFound(c.Update(ctx, cs)))
+			}
 		}
-		assert.Eventually(t, func() bool {
-			return apierrors.IsNotFound(c.Get(ctx, types.NamespacedName{Name: name}, &api.CodespaceComponent{}))
-		}, time.Minute, time.Second, "component %s was not finalized", name)
-	}
-	var template api.EnvironmentTemplate
-	if c.Get(ctx, types.NamespacedName{Name: templateName}, &template) == nil {
-		_ = c.Delete(ctx, &template, client.Preconditions{UID: &template.UID})
-	}
-	if err := c.Get(ctx, types.NamespacedName{Name: siteName}, &api.GiteaSite{}); err != nil && !apierrors.IsNotFound(err) {
-		t.Logf("verify lifecycle cleanup: %v", err)
 	}
 }
 

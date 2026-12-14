@@ -9,8 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"regexp"
-	"sort"
 	"strconv"
 	"sync"
 	"time"
@@ -21,10 +19,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-var usbIPSourcePattern = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$`)
-
 // reverseForwards owns listeners and connections across all SSH transports in
-// this runtime. A stopped ordinary listener can retain established channels.
+// this runtime. A stopped listener can retain established channels.
 type reverseForwards struct {
 	mu          sync.Mutex
 	listeners   map[string]*reverseListener
@@ -32,14 +28,12 @@ type reverseForwards struct {
 }
 
 type reverseListener struct {
-	ctx        context.Context
-	cancel     context.CancelFunc
-	id, source string
-	port       uint32
-	listeners  []net.Listener
-	pending    map[string]*pendingReverseConn
-	active     map[string]net.Conn
-	stopped    bool
+	id        string
+	done      chan struct{}
+	listeners []net.Listener
+	pending   map[string]*pendingReverseConn
+	active    map[string]net.Conn
+	stopped   bool
 }
 
 type pendingReverseConn struct {
@@ -48,48 +42,30 @@ type pendingReverseConn struct {
 }
 
 func (r *Runtime) listenReverse(ctx context.Context, target *agentv1.AccessTarget, request *agentv1.ReverseTCPListen, stream tcpAccessStream) error {
-	if request.ListenerId == "" {
+	if request.GetListenerId() == "" {
 		return connect.NewError(connect.CodeInvalidArgument, "reverse listener ID is required")
 	}
-	var listeners []net.Listener
-	var err error
-	source := request.GetUsbipSource()
-	switch requested := request.Target.(type) {
-	case *agentv1.ReverseTCPListen_UsbipSource:
-		if !r.USBIP.Enabled() || !usbIPSourcePattern.MatchString(source) {
-			return connect.NewError(connect.CodeFailedPrecondition, "USB/IP source is unavailable or invalid")
-		}
-		listeners, err = listenTCPBind(ctx, "127.0.0.1", 0)
-	case *agentv1.ReverseTCPListen_Container:
-		if requested.Container == nil || requested.Container.Port > 65535 {
-			return connect.NewError(connect.CodeInvalidArgument, "reverse TCP bind is invalid")
-		}
-		namespace, openErr := containerNetworkNamespace(ctx, target.PrimaryContainerId)
-		if openErr != nil {
-			return fmt.Errorf("open target container network namespace: %w", openErr)
-		}
-		err = namespace.Do(func(ns.NetNS) error {
-			listeners, err = listenTCPBind(ctx, requested.Container.Address, requested.Container.Port)
-			return err
-		})
-		_ = namespace.Close()
-	default:
-		return connect.NewError(connect.CodeInvalidArgument, "reverse listener target is required")
+	if request.Port > 65535 {
+		return connect.NewError(connect.CodeInvalidArgument, "reverse TCP bind is invalid")
 	}
+	var listeners []net.Listener
+	err := inContainerNetwork(ctx, target.PrimaryContainerId, func(ns.NetNS) error {
+		var err error
+		listeners, err = listenTCPBind(ctx, request.Address, request.Port)
+		return err
+	})
 	if err != nil {
-		for _, listener := range listeners {
-			_ = listener.Close()
-		}
 		return fmt.Errorf("bind reverse listener: %w", err)
 	}
-	state := &reverseListener{id: request.ListenerId, source: source, port: uint32(listeners[0].Addr().(*net.TCPAddr).Port), listeners: listeners, pending: map[string]*pendingReverseConn{}, active: map[string]net.Conn{}}
+
 	// Serialize registration with target replacement so an in-flight request
 	// cannot publish a listener in a container that has just been retired.
+	var state *reverseListener
 	r.mu.RLock()
-	if r.target == nil || r.target.PrimaryContainerId != target.PrimaryContainerId || r.target.Version != target.Version {
+	if !r.matchesTargetLocked(target.PrimaryContainerId, target.Version) {
 		err = connect.NewError(connect.CodeFailedPrecondition, "runtime access target changed")
 	} else {
-		err = r.forwards.register(state)
+		state, err = r.forwards.register(request.ListenerId, listeners)
 	}
 	r.mu.RUnlock()
 	if err != nil {
@@ -103,7 +79,8 @@ func (r *Runtime) listenReverse(ctx context.Context, target *agentv1.AccessTarge
 
 // Literal addresses avoid DNS and make the network namespace of the socket
 // explicit. Default loopback and wildcard bindings use both available families.
-func listenTCPBind(ctx context.Context, address string, port uint32) (listeners []net.Listener, resultErr error) {
+func listenTCPBind(ctx context.Context, address string, port uint32) ([]net.Listener, error) {
+	var listeners []net.Listener
 	addresses := []string{address}
 	switch address {
 	case "localhost":
@@ -115,13 +92,6 @@ func listenTCPBind(ctx context.Context, address string, port uint32) (listeners 
 			return nil, fmt.Errorf("bind address must be localhost, a wildcard or an IP address")
 		}
 	}
-	defer func() {
-		if resultErr != nil {
-			for _, listener := range listeners {
-				_ = listener.Close()
-			}
-		}
-	}()
 	for _, host := range addresses {
 		network := "tcp6"
 		if net.ParseIP(host).To4() != nil {
@@ -132,7 +102,10 @@ func listenTCPBind(ctx context.Context, address string, port uint32) (listeners 
 			if len(addresses) > 1 && (errors.Is(err, unix.EAFNOSUPPORT) || errors.Is(err, unix.EADDRNOTAVAIL)) {
 				continue
 			}
-			return listeners, err
+			for _, opened := range listeners {
+				_ = opened.Close()
+			}
+			return nil, err
 		}
 		listeners = append(listeners, listener)
 		port = uint32(listener.Addr().(*net.TCPAddr).Port)
@@ -143,26 +116,32 @@ func listenTCPBind(ctx context.Context, address string, port uint32) (listeners 
 	return listeners, nil
 }
 
-func (r *reverseForwards) register(state *reverseListener) error {
+func (r *reverseForwards) register(id string, listeners []net.Listener) (*reverseListener, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.listeners[id] != nil {
+		return nil, connect.NewError(connect.CodeAlreadyExists, "reverse listener is already registered")
+	}
 	if r.listeners == nil {
-		r.listeners = map[string]*reverseListener{}
+		r.listeners = make(map[string]*reverseListener)
 	}
-	for id, current := range r.listeners {
-		if id == state.id || (state.source != "" && !current.stopped && current.source == state.source) {
-			return connect.NewError(connect.CodeAlreadyExists, "reverse listener or USB/IP source is already registered")
-		}
+	state := &reverseListener{
+		id: id, done: make(chan struct{}), listeners: listeners,
+		pending: make(map[string]*pendingReverseConn), active: make(map[string]net.Conn),
 	}
-	r.listeners[state.id] = state
-	state.ctx, state.cancel = context.WithCancel(context.Background())
-	return nil
+	r.listeners[id] = state
+	return state, nil
 }
 
 func (r *reverseForwards) serve(ctx context.Context, state *reverseListener, stream tcpAccessStream) error {
 	graceful := false
-	defer func() { r.stop(state, !graceful || state.source != "") }()
-	if err := stream.Send(&agentv1.AccessResponse{Frame: &agentv1.AccessResponse_ReverseTcpReady{ReverseTcpReady: &agentv1.ReverseTCPReady{Port: state.port}}}); err != nil {
+	defer func() {
+		if !graceful {
+			r.stop(state, true)
+		}
+	}()
+	port := state.listeners[0].Addr().(*net.TCPAddr).Port
+	if err := stream.Send(&agentv1.AccessResponse{Frame: &agentv1.AccessResponse_ReverseTcpReady{ReverseTcpReady: &agentv1.ReverseTCPReady{Port: uint32(port)}}}); err != nil {
 		return err
 	}
 	type accepted struct {
@@ -176,7 +155,7 @@ func (r *reverseForwards) serve(ctx context.Context, state *reverseListener, str
 				connection, err := listener.Accept()
 				select {
 				case connections <- accepted{connection, err}:
-				case <-state.ctx.Done():
+				case <-state.done:
 					if connection != nil {
 						_ = connection.Close()
 					}
@@ -200,47 +179,56 @@ func (r *reverseForwards) serve(ctx context.Context, state *reverseListener, str
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-state.ctx.Done():
+		case <-state.done:
 			return connect.NewError(connect.CodeUnavailable, "runtime reverse listener closed")
 		case err := <-control:
 			if err != nil {
 				return err
 			}
 			graceful = true
-			r.stop(state, state.source != "")
+			r.stop(state, false)
 			return stream.Send(&agentv1.AccessResponse{Frame: &agentv1.AccessResponse_ExitStatus{ExitStatus: 0}})
 		case event := <-connections:
 			if event.err != nil {
 				return event.err
 			}
-			id := rand.Text()
-			r.mu.Lock()
-			if state.stopped || r.connections >= 64 {
-				r.mu.Unlock()
+			id := r.trackPending(state, event.connection)
+			if id == "" {
 				_ = event.connection.Close()
 				continue
 			}
-			pending := &pendingReverseConn{connection: event.connection}
-			state.pending[id] = pending
-			r.connections++
-			// A failed ticket or channel setup must not occupy a pending slot for
-			// the lifetime of the listener. Established streams have no such timer.
-			pending.timer = time.AfterFunc(30*time.Second, func() {
-				r.mu.Lock()
-				defer r.mu.Unlock()
-				if pending := state.pending[id]; pending != nil {
-					_ = pending.connection.Close()
-					delete(state.pending, id)
-					r.connections--
-				}
-			})
-			r.mu.Unlock()
 			address := event.connection.RemoteAddr().(*net.TCPAddr)
-			if err := stream.Send(&agentv1.AccessResponse{Frame: &agentv1.AccessResponse_ReverseTcpConnection{ReverseTcpConnection: &agentv1.ReverseTCPConnection{ConnectionId: id, OriginHost: address.IP.String(), OriginPort: uint32(address.Port)}}}); err != nil {
+			accepted := &agentv1.ReverseTCPConnection{ConnectionId: id, OriginHost: address.IP.String(), OriginPort: uint32(address.Port)}
+			if err := stream.Send(&agentv1.AccessResponse{Frame: &agentv1.AccessResponse_ReverseTcpConnection{ReverseTcpConnection: accepted}}); err != nil {
 				return err
 			}
 		}
 	}
+}
+
+// A failed ticket or SSH channel setup must not hold a connection slot for
+// the lifetime of the listener. Only unclaimed connections expire.
+func (r *reverseForwards) trackPending(state *reverseListener, conn net.Conn) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if state.stopped || r.connections >= 64 {
+		return ""
+	}
+	id := rand.Text()
+	r.connections++
+	state.pending[id] = &pendingReverseConn{
+		connection: conn,
+		timer: time.AfterFunc(30*time.Second, func() {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			if state.pending[id] != nil {
+				delete(state.pending, id)
+				r.connections--
+				_ = conn.Close()
+			}
+		}),
+	}
+	return id
 }
 
 func (r *reverseForwards) accept(listenerID, connectionID string) (net.Conn, error) {
@@ -267,7 +255,7 @@ func (r *reverseForwards) stop(state *reverseListener, closeActive bool) {
 func (r *reverseForwards) stopLocked(state *reverseListener, closeActive bool) {
 	if !state.stopped {
 		state.stopped = true
-		state.cancel()
+		close(state.done)
 		for _, listener := range state.listeners {
 			_ = listener.Close()
 		}
@@ -296,32 +284,6 @@ func (r *reverseForwards) close() {
 	for _, state := range r.listeners {
 		r.stopLocked(state, true)
 	}
-}
-
-func (r *reverseForwards) sources() []*agentv1.USBIPSource {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	sources := make([]*agentv1.USBIPSource, 0)
-	for _, state := range r.listeners {
-		if state.source != "" && !state.stopped {
-			sources = append(sources, &agentv1.USBIPSource{Name: state.source, Port: state.port, ListenerId: state.id})
-		}
-	}
-	sort.Slice(sources, func(i, j int) bool { return sources[i].Name < sources[j].Name })
-	return sources
-}
-
-func (r *reverseForwards) sourceContext(ctx context.Context, source *agentv1.USBIPSource) (context.Context, context.CancelFunc, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	for _, state := range r.listeners {
-		if !state.stopped && state.id == source.ListenerId && state.source == source.Name && state.port == source.Port {
-			ctx, cancel := context.WithCancel(ctx)
-			stop := context.AfterFunc(state.ctx, cancel)
-			return ctx, func() { stop(); cancel() }, nil
-		}
-	}
-	return nil, nil, connect.NewError(connect.CodeNotFound, "USB/IP source disconnected")
 }
 
 type reverseConn struct {

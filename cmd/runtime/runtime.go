@@ -20,7 +20,6 @@ func NewCommand() *cobra.Command {
 	command.AddCommand(
 		newSFTPCommand(),
 		newEndpointCommand(),
-		newUSBIPCommand(),
 		&cobra.Command{
 			Use:   "event <type> <message>",
 			Short: "Send an event to the Codespace log",

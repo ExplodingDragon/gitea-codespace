@@ -127,12 +127,12 @@ export function registerPorts(
     async (item?: PortItem) => {
       if (busy || disposed) return;
       busy = true;
-      await vscode.commands.executeCommand(
-        "setContext",
-        "giteaCodespace.portsBusy",
-        true,
-      );
       try {
+        await vscode.commands.executeCommand(
+          "setContext",
+          "giteaCodespace.portsBusy",
+          true,
+        );
         await loading;
         const updated = await operation(item);
         if (updated && !disposed) display(updated);

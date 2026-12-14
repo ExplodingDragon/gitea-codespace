@@ -57,7 +57,7 @@ func TestNetworkAccessLifecycle(t *testing.T) {
 			stream.requests <- &agentv1.AccessRequest{Frame: &agentv1.AccessRequest_StdinEof{StdinEof: true}}
 			switch action {
 			case "stop":
-				runtime.closeNetworkAccess()
+				runtime.closeAccess()
 			case "replace":
 				runtime.setAccessState(&agentv1.AccessTarget{PrimaryContainerId: "primary", Version: 2}, nil)
 			case "cancel":
@@ -79,7 +79,7 @@ func TestNetworkAccessLifecycle(t *testing.T) {
 			require.NoError(t, err)
 			defer release()
 			require.NoError(t, current.Err())
-			t.Cleanup(runtime.closeNetworkAccess)
+			t.Cleanup(runtime.closeAccess)
 		})
 	}
 }

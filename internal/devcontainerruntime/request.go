@@ -27,39 +27,29 @@ type NativeContainerConfiguration struct {
 	ProvidesGPU      bool
 }
 
-// USBIPContainerConfiguration carries the Kata Guest device mounts prepared
-// by the outer Runtime into the primary Dev Container.
-type USBIPContainerConfiguration struct {
-	Enabled    bool
-	DeviceRoot string
-	DevptsRoot string
-}
-
 // Request supplies one Agent lifecycle action to the Dev Container executor.
 type Request struct {
-	Debug                   bool
-	Action                  string
-	OwnerID                 string
-	OperationVersion        int64
-	Workspace               string
-	Source                  devcontainer.Source
-	HostUser                devcontainer.HostUser
-	HostCgroup              *cgroup.Reader
-	GitUserName             string
-	GitUserEmail            string
-	GiteaURL                string
-	LocalEnvironment        map[string]string
-	Secrets                 map[string]string
-	DevContainer            Configuration
-	Native                  NativeContainerConfiguration
-	USBIP                   USBIPContainerConfiguration
-	Cache                   devcontainer.CacheOptions
-	Environment             *devcontainer.State
-	RunLifecycle            containerdocker.RunLifecycleFunc
-	RunTemplateLifecycle    RunTemplateLifecycleFunc
-	BeforeContainerStop     func()
-	StartUSBNetworkDelivery func(context.Context, string) error
-	Ready                   func(*Outcome) error
+	Debug                bool
+	Action               string
+	OwnerID              string
+	OperationVersion     int64
+	Workspace            string
+	Source               devcontainer.Source
+	HostUser             devcontainer.HostUser
+	HostCgroup           *cgroup.Reader
+	GitUserName          string
+	GitUserEmail         string
+	GiteaURL             string
+	LocalEnvironment     map[string]string
+	Secrets              map[string]string
+	DevContainer         Configuration
+	Native               NativeContainerConfiguration
+	Cache                devcontainer.CacheOptions
+	Environment          *devcontainer.State
+	RunLifecycle         containerdocker.RunLifecycleFunc
+	RunTemplateLifecycle RunTemplateLifecycleFunc
+	BeforeContainerStop  func()
+	Ready                func(*Outcome) error
 }
 
 // Validate checks action-specific identity and state requirements.
@@ -68,9 +58,6 @@ func (r Request) Validate() error {
 		return fmt.Errorf("runtime owner identity is empty")
 	}
 	if r.Action == "create" || r.Action == "resume" {
-		if r.USBIP.Enabled && (strings.TrimSpace(r.USBIP.DeviceRoot) == "" || strings.TrimSpace(r.USBIP.DevptsRoot) == "") {
-			return fmt.Errorf("USB/IP device mounts are incomplete")
-		}
 		giteaURL, err := url.Parse(strings.TrimSpace(r.GiteaURL))
 		if err != nil || (giteaURL.Scheme != "http" && giteaURL.Scheme != "https") || giteaURL.Host == "" || giteaURL.User != nil || giteaURL.RawQuery != "" || giteaURL.Fragment != "" {
 			return fmt.Errorf("invalid Gitea URL")

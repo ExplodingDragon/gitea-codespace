@@ -7,8 +7,6 @@ export interface SSHConnection {
   port: number;
 }
 
-export const usbSourcePattern = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/;
-
 export function readSSHConnection(
   environment: NodeJS.ProcessEnv,
 ): SSHConnection | null {
@@ -26,12 +24,6 @@ export function readSSHConnection(
   return { user, host, port };
 }
 
-export function sshCommand(connection: SSHConnection, source?: string): string {
-  if (source !== undefined && !usbSourcePattern.test(source))
-    throw new Error("Invalid USB source name");
-  const forwarding =
-    source === undefined
-      ? ""
-      : `-NT -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -R usbip.${source}:3240:127.0.0.1:3240 `;
-  return `ssh ${forwarding}-p ${connection.port} -l ${connection.user} ${connection.host}`;
+export function sshCommand(connection: SSHConnection): string {
+  return `ssh -p ${connection.port} -l ${connection.user} ${connection.host}`;
 }

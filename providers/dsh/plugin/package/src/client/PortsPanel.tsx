@@ -3,7 +3,6 @@ import {
   Button,
   IconEditOutlineRegular,
   IconCopyOutlineRegular,
-  IconCheckOutlineRegular,
   IconChevronDownOutlineRegular,
   IconGlobeOutlineRegular,
   IconLinkOutlineRegular,
@@ -52,19 +51,22 @@ export function PortsPanel({ list, publish, unpublish, t }: PortsPanelProps) {
   const [visibilityMenu, setVisibilityMenu] = useState(false)
   const [endpoints, setEndpoints] = useState<Endpoint[]>([])
   const [editor, setEditor] = useState<EditorState | null>(null)
-  const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading')
+  const [status, setStatus] = useState<'loading' | 'saving' | 'ready' | 'error'>('loading')
   const [error, setError] = useState('')
-  const [pending, setPending] = useState(false)
   const [menuID, setMenuID] = useState<string | null>(null)
-  const [copiedID, setCopiedID] = useState('')
-  const [manualCopy, setManualCopy] = useState('')
+  const [clipboard, setClipboard] = useState<{ address: string; copied: boolean } | null>(null)
+  const pending = status === 'saving'
   const busy = pending || status === 'loading'
 
-  const refresh = useCallback(async (): Promise<void> => {
-    setStatus('loading')
+  // Mutations return the complete list. Refreshing after an uncertain reply
+  // leaves the draft intact so users can compare it with the current state.
+  const update = useCallback(async (mutation?: () => Promise<Endpoint[]>, closeEditor = false) => {
+    setStatus(mutation ? 'saving' : 'loading')
     setError('')
+    setClipboard(null)
     try {
-      setEndpoints(await list())
+      setEndpoints(await (mutation ?? list)())
+      if (closeEditor) setEditor(null)
       setStatus('ready')
     } catch (problem: unknown) {
       setError(problem instanceof Error ? problem.message : String(problem))
@@ -72,30 +74,17 @@ export function PortsPanel({ list, publish, unpublish, t }: PortsPanelProps) {
     }
   }, [list])
 
-  useEffect(() => { void refresh() }, [refresh])
+  useEffect(() => { void update() }, [update])
 
-  const copy = async (endpoint: Endpoint, direct = false): Promise<void> => {
-    const address = direct ? endpoint.url : endpoint.open_url
-    const success = await writeClipboard(address)
-    setCopiedID(success ? endpoint.id : '')
-    setManualCopy(success ? '' : address)
-    setError(success ? '' : t('copyManually'))
+  const copy = async (address: string) => {
+    setClipboard({ address, copied: await writeClipboard(address) })
   }
 
-  const mutate = async (operation: () => Promise<Endpoint[]>, closeEditor: boolean): Promise<void> => {
-    if (busy) return
-    setPending(true)
+  const edit = (draft: EditorState | null) => {
+    setEditor(draft)
+    setVisibilityMenu(false)
     setError('')
-    try {
-      setEndpoints(await operation())
-      if (closeEditor) setEditor(null)
-      setStatus('ready')
-    } catch (problem: unknown) {
-      setError(problem instanceof Error ? problem.message : String(problem))
-      setStatus('error')
-    } finally {
-      setPending(false)
-    }
+    setClipboard(null)
   }
 
   const save = async (): Promise<void> => {
@@ -110,19 +99,21 @@ export function PortsPanel({ list, publish, unpublish, t }: PortsPanelProps) {
       setError(t('invalidLabel'))
       return
     }
-    await mutate(() => publish({ id: editor.id, port, label, visibility: editor.visibility }), true)
+    await update(() => publish({ id: editor.id, port, label, visibility: editor.visibility }), true)
   }
 
   return <section aria-label={t('title')}>
-    <div className={page.toolbar}>
-      <div className={page.actions}>
+    <div className={css.toolbar}>
+      <h2>{t('title')}</h2>
+      {clipboard?.copied && <span role="status">{t('copied')}</span>}
+      <div className={css.actions}>
         <Tooltip label={t('refresh')} portal>
           <Button className={page.iconButton} size="sm" variant="ghost" aria-label={t('refresh')}
-            onClick={() => { void refresh() }} disabled={busy} aria-busy={status === 'loading'}>
+            onClick={() => { void update() }} disabled={busy} aria-busy={status === 'loading'}>
             <IconRefreshOutlineRegular size={16} />
           </Button>
         </Tooltip>
-        <Button size="sm" variant="primary" icon={<IconPlusOutlineRegular size={14} />} onClick={() => { setEditor({ ...EMPTY_EDITOR }); setVisibilityMenu(false); setError('') }} disabled={busy}>
+        <Button size="sm" variant="primary" icon={<IconPlusOutlineRegular size={14} />} onClick={() => { edit(EMPTY_EDITOR) }} disabled={busy}>
           {t('publish')}
         </Button>
       </div>
@@ -151,20 +142,23 @@ export function PortsPanel({ list, publish, unpublish, t }: PortsPanelProps) {
       </div>
       <div className={css.editorActions}>
         <Button size="sm" variant="primary" onClick={() => { void save() }} disabled={busy}>{t('save')}</Button>
-        <Button size="sm" variant="ghost" onClick={() => { setEditor(null); setError('') }} disabled={pending}>{t('cancel')}</Button>
+        <Button size="sm" variant="ghost" onClick={() => { edit(null) }} disabled={pending}>{t('cancel')}</Button>
       </div>
     </div>}
 
-    {error !== '' && <div className={page.error} role="alert">
+    {error !== '' && <div className={css.error} role="alert">
       <span>{error}</span>
-      {status === 'error' && <Button size="sm" variant="outline" disabled={pending} onClick={() => { void refresh() }}>{t('retry')}</Button>}
+      {status === 'error' && <Button size="sm" variant="outline" disabled={pending} onClick={() => { void update() }}>{t('retry')}</Button>}
     </div>}
-    {manualCopy && <Input aria-label={t('copyAddress')} value={manualCopy} readOnly onFocus={(event) => { event.currentTarget.select() }} />}
+    {clipboard && !clipboard.copied && <label className={css.field}>
+      {t('copyManually')}
+      <Input value={clipboard.address} readOnly onFocus={(event) => { event.currentTarget.select() }} />
+    </label>}
 
     {status === 'loading' && endpoints.length === 0
-      ? <p className={page.feedback}>{t('loading')}</p>
+      ? <p className={css.feedback}>{t('loading')}</p>
       : endpoints.length === 0
-        ? status === 'ready' && <p className={page.feedback}>{t('empty')}</p>
+        ? status === 'ready' && <p className={css.feedback}>{t('empty')}</p>
         : <div className={css.list}>
           {endpoints.map(endpoint => <div className={css.row} key={endpoint.id}>
             <div className={css.portIcon} aria-hidden><IconLinkOutlineRegular size={18} /></div>
@@ -178,15 +172,15 @@ export function PortsPanel({ list, publish, unpublish, t }: PortsPanelProps) {
             </span>
             <div className={css.rowActions}>
               <Tooltip label={t('open')} portal>
-                <Button className={page.iconButton} size="sm" variant="ghost" aria-label={t('open')} disabled={!endpoint.open_url}
+                <Button className={page.iconButton} size="sm" variant="ghost" aria-label={t('open')} disabled={busy || !endpoint.open_url}
                   onClick={() => { window.open(endpoint.open_url, '_blank', 'noopener,noreferrer') }}>
                   <IconLinkOutlineRegular size={16} />
                 </Button>
               </Tooltip>
-              <Tooltip label={t(copiedID === endpoint.id ? 'copied' : 'copyAddress')} portal>
-                <Button className={page.iconButton} size="sm" variant="ghost" aria-label={t('copyAddress')} disabled={!endpoint.open_url}
-                  onClick={() => { void copy(endpoint) }}>
-                  {copiedID === endpoint.id ? <IconCheckOutlineRegular size={16} /> : <IconCopyOutlineRegular size={16} />}
+              <Tooltip label={t('copyAddress')} portal>
+                <Button className={page.iconButton} size="sm" variant="ghost" aria-label={t('copyAddress')} disabled={busy || !endpoint.open_url}
+                  onClick={() => { void copy(endpoint.open_url) }}>
+                  <IconCopyOutlineRegular size={16} />
                 </Button>
               </Tooltip>
               <Menu open={menuID === endpoint.id} onClose={() => { setMenuID(null) }} align="end" portal
@@ -198,9 +192,9 @@ export function PortsPanel({ list, publish, unpublish, t }: PortsPanelProps) {
                 onSelect={(action) => {
                   setMenuID(null)
                   if (action === 'edit') {
-                    setEditor({ id: endpoint.id, port: String(endpoint.port), label: endpoint.label, visibility: endpoint.visibility }); setVisibilityMenu(false); setError('')
-                  } else if (action === 'copyPublic') void copy(endpoint, true)
-                  else void mutate(() => unpublish(endpoint.id), editor?.id === endpoint.id)
+                    edit({ id: endpoint.id, port: String(endpoint.port), label: endpoint.label, visibility: endpoint.visibility })
+                  } else if (action === 'copyPublic') void copy(endpoint.url)
+                  else if (action === 'remove') void update(() => unpublish(endpoint.id), editor?.id === endpoint.id)
                 }}
                 anchor={<Button className={page.iconButton} size="sm" variant="ghost" aria-label={t('more')} disabled={busy}
                   aria-haspopup="menu" aria-expanded={menuID === endpoint.id} onClick={() => { setMenuID(menuID === endpoint.id ? null : endpoint.id) }}>

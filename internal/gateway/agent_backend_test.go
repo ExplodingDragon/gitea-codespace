@@ -197,8 +197,12 @@ func TestAgentOpenReportsTargetFailure(t *testing.T) {
 
 func TestAgentReverseListenerClaimsIndependentConnection(t *testing.T) {
 	var calls atomic.Int32
-	backend, _ := newBackendTestClient(t, func(ctx context.Context, stream agentv1connect.AgentAccessServiceAccessServerStream) error {
+	control := make(chan workspaceReverseListener, 1)
+	backend, service := newBackendTestClient(t, func(ctx context.Context, stream agentv1connect.AgentAccessServiceAccessServerStream) error {
 		if calls.Add(1) == 1 {
+			if err := stream.Send(&agentv1.AccessResponse{Frame: &agentv1.AccessResponse_ReverseTcpReady{ReverseTcpReady: &agentv1.ReverseTCPReady{Port: 43001}}}); err != nil {
+				return err
+			}
 			if err := stream.Send(&agentv1.AccessResponse{Frame: &agentv1.AccessResponse_ReverseTcpConnection{ReverseTcpConnection: &agentv1.ReverseTCPConnection{
 				ConnectionId: "connection", OriginHost: "127.0.0.1", OriginPort: 42000,
 			}}}); err != nil {
@@ -209,8 +213,14 @@ func TestAgentReverseListenerClaimsIndependentConnection(t *testing.T) {
 			}
 			return stream.Send(&agentv1.AccessResponse{Frame: &agentv1.AccessResponse_ExitStatus{ExitStatus: 0}})
 		}
+		// Hold the data handshake until the listener acknowledges cancellation.
+		// The control stream must not wait for this independent connection.
+		if err := (<-control).Close(); err != nil {
+			return err
+		}
 		for _, frame := range []*agentv1.AccessResponse{
-			{Frame: &agentv1.AccessResponse_Stdout{Stdout: []byte("usbip")}},
+			{Frame: &agentv1.AccessResponse_Accepted{Accepted: true}},
+			{Frame: &agentv1.AccessResponse_Stdout{Stdout: []byte("hello")}},
 			{Frame: &agentv1.AccessResponse_StdoutEof{StdoutEof: true}},
 			{Frame: &agentv1.AccessResponse_ExitStatus{ExitStatus: 0}},
 		} {
@@ -220,9 +230,15 @@ func TestAgentReverseListenerClaimsIndependentConnection(t *testing.T) {
 		}
 		return nil
 	})
-	listener, err := backend.OpenWorkspaceReverseTCP(t.Context(), "site/42", "usbip.workstation", 3240)
+	service.accept = false
+	listener, err := backend.OpenWorkspaceReverseTCP(t.Context(), "site/42", "127.0.0.1", 0)
 	require.NoError(t, err)
 	defer listener.Close()
+	bind := (<-service.open).GetReverseTcpListen()
+	require.Equal(t, "127.0.0.1", bind.GetAddress())
+	require.Zero(t, bind.GetPort())
+	require.EqualValues(t, 43001, listener.Port())
+	control <- listener
 	accepted, err := listener.Accept(t.Context())
 	require.NoError(t, err)
 	defer accepted.Connection.Close()
@@ -230,7 +246,7 @@ func TestAgentReverseListenerClaimsIndependentConnection(t *testing.T) {
 	require.EqualValues(t, 42000, accepted.OriginPort)
 	output, err := io.ReadAll(accepted.Connection)
 	require.NoError(t, err)
-	require.Equal(t, "usbip", string(output))
+	require.Equal(t, "hello", string(output))
 	require.NoError(t, listener.Close())
 }
 
@@ -247,9 +263,6 @@ func (s *backendTestServer) Access(ctx context.Context, stream agentv1connect.Ag
 	s.open <- request.GetOpen()
 	if s.accept {
 		response := &agentv1.AccessResponse{Frame: &agentv1.AccessResponse_Accepted{Accepted: true}}
-		if request.GetOpen().GetReverseTcpListen() != nil {
-			response.Frame = &agentv1.AccessResponse_ReverseTcpReady{ReverseTcpReady: &agentv1.ReverseTCPReady{Port: 43001}}
-		}
 		if err := stream.Send(response); err != nil {
 			return err
 		}

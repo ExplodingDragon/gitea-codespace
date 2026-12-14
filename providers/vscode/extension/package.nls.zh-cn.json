@@ -8,12 +8,7 @@
   "command.rename": "Codespace：重命名端口",
   "command.visibility": "Codespace：更改端口访问权限",
   "command.remove": "Codespace：取消发布端口",
-  "usb.view": "USB 设备",
-  "usb.refresh": "刷新 USB 设备",
-  "usb.attach": "连接 USB 设备",
-  "usb.detach": "断开 USB 设备",
   "ssh.copy": "Codespace：复制 SSH 连接命令",
-  "usb.copyTunnel": "复制 USB 隧道命令",
   "command.open": "Codespace: 在浏览器中打开端口",
   "command.copy": "Codespace: 复制端口打开地址",
   "command.copyPublic": "Codespace: 复制公开地址"

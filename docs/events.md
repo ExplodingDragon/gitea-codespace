@@ -1,12 +1,9 @@
 # Workspace events
 
-`gitea-codespace-event` sends diagnostic messages from the primary Dev Container
-to its Gitea Codespace log. During creation and resume, the platform installs it
-after the primary container starts and before container lifecycle commands such
-as `onCreateCommand` and `postStartCommand`, and before Web IDE startup.
-The image entrypoint and the outer Runtime's `initializeCommand` run earlier.
-Ordinary container users, scripts, and providers use the same command and
-instance allowance.
+`gitea-codespace-event` sends diagnostics from the primary Dev Container to the
+Codespace log in Gitea. Use it from container lifecycle commands such as
+`onCreateCommand` and `postStartCommand`, editor providers, or a terminal.
+The image entrypoint and `initializeCommand` run before the command is installed.
 
 ## Send an event
 
@@ -21,29 +18,18 @@ or hyphens; messages contain 1 to 16384 bytes of UTF-8 text. Each message line
 appears with an `[EVENT] [type]` prefix. One command counts as one event even
 when its message spans several lines.
 
-Success means Manager accepted the event into its log queue, not that Gitea has
-already saved it. Invalid input, rate limits, unavailable services, and full
-queues return a nonzero exit status with an explanation. A request lasts at
-most five seconds. Keep diagnostic reporting separate from application cleanup
-so a reporting error does not prevent the application from stopping.
-
 ## Delivery and limits
 
-The default allowance is five accepted events per instance in any one-second
-interval. Administrators adjust it through the [Helm event setting](../charts/gitea-codespace/README.md#configure-event-limits).
-All event types and callers share that allowance. Rate counters are held in
-memory and start fresh when Manager leadership changes. Automatic
-[USB device notices](usbip.md#use-an-attached-device) share this allowance with
-commands and providers.
+All callers and event types in a Codespace share a limit of five accepted
+messages in any one-second interval by default. Administrators can adjust the
+[Helm event setting](../charts/gitea-codespace/README.md#configure-event-limits).
+The command waits up to five seconds. Invalid input, rate limits, a full log
+queue, or an unavailable service result in a nonzero exit status.
 
-The platform redacts known instance credentials and associates events with the
-sending instance. Events report application observations; they do not change
-Codespace state or count as user activity. Avoid including credentials in
-diagnostic messages, because arbitrary secrets supplied by applications may be
-unknown to the platform.
+Success means the event was queued for delivery. If you need a durable record,
+store it separately: pending events can be lost when a service restarts or the
+workspace stops. Events neither change the workspace state nor count as user
+activity.
 
-Events share the bounded log queue and Gitea log size limit. Insufficient queue
-space rejects the entire event. Accepted events that have not reached Gitea can
-be lost during process failure, operation changes, or resource cleanup. Use this
-interface for concise diagnostics; use a durable service when delivery must be
-guaranteed. Read delivered events in the Gitea Codespace log.
+Keep credentials out of messages. The platform redacts known instance
+credentials, but it may not recognize secrets supplied by applications.

@@ -240,44 +240,10 @@ jobs:
         with:
           name: gitea-codespace-web-ide-e2e
           path: .tmp/e2e-web-ide
-      - name: Restore Kata USB/IP guest kernel
-        if: matrix.runtime == 'kata'
-        id: kernel-cache
-        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
-        with:
-          path: .tmp/kata-kernel
-          key: kata-usbip-kernel-${{ runner.os }}-amd64-${{ hashFiles('tests/e2e/kata-kernel.version', 'tests/e2e/kata-usbip.config', 'tests/e2e/build-kata-kernel.sh') }}
-      - name: Install kernel build dependencies
-        if: matrix.runtime == 'kata' && steps.kernel-cache.outputs.cache-hit != 'true'
-        run: |
-          sudo apt-get update
-          sudo apt-get install --no-install-recommends -y \
-            bc bison build-essential flex libelf-dev libssl-dev libncurses-dev \
-            pahole perl xz-utils
-      - name: Build Kata USB/IP guest kernel
-        if: matrix.runtime == 'kata' && steps.kernel-cache.outputs.cache-hit != 'true'
-        run: tests/e2e/build-kata-kernel.sh .tmp/kata-kernel
-      - name: Verify cached Kata USB/IP guest kernel
-        if: matrix.runtime == 'kata' && steps.kernel-cache.outputs.cache-hit == 'true'
-        run: tests/e2e/build-kata-kernel.sh --verify .tmp/kata-kernel
-      - name: Save Kata USB/IP guest kernel
-        if: matrix.runtime == 'kata' && steps.kernel-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
-        with:
-          path: .tmp/kata-kernel
-          key: ${{ steps.kernel-cache.outputs.cache-primary-key }}
       - name: Install k3s runtime
         env:
           RUNTIME: ${{ matrix.runtime }}
-          CODESPACE_E2E_KATA_KERNEL_DIR: ${{ github.workspace }}/.tmp/kata-kernel
         run: tests/e2e/setup-k3s.sh "$RUNTIME"
-      - name: Install USB/IP fixture toolchain
-        if: matrix.runtime == 'kata'
-        run: |
-          sudo apt-get update
-          sudo apt-get install --no-install-recommends -y libusb-1.0-0-dev pkg-config
-          rustup toolchain install stable --profile minimal
-          rustup default stable
       - name: Prepare E2E inputs
         env:
           RUNTIME: ${{ matrix.runtime }}
@@ -307,11 +273,6 @@ jobs:
             echo "CODESPACE_E2E_WEB_IDE_LAYOUT=$PWD/.tmp/e2e-web-ide/layout"
             echo "CODESPACE_E2E_GITEA_LISTEN=$node_address:0"
             echo "CODESPACE_E2E_NODE_ADDRESS=$node_address"
-            if [[ $RUNTIME == kata ]]; then
-              echo "CODESPACE_E2E_USBIP=1"
-              echo "CODESPACE_E2E_USBIP_RUNTIME_CLASS=kata-qemu-usbip-runtime-rs"
-              echo "CODESPACE_E2E_USBIP_KERNEL_RELEASE=$(cat .tmp/kata-kernel/release)"
-            fi
             echo "KUBERNETES_RUNTIME_ISOLATION=$RUNTIME"
             echo "KUBERNETES_RUNTIME_CLASS=$RUNTIME_CLASS"
             echo "KUBERNETES_STORAGE_CLASS=$STORAGE_CLASS"

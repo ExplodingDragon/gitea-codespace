@@ -1,9 +1,9 @@
 import { describe, expect, it, vi } from 'vitest'
 import {
+  type CommandRunner,
   EndpointClient,
   parseEndpointList,
 } from '../src/endpoint.ts'
-import { runtimeCommand, type CommandRunner } from '../src/cli.ts'
 
 describe('Codespace endpoint client', () => {
   it('parses, validates, sorts, and rejects duplicate versioned endpoints', () => {
@@ -25,9 +25,7 @@ describe('Codespace endpoint client', () => {
   })
 
   it('builds exact mutation arguments and forwards cancellation', async () => {
-    const runner = vi.fn<CommandRunner>(async () => ({
-      stdout: JSON.stringify({ version: 1, endpoints: [] }), stderr: '',
-    }))
+    const runner = vi.fn<CommandRunner>(async () => JSON.stringify({ version: 1, endpoints: [] }))
     const client = new EndpointClient(runner)
     const controller = new AbortController()
     await client.list(controller.signal)
@@ -45,16 +43,5 @@ describe('Codespace endpoint client', () => {
     const failure = new Error('runtime agent unavailable')
     runner.mockRejectedValueOnce(failure)
     await expect(client.list()).rejects.toBe(failure)
-  })
-
-  it('reports command stderr', async () => {
-    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
-    try {
-      const run = runtimeCommand(process.execPath, 5000)
-      await expect(run(['-e', "process.stderr.write('runtime unavailable'); process.exit(1)"])).rejects.toThrow(/: runtime unavailable$/u)
-      expect(log).toHaveBeenCalledWith('Codespace command failed', expect.any(Error))
-    } finally {
-      log.mockRestore()
-    }
   })
 })

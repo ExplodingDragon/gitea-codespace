@@ -1,14 +1,10 @@
 import { describe, expect, it, vi } from 'vitest'
 import { executePortsCommand } from '../src/commands.ts'
-import { EndpointClient } from '../src/endpoint.ts'
-import type { CommandRunner } from '../src/cli.ts'
+import { type CommandRunner, EndpointClient } from '../src/endpoint.ts'
 import { endpointTools } from '../src/tools.ts'
 
 function fixture(): { client: EndpointClient; runner: ReturnType<typeof vi.fn<CommandRunner>> } {
-  const runner = vi.fn<CommandRunner>(async () => ({
-    stdout: JSON.stringify({ version: 1, endpoints: [endpoint] }),
-    stderr: '',
-  }))
+  const runner = vi.fn<CommandRunner>(async () => JSON.stringify({ version: 1, endpoints: [endpoint] }))
   return { client: new EndpointClient(runner), runner }
 }
 

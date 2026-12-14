@@ -42,6 +42,8 @@ kubectl get runtimeclass -L codespace.gitea.dev/isolation
 kubectl get storageclass
 ```
 
+### Configure the Kata handler
+
 For QEMU-based Kata runtimes, enable direct I/O for the workspace block volume
 in the runtime's `[hypervisor.qemu]` configuration:
 
@@ -55,10 +57,14 @@ Nested image builds already use the guest page cache. Direct I/O avoids a second
 host block-device cache consuming the Pod's memory allowance during image
 extraction or export. This reduces memory pressure; the guest and QEMU still
 need adequate memory limits. Flush requests remain enabled for data durability.
-Apply this to each selected Kata runtime, including
-custom USB/IP variants, and use storage that supports direct I/O. Keep the
-RuntimeClass's Pod overhead so Kubernetes accounts for the VM processes as well
-as the workspace memory limit.
+Use storage that supports direct I/O. Keep the RuntimeClass's Pod overhead so
+Kubernetes accounts for the VM processes as well as the workspace memory limit.
+
+Configure the Kata handler in containerd with `privileged_without_host_devices = true`
+so privileged operations in the guest do not give the workspace access to all
+node devices. Check the handler used by the selected RuntimeClass.
+
+### Map Native devices
 
 Native environments use the node's default CRI runtime. Install the required
 Device Plugin and enable CDI when the device integration requires it. Confirm
@@ -92,10 +98,12 @@ exposed in the Runtime, so verify those paths and any required CDI hook
 executables and dependencies in the Runtime image. Manual mappings use those
 Runtime paths directly and can be configured independently of node CDI definitions.
 
-Native Runtime Pods include `SYS_PTRACE` so Docker and Agent can access the
-network namespace of a container whose main process is non-root. This applies
-within the Runtime's private process namespace; Pod admission policies must
-permit the required capabilities shown in the template editor.
+Native grants the Runtime broad access to the node kernel for nested Docker and
+hardware integration. Use dedicated nodes for workloads with different trust
+requirements. The Pod has a private process namespace and uses `SYS_PTRACE` to
+reach the network namespace of containers with a non-root main process. Docker
+can write `/proc/sys/net`; other `/proc/sys` mounts remain read-only. Check that
+Pod admission policies allow the capabilities shown in the template editor.
 
 ### Container network experiments
 
@@ -106,28 +114,24 @@ by `ip netns`; the outer Runtime Pod remains the isolation boundary. The remote
 user stays unchanged and uses root or sudo for privileged operations. Development
 images provide their own tools such as `iproute2`. Compose sidecars and further
 nested Docker containers use their standard device and capability configuration.
+
+Keep `/dev`, `/dev/net`, and `/dev/net/tun` free of volume mounts in the primary
+container. Mounting over these paths would hide the TUN device. An existing
+mapping of `/dev/net/tun` to itself is reused.
+
 The main container defaults to `apparmor=unconfined` because Docker's default
 profile blocks namespace bind mounts. Explicitly configured security profiles
 are preserved and must allow the intended network operations. This changes the
 inner container profile, not the outer Runtime's security configuration.
 
-Sysbox and Native nodes must provide `/dev/net/tun` as character device `10:200`;
-the Pod mounts that one device. Enable the node's `tun`, `veth`, `bridge`, `dummy`,
-`8021q`, and `sch_netem` support for the corresponding experiments. Kata uses its
-guest kernel and guest TUN device. Check that the selected guest kernel provides
-TUN/TAP, veth, bridge, and network namespaces. The supplied
-[USB/IP kernel fragment](../../tests/e2e/kata-usbip.config) also includes dummy
-interfaces, VLAN, netem, and virtual CAN. USB/IP is optional for ordinary
-workspace operation. The Agent reports unavailable TUN support during startup
-rather than starting a workspace with incomplete device access.
+Sysbox and Native mount `/dev/net/tun` from the node. Kata uses the guest kernel
+and its own TUN device. Before starting Docker, Agent opens character device
+`10:200` and checks TUN/TAP support. Verify veth, bridge, and network namespace
+support separately in the selected kernel. Enable `dummy`, `8021q`, or
+`sch_netem` for experiments that need them.
 
-Native retains private Pod namespaces, scoped device allocation, and explicit
-capabilities. Docker receives writable network sysctls under `/proc/sys/net`,
-while other `/proc/sys` mounts remain read-only. This is best-effort protection:
-Native still has broad node-kernel privileges for nested Docker and hardware
-access. Use dedicated nodes when running untrusted Native workspaces. Kata and
-Sysbox also rely on external CNI and node rules to protect other workloads from
-network traffic; a firewall inside a compromised workspace is not that boundary.
+Enforce network isolation between workspaces through the cluster CNI and node
+rules. A workspace administrator can change firewall rules inside the container.
 
 ### Verify
 
@@ -249,7 +253,7 @@ own idle timeout; their traffic does not renew the Workspace session. Reopen an
 expired application port session from the IDE's Ports view or its opening link
 to reuse the workspace session. If the workspace session has also expired, the
 opening link returns to Gitea for authentication. See
-[Publish application ports](../../README.md#publish-application-ports) for the
+[Publish application ports](../../docs/ports.md) for the
 CLI and browser workflow.
 
 ### Verify
@@ -265,8 +269,7 @@ CLI and browser workflow.
 
 Configure Runtime network access in **Gitea sites > Network access** before
 creating workspaces. These rules also cover the nested Dev Container's traffic
-through the Pod network. An imported USB network adapter uses a separate
-physical network; see the [USB/IP network boundary](#enable-kata-usbip).
+through the Pod network.
 Internet access and communication between Codespaces in the same site are
 separate switches, both disabled by default. Internet access allows outbound
 TCP/UDP to public addresses; add internal CIDRs to exclude organization networks
@@ -425,109 +428,6 @@ For an enabled but unavailable component, check its Deployment, the last
 heartbeat and the `cache-owner-<component-name>` Lease. A stopped writer's last
 usage report can remain visible after its lease expires. Verify that the Runtime
 Pod can reach the selected Service on `443/https`.
-
-## Enable Kata USB/IP
-
-USB/IP is discovered from the running Kata guest rather than configured on an
-environment template. This keeps the template tied to its isolation boundary:
-an ordinary Kata kernel starts normally, while a kernel with an active VHCI
-controller also exposes the USB/IP workflow.
-
-Build or select a Kata guest kernel with `CONFIG_DEVTMPFS`, `CONFIG_USB`,
-`CONFIG_USBIP_CORE`, `CONFIG_USBIP_VHCI_HCD`, and the drivers for the intended
-devices. For example, CDC ACM serial devices require `CONFIG_USB_ACM`. Building
-these options into the kernel makes them available without maintaining a guest
-module installation. When either USB/IP option is a module, load it during guest
-startup so `/sys/devices/platform/vhci_hcd.*` exists before the Runtime Agent
-starts. The platform image supplies the `usbip` client, `lsusb`, and the USB
-vendor/product database; the guest root filesystem supplies the kernel's
-startup environment.
-
-The supplied [kernel configuration](../../tests/e2e/kata-usbip.config) also
-includes these device drivers:
-
-| Devices | Guest support |
-| --- | --- |
-| USB disks | SCSI disk, USB Storage/UAS, MBR/GPT, ext4, FAT, exFAT, NTFS3 |
-| Serial adapters | CDC ACM, FTDI, CP210x, CH341, PL2303 |
-| HID debug probes | USB HID, generic HID, HIDRAW |
-| I2C/GPIO bridges | CP2112, MCP2221, MCP2200 with their supported interfaces |
-| SPI bridges | CH341 controller and spidev; child device binding depends on the hardware |
-| Test instruments | USBTMC |
-| USB Ethernet and development-board networking | CDC Ethernet/NCM, RNDIS, ASIX, AX88179/178A, RTL8152/8153 |
-| USB-CAN | SocketCAN RAW, GS USB/candleLight, PEAK USB; virtual CAN for local tests |
-
-The Agent delivers VHCI network interfaces to the primary Dev Container,
-including after a container restart. It identifies their USB device paths rather
-than interface names, preserving the management interface. Users configure
-addresses and routes inside the container; see
-[Use an attached device](../../docs/usbip.md#use-an-attached-device) for interface
-names, device-change logs, and application permissions.
-
-Use the [kernel build guide](../../tests/e2e/README.md#prepare-kata-usbip-tests)
-to produce and validate the kernel for the selected Kata runtime.
-
-After starting a Kata Codespace, verify the Runtime Pod before publishing the
-workflow to users:
-
-```sh
-kubectl exec -n '<site-namespace>' '<runtime-pod>' -c runtime -- \
-  sh -c 'test -d /sys/devices/platform/vhci_hcd.0 && command -v usbip'
-```
-
-The primary Dev Container sees the guest's device nodes under `/dev`. To manage
-hotplug permissions, use an image that runs udev or eudev with suitable device
-rules and user groups.
-The platform allows raw USB, USB serial, CDC ACM, I2C, SPI, USB miscellaneous
-devices (including USBTMC), and the guest's registered HIDRAW and GPIO character
-device classes. HIDRAW and GPIO major numbers are discovered at container
-creation because the kernel allocates them dynamically. Load those drivers
-before creating the Dev Container; the supplied configuration builds them in.
-Existing containers retain their creation-time device rules. The default
-`NET_ADMIN` capability also supports eudev's netlink events, and `SYS_ADMIN`
-allows filesystem mounting. Block-device access still needs the appropriate
-device permissions. Verify kernel support, device rules, and userspace
-permissions together.
-
-The isolation boundary is the Kata virtual machine assigned to one Codespace;
-processes in that workspace share its attached hardware. Configure the Kata
-handler with `privileged_without_host_devices=true` so privileged workloads
-receive guest capabilities without implicitly receiving Kubernetes node
-devices. Review explicit `privileged`, `devices`, `capAdd`, and network-sharing
-settings in development configurations because they can broaden access within
-the guest. The default USB device-class rules are not per-device restrictions.
-See the [Kata USB design](https://github.com/ExplodingDragon/gitea-dev/blob/main/src/codespace/runtime-platform.md#kata-usb-%E8%AE%BE%E5%A4%87)
-for the mount and forwarding implementation.
-
-SSH authenticates the connection; the device server and guest drivers still
-need their own security review. Protect the workstation's USB/IP endpoint from
-unintended clients.
-
-A USB Ethernet adapter can reach the network connected to its physical port
-without passing through the Kubernetes CNI. Connect imported adapters only to
-an isolated lab network, or enforce access using external network equipment.
-Container network namespaces determine interface ownership; they do not prevent
-a compromised workspace from reaching other devices on that physical network.
-
-Stop hooks should tolerate a device already being offline, because the Gateway
-can revoke access before the hook runs.
-
-### Verify
-
-Before production use, follow the [USB connection guide](../../docs/usbip.md)
-with disposable hardware representative of the intended devices:
-
-- List, attach, use, and detach a disposable device as the configured non-root
-  user. Check the resulting device nodes and udev permissions; a storage test
-  also needs explicitly granted block-device access and a privileged mount
-  command, for example through sudo.
-- Stop and resume the workspace, reconnect the USB source, and repeat the
-  device operation while checking ordinary terminal and network access.
-- If using several device servers, connect two named sources and confirm that
-  closing one leaves the other's devices usable.
-- Attach a network adapter and inspect `ip link` inside the main Dev Container.
-  Verify addresses, routes, reconnect, and restart on an isolated lab network,
-  while checking that SSH and Web IDE management access remains available.
 
 ## Resource monitoring
 

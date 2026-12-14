@@ -131,7 +131,13 @@ func TestNativeCDISelectionByRuntimeNodes(t *testing.T) {
 	_, err = prepareNativeDevices(configuration, []string{sourceDirectory}, outputDirectory)
 	require.ErrorContains(t, err, "ambiguously matches")
 	definition.Devices = definition.Devices[:1]
-	definition.Devices[0].ContainerEdits.Hooks = []*cditypes.Hook{{HookName: "createRuntime", Path: filepath.Join(directory, "missing-hook")}}
+	edits := &definition.Devices[0].ContainerEdits
+	edits.Mounts[1].ContainerPath = "/dev/net"
+	require.NoError(t, source.WriteSpec(definition, "devices.json"))
+	_, err = prepareNativeDevices(configuration, []string{sourceDirectory}, outputDirectory)
+	require.ErrorContains(t, err, "reserved for the Codespace runtime")
+	edits.Mounts = nil
+	edits.Hooks = []*cditypes.Hook{{HookName: "createRuntime", Path: filepath.Join(directory, "missing-hook")}}
 	require.NoError(t, source.WriteSpec(definition, "devices.json"))
 	_, err = prepareNativeDevices(configuration, []string{sourceDirectory}, outputDirectory)
 	require.ErrorContains(t, err, "CDI hook")

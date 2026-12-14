@@ -45,13 +45,11 @@ func TestKubernetesE2EComponentWorkloads(t *testing.T) {
 		cleanup, stop := context.WithTimeout(context.Background(), time.Minute)
 		defer stop()
 		for _, component := range components {
-			var current api.CodespaceComponent
-			if err := cluster.Get(cleanup, types.NamespacedName{Name: component.Name}, &current); err == nil {
-				if err := client.IgnoreNotFound(cluster.Delete(cleanup, &current, client.Preconditions{UID: &current.UID})); err != nil {
-					t.Errorf("delete E2E component %s: %v", component.Name, err)
-				}
-			} else if !apierrors.IsNotFound(err) {
-				t.Errorf("read E2E component %s for cleanup: %v", component.Name, err)
+			if component.UID == "" {
+				continue
+			}
+			if err := client.IgnoreNotFound(cluster.Delete(cleanup, component, client.Preconditions{UID: &component.UID})); err != nil {
+				t.Errorf("delete E2E component %s: %v", component.Name, err)
 			}
 		}
 		for _, cache := range caches {

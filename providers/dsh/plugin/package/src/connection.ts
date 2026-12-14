@@ -7,8 +7,6 @@ const connectionSchema = z.object({
   port: z.coerce.number().int().min(1).max(65535),
 })
 
-export const usbSourcePattern = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/u
-
 export function readSSHConnection(environment: Record<string, string | undefined>): SSHConnection | null {
   const result = connectionSchema.safeParse({
     user: environment.CODESPACE_SSH_USER, host: environment.CODESPACE_SSH_HOST, port: environment.CODESPACE_SSH_PORT,
@@ -16,8 +14,6 @@ export function readSSHConnection(environment: Record<string, string | undefined
   return result.success ? result.data : null
 }
 
-export function sshCommand(connection: SSHConnection, source?: string): string {
-  if (source !== undefined && !usbSourcePattern.test(source)) throw new Error('Invalid USB source name')
-  const forwarding = source === undefined ? '' : `-NT -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -R usbip.${source}:3240:127.0.0.1:3240 `
-  return `ssh ${forwarding}-p ${connection.port} -l ${connection.user} ${connection.host}`
+export function sshCommand(connection: SSHConnection): string {
+  return `ssh -p ${connection.port} -l ${connection.user} ${connection.host}`
 }

@@ -11,6 +11,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 
 	"gitea.dev/codespace/devcontainer"
@@ -24,6 +25,33 @@ const (
 	containerPlatformCAPath = "/var/lib/gitea-codespace/ca/bundle.pem"
 	containerCABundlePath   = "/var/lib/gitea-codespace/trust/bundle.pem"
 )
+
+// NativeTargets checks manual mappings in the template and resolved CDI edits
+// in the Agent. Both share the primary container's mount namespace.
+type NativeTargets map[string]any
+
+// Add returns true for the first occurrence of a mapping. Several devices can
+// legitimately share the same driver mount, but must agree on its contents.
+func (targets NativeTargets) Add(target string, mapping any) (bool, error) {
+	target = filepath.Clean(target)
+	for _, reserved := range []string{
+		"/var/lib/gitea-codespace", "/usr/local/libexec/gitea-codespace",
+		ContainerRuntimeBinary, containerEndpointBinary, containerEventBinary, containerGiteaCLIPath,
+		containerProfilePath, containerSystemdDropInPath, templateLifecycleScriptPath, tunDevicePath,
+	} {
+		if target == "/" || target == reserved || strings.HasPrefix(target, reserved+"/") || strings.HasPrefix(reserved, target+"/") {
+			return false, fmt.Errorf("native device target %q is reserved for the Codespace runtime", target)
+		}
+	}
+	if previous, exists := targets[target]; exists {
+		if !reflect.DeepEqual(previous, mapping) {
+			return false, fmt.Errorf("conflicting native device target %q", target)
+		}
+		return false, nil
+	}
+	targets[target] = mapping
+	return true, nil
+}
 
 func buildCreateOptions(request Request, giteaCLIPath string) (containerdocker.CreateOptions, error) {
 	// Directory mounts follow atomically replaced credentials and recreated sockets.
@@ -126,7 +154,7 @@ func buildCreateOptions(request Request, giteaCLIPath string) (containerdocker.C
 			}
 			maps.Copy(environment, containerEnvironment)
 			config.Env = devcontainer.EnvironmentList(environment)
-			return configureContainerDevices(config, host, request.USBIP)
+			return configureContainerNetworkDevices(config, host)
 		},
 	}, nil
 }

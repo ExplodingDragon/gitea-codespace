@@ -64,7 +64,7 @@ type reverseTestListener struct {
 	once        sync.Once
 }
 
-func (l *reverseTestListener) Port() uint32 { return 3240 }
+func (l *reverseTestListener) Port() uint32 { return 43001 }
 
 func (l *reverseTestListener) Accept(ctx context.Context) (*workspaceReverseConnection, error) {
 	select {
@@ -218,16 +218,11 @@ func TestGatewayReverseForwardCloseWaitsForOpenChannel(t *testing.T) {
 	default:
 	}
 	require.False(t, forward.beginOpen())
-	forward.endOpen()
+	forward.opening.Done()
 	select {
 	case <-closed:
 	case <-time.After(time.Second):
 		t.Fatal("forward did not close after the in-flight channel open finished")
-	}
-	select {
-	case <-reverse.closed:
-	default:
-		t.Fatal("Agent reverse listener was not closed")
 	}
 }
 
@@ -270,65 +265,37 @@ func dialReverseTestSSH(t *testing.T, backend workspaceBackend) (*ssh.Client, <-
 	return client, serverDone
 }
 
-func TestSSHReverseForwardUsesRuntimeListener(t *testing.T) {
+func TestSSHReverseForwardDrainsEstablishedChannelAfterCancel(t *testing.T) {
 	reverse := &reverseTestListener{connections: make(chan *workspaceReverseConnection, 1), closed: make(chan struct{})}
 	client, serverDone := dialReverseTestSSH(t, gatewayTestBackend{reverse: reverse})
-	accepted, _, err := client.SendRequest("keepalive@openssh.com", true, nil)
-	require.NoError(t, err)
-	require.True(t, accepted)
 	forwarded, err := client.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	backend, peer := net.Pipe()
+	defer peer.Close()
 	reverse.connections <- &workspaceReverseConnection{Connection: backend, OriginHost: "127.0.0.1", OriginPort: 41000}
 	connection, err := forwarded.Accept()
 	require.NoError(t, err)
-	defer connection.Close()
-	defer peer.Close()
-	_, err = connection.Write([]byte("usbip"))
-	require.NoError(t, err)
-	require.NoError(t, peer.SetReadDeadline(time.Now().Add(3*time.Second)))
-	buffer := make([]byte, 5)
-	_, err = io.ReadFull(peer, buffer)
-	require.NoError(t, err)
-	require.Equal(t, "usbip", string(buffer))
 	require.NoError(t, forwarded.Close())
 	select {
 	case <-reverse.closed:
-	case <-time.After(3 * time.Second):
-		t.Fatal("reverse listener was not canceled")
+	default:
+		t.Fatal("SSH cancellation acknowledged before the runtime listener closed")
 	}
-	require.NoError(t, client.Close())
-	select {
-	case err := <-serverDone:
-		require.NoError(t, err)
-	case <-time.After(3 * time.Second):
-		t.Fatal("SSH server did not stop")
-	}
-}
 
-func TestSSHReverseForwardDrainsDataAfterPeerClose(t *testing.T) {
-	reverse := &reverseTestListener{connections: make(chan *workspaceReverseConnection, 1), closed: make(chan struct{})}
-	client, serverDone := dialReverseTestSSH(t, gatewayTestBackend{reverse: reverse})
-	forwarded, err := client.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	backend, peer := net.Pipe()
-	defer peer.Close()
-	reverse.connections <- &workspaceReverseConnection{Connection: backend, OriginHost: "127.0.0.1", OriginPort: 41000}
-	connection, err := forwarded.Accept()
-	require.NoError(t, err)
-	defer connection.Close()
-	_, err = connection.Write([]byte("codespace-reverse-ok"))
+	// The established channel keeps working after the listener closes. A
+	// keepalive round trip puts the channel close ahead of the backend read.
+	const payload = "codespace-reverse-ok"
+	_, err = io.WriteString(connection, payload)
 	require.NoError(t, err)
 	require.NoError(t, connection.Close())
-	// Let the SSH close arrive while the backend is blocked waiting for a reader.
-	time.Sleep(100 * time.Millisecond)
-	_ = peer.SetReadDeadline(time.Now().Add(3 * time.Second))
-	data := make([]byte, len("codespace-reverse-ok"))
+	accepted, _, err := client.SendRequest("keepalive@openssh.com", true, nil)
+	require.NoError(t, err)
+	require.True(t, accepted)
+	require.NoError(t, peer.SetReadDeadline(time.Now().Add(3*time.Second)))
+	data := make([]byte, len(payload))
 	_, err = io.ReadFull(peer, data)
 	require.NoError(t, err)
-	require.Equal(t, "codespace-reverse-ok", string(data))
-	require.NoError(t, peer.Close())
-	require.NoError(t, forwarded.Close())
+	require.Equal(t, payload, string(data))
 	require.NoError(t, client.Close())
 	select {
 	case err := <-serverDone:
@@ -342,7 +309,7 @@ func TestSSHReverseForwardAcceptFailureClosesSession(t *testing.T) {
 	reverse := &reverseTestListener{connections: make(chan *workspaceReverseConnection), failures: make(chan error, 1), closed: make(chan struct{})}
 	client, serverDone := dialReverseTestSSH(t, gatewayTestBackend{reverse: reverse})
 	defer client.Close()
-	_, err := client.Listen("tcp", "127.0.0.1:3240")
+	_, err := client.Listen("tcp", "127.0.0.1:43001")
 	require.NoError(t, err)
 	reverse.failures <- errors.New("agent listener failed")
 	select {
@@ -351,54 +318,8 @@ func TestSSHReverseForwardAcceptFailureClosesSession(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("SSH server did not close after reverse listener failure")
 	}
-	_, err = client.Listen("tcp", "127.0.0.1:3240")
+	_, err = client.Listen("tcp", "127.0.0.1:43001")
 	require.Error(t, err)
-}
-
-func TestSSHReverseForwardNamedSources(t *testing.T) {
-	listeners := map[string]*reverseTestListener{}
-	client, _ := dialReverseTestSSH(t, gatewayTestBackend{reverseOpen: func(address string, port uint32) (workspaceReverseListener, error) {
-		listener := &reverseTestListener{connections: make(chan *workspaceReverseConnection, 1), closed: make(chan struct{})}
-		listeners[address] = listener
-		return listener, nil
-	}})
-	channels := client.HandleChannelOpen("forwarded-tcpip")
-	for _, address := range []string{"usbip.workstation", "usbip.lab"} {
-		ok, _, err := client.SendRequest("tcpip-forward", true, ssh.Marshal(gatewayTCPIPForwardRequest{Address: address, Port: 3240}))
-		require.NoError(t, err)
-		require.True(t, ok)
-		connection, peer := net.Pipe()
-		defer peer.Close()
-		listeners[address].connections <- &workspaceReverseConnection{Connection: connection, OriginHost: "127.0.0.1", OriginPort: 41000}
-		select {
-		case channel := <-channels:
-			var payload struct {
-				Address    string
-				Port       uint32
-				Origin     string
-				OriginPort uint32
-			}
-			require.NoError(t, ssh.Unmarshal(channel.ExtraData(), &payload))
-			require.Equal(t, address, payload.Address)
-			require.EqualValues(t, 3240, payload.Port)
-			require.NoError(t, channel.Reject(ssh.ConnectionFailed, "fixture"))
-		case <-time.After(3 * time.Second):
-			t.Fatal("missing named forwarded channel")
-		}
-	}
-	ok, _, err := client.SendRequest("cancel-tcpip-forward", true, ssh.Marshal(gatewayTCPIPForwardRequest{Address: "usbip.workstation", Port: 3240}))
-	require.NoError(t, err)
-	require.True(t, ok)
-	select {
-	case <-listeners["usbip.workstation"].closed:
-	default:
-		t.Fatal("source listener still open")
-	}
-	select {
-	case <-listeners["usbip.lab"].closed:
-		t.Fatal("unrelated source closed")
-	default:
-	}
 }
 
 func TestSSHForwardingHalfCloseAndChannelIsolation(t *testing.T) {

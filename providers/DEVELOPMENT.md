@@ -178,7 +178,7 @@ Use `CODESPACE_WEB_URL` and `CODESPACE_SSH_HOST`, `CODESPACE_SSH_PORT`, and
 fields; the complete process environment also contains credentials. SSH refresh
 behavior and usage examples are documented in the [SSH guide](../docs/ssh.md).
 For application ports, read `gitea-codespace-endpoint list --format json` as
-described in [Publish application ports](../README.md#publish-application-ports).
+described in [Publish application ports](../docs/ports.md).
 Open the returned `open_url` in a new tab directly from the user's click so
 browser popup blocking does not interrupt navigation. Gateway handles browser
 authentication; the returned addresses contain no credentials.

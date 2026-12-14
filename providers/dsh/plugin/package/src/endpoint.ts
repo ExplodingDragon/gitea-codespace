@@ -1,7 +1,23 @@
-import { runtimeCommand, type CommandRunner } from './cli.ts'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
 import type { Endpoint, EndpointInput } from './types.ts'
 
+const execFileAsync = promisify(execFile)
 const ENDPOINT_CLI = '/usr/local/bin/gitea-codespace-endpoint'
+
+export type CommandRunner = (args: readonly string[], signal?: AbortSignal) => Promise<string>
+
+async function runEndpoint(args: readonly string[], signal?: AbortSignal): Promise<string> {
+  try {
+    const { stdout } = await execFileAsync(ENDPOINT_CLI, args, { encoding: 'utf8', signal, timeout: 5000 })
+    return stdout
+  } catch (error) {
+    if (!signal?.aborted) console.error('Codespace command failed', error)
+    const stderr = (error as { stderr?: unknown } | null)?.stderr
+    const detail = typeof stderr === 'string' && stderr.trim() ? stderr.trim() : error instanceof Error ? error.message : String(error)
+    throw new Error(`${args.join(' ')}: ${detail}`, { cause: error })
+  }
+}
 
 /** Validate the CLI result once for Remote, commands, and model tools. */
 export function parseEndpointList(output: string): Endpoint[] {
@@ -26,22 +42,26 @@ export function parseEndpointList(output: string): Endpoint[] {
 
 /** Runtime endpoint operations shared by Remote, commands, and tools. */
 export class EndpointClient {
-  constructor(private readonly run: CommandRunner = runtimeCommand(ENDPOINT_CLI, 5000)) {}
+  constructor(private readonly run: CommandRunner = runEndpoint) {}
 
-  async list(signal?: AbortSignal): Promise<Endpoint[]> {
-    return parseEndpointList((await this.run(['list', '--format', 'json'], signal)).stdout)
+  private async request(args: string[], signal?: AbortSignal): Promise<Endpoint[]> {
+    return parseEndpointList(await this.run([...args, '--format', 'json'], signal))
+  }
+
+  list(signal?: AbortSignal): Promise<Endpoint[]> {
+    return this.request(['list'], signal)
   }
 
   async publish(endpoint: EndpointInput, signal?: AbortSignal): Promise<Endpoint[]> {
     validateEndpoint(endpoint)
-    return parseEndpointList((await this.run([
+    return this.request([
       'set', endpoint.id ?? String(endpoint.port), '--label', endpoint.label.trim(),
-      `--public=${endpoint.visibility === 'public'}`, '--format', 'json',
-    ], signal)).stdout)
+      `--public=${endpoint.visibility === 'public'}`,
+    ], signal)
   }
 
-  async unpublish(id: string, signal?: AbortSignal): Promise<Endpoint[]> {
-    return parseEndpointList((await this.run(['delete', id, '--format', 'json'], signal)).stdout)
+  unpublish(id: string, signal?: AbortSignal): Promise<Endpoint[]> {
+    return this.request(['delete', id], signal)
   }
 }
 

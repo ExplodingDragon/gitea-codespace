@@ -38,7 +38,7 @@ func (e *Executor) Apply(ctx context.Context, request devcontainerruntime.Reques
 		return nil, fmt.Errorf("runtime execution identity does not match the volume")
 	}
 	if request.Action != "create" {
-		state, err := e.Environment()
+		state, err := e.Journal.readEnvironment()
 		if err != nil {
 			return nil, err
 		}
@@ -127,8 +127,8 @@ func (e *Executor) saveOutcome(outcome *devcontainerruntime.Outcome) error {
 	return e.Journal.write(platformOutcomePath, data)
 }
 
-func (e *Executor) Environment() (*devcontainer.State, error) {
-	data, err := e.Journal.read(environmentStatePath, maxEnvironmentStateBytes)
+func (j *Journal) readEnvironment() (*devcontainer.State, error) {
+	data, err := j.read(environmentStatePath, maxEnvironmentStateBytes)
 	if err != nil {
 		return nil, fmt.Errorf("read saved Dev Container: %w", err)
 	}
@@ -139,14 +139,14 @@ func (e *Executor) Environment() (*devcontainer.State, error) {
 	if err := state.Validate(); err != nil {
 		return nil, err
 	}
-	if state.OwnerID != e.Journal.record.Identity.ResourceUID {
+	if state.OwnerID != j.record.Identity.ResourceUID {
 		return nil, fmt.Errorf("saved Dev Container belongs to another Codespace")
 	}
 	return state, nil
 }
 
 func (e *Executor) readSavedOutcome() (*devcontainerruntime.Outcome, error) {
-	environment, err := e.Environment()
+	environment, err := e.Journal.readEnvironment()
 	if err != nil {
 		return nil, err
 	}

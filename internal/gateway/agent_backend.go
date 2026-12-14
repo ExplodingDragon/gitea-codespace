@@ -439,51 +439,62 @@ type agentReverseListener struct {
 	id         string
 	access     *agentAccessStream
 	receiveMu  sync.Mutex
-	closeAck   chan error
+	exit       *agentv1.AccessResponse_ExitStatus
 	once       sync.Once
 	closeErr   error
 }
 
 func (b *agentBackend) OpenWorkspaceReverseTCP(ctx context.Context, runtimeKey, address string, port uint32) (workspaceReverseListener, error) {
 	id := rand.Text()
-	request := &agentv1.ReverseTCPListen{ListenerId: id, Target: &agentv1.ReverseTCPListen_Container{Container: &agentv1.ContainerTCPBind{Address: address, Port: port}}}
-	if source, ok := strings.CutPrefix(address, "usbip."); ok {
-		if port != usbIPReversePort {
-			return nil, fmt.Errorf("USB/IP binding requires port 3240")
-		}
-		request.Target = &agentv1.ReverseTCPListen_UsbipSource{UsbipSource: source}
-	}
+	request := &agentv1.ReverseTCPListen{ListenerId: id, Address: address, Port: port}
 	access, err := b.open(ctx, runtimeKey, agentv1.AccessCapability_ACCESS_CAPABILITY_REVERSE_TCP_LISTEN, "", &agentv1.OpenAccess{
 		Capability: &agentv1.OpenAccess_ReverseTcpListen{ReverseTcpListen: request},
 	})
 	if err != nil {
 		return nil, err
 	}
-	return &agentReverseListener{backend: b, runtimeKey: runtimeKey, id: id, access: access, closeAck: make(chan error, 1)}, nil
+	return &agentReverseListener{backend: b, runtimeKey: runtimeKey, id: id, access: access}, nil
 }
 
 func (l *agentReverseListener) Port() uint32 { return l.access.ready.Port }
 
-func (l *agentReverseListener) Accept(ctx context.Context) (*workspaceReverseConnection, error) {
+// Accept and Close can both receive the final status. Serialize only the
+// control stream: opening a separate data stream may outlive the listener.
+func (l *agentReverseListener) receive() (*agentv1.ReverseTCPConnection, error) {
 	l.receiveMu.Lock()
 	defer l.receiveMu.Unlock()
-	for {
+	if l.exit == nil {
 		response, err := l.access.stream.Receive()
 		if err != nil {
 			return nil, err
 		}
-		if frame, ok := response.Frame.(*agentv1.AccessResponse_ExitStatus); ok {
-			status := frame.ExitStatus
-			var statusErr error
-			if status != 0 {
-				statusErr = &workspaceCommandExitError{Status: int(status)}
+		switch frame := response.Frame.(type) {
+		case *agentv1.AccessResponse_ExitStatus:
+			l.exit = frame
+		case *agentv1.AccessResponse_ReverseTcpConnection:
+			conn := frame.ReverseTcpConnection
+			if conn.GetConnectionId() == "" || conn.GetOriginHost() == "" || conn.GetOriginPort() == 0 {
+				return nil, fmt.Errorf("agent returned an invalid reverse TCP connection")
 			}
-			l.closeAck <- statusErr
-			return nil, io.EOF
+			return conn, nil
+		default:
+			return nil, fmt.Errorf("unexpected reverse TCP listener frame")
 		}
-		accepted := response.GetReverseTcpConnection()
-		if accepted == nil || accepted.ConnectionId == "" || accepted.OriginHost == "" || accepted.OriginPort == 0 {
-			return nil, fmt.Errorf("agent returned an invalid reverse TCP connection")
+	}
+	if l.exit.ExitStatus != 0 {
+		return nil, &workspaceCommandExitError{Status: int(l.exit.ExitStatus)}
+	}
+	return nil, nil
+}
+
+func (l *agentReverseListener) Accept(ctx context.Context) (*workspaceReverseConnection, error) {
+	for {
+		accepted, err := l.receive()
+		if err != nil {
+			return nil, err
+		}
+		if accepted == nil {
+			return nil, io.EOF
 		}
 		connection, err := l.backend.openStream(ctx, l.runtimeKey, agentv1.AccessCapability_ACCESS_CAPABILITY_REVERSE_TCP_ACCEPT, "", &agentv1.OpenAccess{
 			Capability: &agentv1.OpenAccess_ReverseTcpAccept{ReverseTcpAccept: &agentv1.ReverseTCPAccept{ListenerId: l.id, ConnectionId: accepted.ConnectionId}},
@@ -505,43 +516,20 @@ func (l *agentReverseListener) Close() error {
 		defer cancel()
 		stopCancel := context.AfterFunc(closeContext, l.access.cancel)
 		defer stopCancel()
-		requestErr := l.access.send(&agentv1.AccessRequest{Frame: &agentv1.AccessRequest_StopListening{StopListening: true}})
-		var responseErr error
-		if requestErr == nil {
-			l.receiveMu.Lock()
-			select {
-			case responseErr = <-l.closeAck:
-			default:
-				responseErr = l.receiveCloseAck(closeContext)
+		err := l.access.send(&agentv1.AccessRequest{Frame: &agentv1.AccessRequest_StopListening{StopListening: true}})
+		for err == nil {
+			var pending *agentv1.ReverseTCPConnection
+			pending, err = l.receive()
+			if pending == nil {
+				break
 			}
-			l.receiveMu.Unlock()
 		}
-		closeErr := l.access.close()
-		if responseErr == nil && requestErr != nil {
-			responseErr = requestErr
+		if closeContext.Err() != nil {
+			err = closeContext.Err()
 		}
-		l.closeErr = errors.Join(responseErr, closeErr)
+		l.closeErr = errors.Join(err, l.access.close())
 	})
 	return l.closeErr
-}
-
-func (l *agentReverseListener) receiveCloseAck(ctx context.Context) error {
-	for {
-		response, err := l.access.stream.Receive()
-		if err != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			return err
-		}
-		if frame, ok := response.Frame.(*agentv1.AccessResponse_ExitStatus); ok {
-			status := frame.ExitStatus
-			if status != 0 {
-				return &workspaceCommandExitError{Status: int(status)}
-			}
-			return nil
-		}
-	}
 }
 
 func (b *agentBackend) OpenWorkspaceEndpoint(ctx context.Context, runtimeKey, endpointID string) (net.Conn, error) {

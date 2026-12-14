@@ -6,15 +6,12 @@
     "tsBuildInfoFile": "lib/tsconfig.host.tsbuildinfo"
   },
   "files": [
-    "src/cli.ts",
     "src/commands.ts",
     "src/connection.ts",
     "src/endpoint.ts",
     "src/index.ts",
     "src/tools.ts",
-    "src/types.ts",
-    "src/usb.ts",
-    "src/usb-commands.ts"
+    "src/types.ts"
   ],
   "references": [
     { "path": "../../../vendor/cordis" },
