@@ -5,10 +5,12 @@ package cluster
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
+	"connectrpc.com/connect/v2"
 	codespacev1 "gitea.dev/codespace-proto-go/codespace/v1"
 	api "gitea.dev/codespace/internal/cluster/api/v1alpha1"
 	"gitea.dev/codespace/internal/controlplane"
@@ -26,6 +28,7 @@ import (
 )
 
 const (
+	siteIdentityGrace    = time.Minute
 	SiteUIDLabel         = "codespace.gitea.dev/site-uid"
 	RuntimeUIDLabel      = "codespace.gitea.dev/runtime-uid"
 	ComponentLabel       = "app.kubernetes.io/component"
@@ -105,13 +108,38 @@ func (r *SiteReconciler) Reconcile(ctx context.Context, request ctrl.Request) (c
 	return r.condition(ctx, &site, "IdentityVerified", nil)
 }
 
+// LastTransitionTime anchors the grace period across retries and leader changes.
+func identityGraceDeadline(ready *metav1.Condition) time.Time {
+	if ready != nil && ready.Status == metav1.ConditionUnknown && ready.Reason == "IdentityCheckUnavailable" {
+		return ready.LastTransitionTime.Add(siteIdentityGrace)
+	}
+	return time.Time{}
+}
+
 func (r *SiteReconciler) condition(ctx context.Context, site *api.GiteaSite, reason string, problem error) (ctrl.Result, error) {
+	// An interrupted Kubernetes read is not evidence that a resource is gone.
+	// Let the controller retry the read without publishing a false revocation.
+	if problem != nil && reason != "IdentityUnavailable" && (apierrors.IsTimeout(problem) || apierrors.IsServerTimeout(problem) ||
+		apierrors.IsServiceUnavailable(problem) || apierrors.IsTooManyRequests(problem) || errors.Is(problem, context.DeadlineExceeded)) {
+		return ctrl.Result{}, problem
+	}
 	observedGeneration := site.Generation
 	namespaceUID, canonicalURL := site.Status.NamespaceUID, site.Status.CanonicalURL
 	condition := metav1.Condition{Type: "InfrastructureReady", Status: metav1.ConditionTrue, Reason: reason, Message: "Site resources and Gitea identity are verified", ObservedGeneration: observedGeneration}
+	previous := meta.FindStatusCondition(site.Status.Conditions, condition.Type)
+	grace := identityGraceDeadline(previous)
 	if problem != nil {
 		condition.Status = metav1.ConditionFalse
 		condition.Message = problem.Error()
+		code := connect.CodeOf(problem)
+		transient := reason == "IdentityUnavailable" && (code == connect.CodeUnavailable || code == connect.CodeDeadlineExceeded ||
+			code == connect.CodeResourceExhausted || errors.Is(problem, context.DeadlineExceeded))
+		verified := previous != nil && previous.ObservedGeneration == observedGeneration && canonicalURL != ""
+		if transient && verified && (previous.Status == metav1.ConditionTrue || time.Now().Before(grace)) {
+			condition.Status = metav1.ConditionUnknown
+			condition.Reason = "IdentityCheckUnavailable"
+			condition.Message = "Gitea identity verification is temporarily unavailable; retrying"
+		}
 	}
 	err := updateSiteStatus(ctx, r.Client, site, func(current *api.GiteaSite) error {
 		if current.Generation != observedGeneration {
@@ -124,6 +152,15 @@ func (r *SiteReconciler) condition(ctx context.Context, site *api.GiteaSite, rea
 	})
 	if err != nil {
 		return reconcileStatusError(err)
+	}
+	if condition.Status == metav1.ConditionUnknown {
+		if grace.IsZero() {
+			ctrl.LoggerFrom(ctx).Info("Retry Gitea identity check while retaining existing routes", "site", site.Name, "error", problem)
+		}
+		return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+	}
+	if !grace.IsZero() {
+		ctrl.LoggerFrom(ctx).Info("Site identity retry completed", "site", site.Name, "status", condition.Status, "reason", reason)
 	}
 	return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 }

@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 
 	cachepkg "gitea.dev/codespace/internal/cache"
@@ -47,6 +48,8 @@ func NewCommand() *cobra.Command {
 				return err
 			}
 			defer connection.Close()
+			// Distribution logs every dry-run upload scan at info level.
+			logrus.SetLevel(logrus.WarnLevel)
 			health := &healthcheck.State{}
 			err = healthcheck.Run(ctx, healthcheck.Address(), health, func(runCtx context.Context) error {
 				return cachepkg.Run(runCtx, command.OutOrStdout(), &componentpkg.CacheComponentClient{Client: connection.Service}, cachepkg.RunOptions{

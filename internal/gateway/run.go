@@ -16,7 +16,8 @@ import (
 	"time"
 	"uuid"
 
-	configpkg "gitea.dev/codespace/internal/config"
+	"connectrpc.com/connect/v2"
+	componentpkg "gitea.dev/codespace/internal/component"
 	"gitea.dev/codespace/internal/healthcheck"
 	componentv1 "gitea.dev/codespace/internal/rpc/component/v1"
 	"gitea.dev/codespace/internal/rpc/component/v1/componentv1connect"
@@ -26,14 +27,17 @@ import (
 )
 
 const (
-	gatewayInitialControlResponseTimeout = 30 * time.Second
-	gatewayHTTPMaxHeaderBytes            = 64 * 1024
-	gatewayHTTPReadHeaderTime            = 10 * time.Second
+	gatewayControlAckTimeout = 5 * time.Second
+
+	gatewayHTTPMaxHeaderBytes = 64 * 1024
+	gatewayHTTPReadHeaderTime = 10 * time.Second
 )
 
-type workspaceActivityAcknowledgement struct {
+type pendingWorkspaceActivity struct {
 	registry *sessionRegistry
 	revision uint64
+	sequence uint64
+	sentAt   time.Time
 }
 
 // Run serves the external HTTP and SSH protocols while Manager supplies
@@ -45,191 +49,194 @@ func Run(ctx context.Context, output io.Writer, client componentv1connect.Compon
 	defer health.NotReady()
 	var runtime *runningGateway
 	var config *componentv1.GatewayConfigurationSnapshot
+	var cancelStream context.CancelFunc
+	defer func() {
+		if cancelStream != nil {
+			cancelStream()
+		}
+		runtime.stop()
+	}()
+
 	sessionID := uuid.NewV4().String()
 	var sequence uint64
-	var responseSequence uint64
-	var permitUntil time.Time
-	defer func() {
-		if runtime != nil {
-			runtime.stop()
-		}
-	}()
+	var pending *pendingWorkspaceActivity
+	var permitUntil, disconnected time.Time
+	var expires, ackTimeout <-chan time.Time
+	var reports chan *componentv1.GatewayControlRequest
+	var responses chan *componentv1.GatewayControlResponse
+	var failures chan error
+	retry := time.After(0)
+	heartbeat := time.NewTicker(10 * time.Second)
+	defer heartbeat.Stop()
+	dirty := false
 	for ctx.Err() == nil {
-		if runtime != nil && !permitUntil.IsZero() && !time.Now().Before(permitUntil) {
+		var err error
+		stage := "receive"
+		var activityChanges, runtimeDone <-chan struct{}
+		if runtime != nil {
+			activityChanges, runtimeDone = runtime.sessions.ActivityChanges(), runtime.done
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-runtimeDone:
+			if ctx.Err() != nil {
+				return nil
+			}
+			return fmt.Errorf("gateway listener stopped unexpectedly")
+		case <-retry:
+			retry = nil
+			// Each stream owns its queues. Late replies from an old connection
+			// cannot acknowledge the full report sent on its replacement.
+			reports = make(chan *componentv1.GatewayControlRequest, 1)
+			responses = make(chan *componentv1.GatewayControlResponse)
+			failures = make(chan error, 2)
+			streamCtx, cancel := context.WithCancel(ctx)
+			cancelStream = cancel
+			go runGatewayStream(streamCtx, client, reports, responses, failures)
+			dirty = true
+		case err = <-failures:
+		case <-ackTimeout:
+			stage, err = "acknowledgment", context.DeadlineExceeded
+		case <-expires:
+			stage, err = "permit", context.DeadlineExceeded
+		case <-heartbeat.C:
+			dirty = true
+		case <-activityChanges:
+			dirty = true
+		case response := <-responses:
+			now := time.Now()
+			if !permitUntil.IsZero() && !now.Before(permitUntil) {
+				stage, err = "permit", context.DeadlineExceeded
+				break
+			}
+			if response.PermitValidForMilliseconds > 0 {
+				if pending == nil || pending.sequence != response.Sequence {
+					continue
+				}
+				deadline := pending.sentAt.Add(time.Duration(response.PermitValidForMilliseconds) * time.Millisecond)
+				if !now.Before(deadline) || now.Sub(pending.sentAt) >= gatewayControlAckTimeout {
+					stage, err = "acknowledgment", context.DeadlineExceeded
+					break
+				}
+				permitUntil, expires = deadline, time.After(time.Until(deadline))
+				if pending.registry != nil {
+					pending.registry.acknowledgeWorkspaceActivity(pending.revision)
+				}
+				pending, ackTimeout = nil, nil
+				if !disconnected.IsZero() {
+					gatewayLog(ctx, slog.LevelInfo, "gateway_control_restored", slog.Uint64("sequence", sequence), slog.Duration("disconnected_for", now.Sub(disconnected)))
+					disconnected = time.Time{}
+				}
+			}
+			if response.Config == nil || permitUntil.IsZero() {
+				break
+			}
+			if runtime != nil && proto.Equal(config, response.Config) {
+				if err := runtime.routes.ReplaceSharedGatewayRuntimes(gatewayRuntimes(response.Runtimes)); err != nil {
+					return err
+				}
+				break
+			}
 			runtime.stop()
-			runtime, config = nil, nil
+			if !time.Now().Before(permitUntil) {
+				stage, err = "permit", context.DeadlineExceeded
+				break
+			}
+			runtime, err = startGateway(ctx, output, client, certificates, health, response)
+			if err != nil {
+				return err
+			}
+			config = response.Config
 		}
-		streamCtx, cancelStream := context.WithCancel(ctx)
-		stream, err := client.GatewayControl(streamCtx)
 		if err != nil {
-			cancelStream()
-			if !waitGatewayReconnect(ctx) {
-				break
+			if cancelStream != nil {
+				cancelStream()
 			}
+			if ctx.Err() != nil {
+				return nil
+			}
+			if gatewayControlRevoked(err) {
+				gatewayLog(ctx, slog.LevelError, "gateway_control_revoked", slog.Any("error", err), slog.Uint64("sequence", sequence))
+				return err
+			}
+			if disconnected.IsZero() {
+				disconnected = time.Now()
+				gatewayLog(ctx, slog.LevelWarn, "gateway_control_disconnected", slog.String("stage", stage), slog.Uint64("sequence", sequence), slog.Any("error", err), slog.Duration("permit_remaining", max(0, time.Until(permitUntil))))
+			}
+			if !permitUntil.IsZero() && !time.Now().Before(permitUntil) {
+				gatewayLog(ctx, slog.LevelError, "gateway_control_permit_expired", slog.Uint64("sequence", sequence))
+				runtime.stop()
+				runtime, config, expires, permitUntil = nil, nil, nil, time.Time{}
+			}
+			reports, responses, failures, pending, ackTimeout = nil, nil, nil, nil, nil
+			retry = time.After(time.Second)
 			continue
 		}
-		pendingActivity := make(map[uint64]workspaceActivityAcknowledgement)
-		sendActivity := func() error {
-			sequence++
-			request := &componentv1.GatewayControlRequest{SessionId: sessionID, Sequence: sequence}
-			if runtime != nil {
-				activity := runtime.sessions.Activity(time.Now())
-				request.ActiveSessions = activity.runtimes
-				request.WorkspaceSessions = activity.workspaces
-				pendingActivity[sequence] = workspaceActivityAcknowledgement{registry: runtime.sessions, revision: activity.revision}
-			}
-			return stream.Send(request)
-		}
-		if err := sendActivity(); err != nil {
-			cancelStream()
-			_ = stream.CloseSend()
-			_ = stream.Close()
-			if !waitGatewayReconnect(ctx) {
-				break
-			}
+		if reports == nil || pending != nil || !dirty {
 			continue
 		}
-		responses := make(chan *componentv1.GatewayControlResponse)
-		errors := make(chan error, 1)
-		go func() {
-			for {
-				response, err := stream.Receive()
-				if err != nil {
-					errors <- err
-					return
-				}
-				select {
-				case responses <- response:
-				case <-streamCtx.Done():
-					return
-				}
-			}
-		}()
-		heartbeat := time.NewTicker(10 * time.Second)
-		permit := time.NewTimer(time.Until(gatewayControlDeadline(runtime != nil, permitUntil, time.Now())))
-		connected := true
-		var terminalErr error
-		for ctx.Err() == nil {
-			select {
-			case response := <-responses:
-				if response.Sequence < responseSequence || response.Sequence > sequence || response.PermitValidForMilliseconds <= 0 {
-					terminalErr = fmt.Errorf("manager returned an invalid Gateway control response")
-					connected = false
-					break
-				}
-				responseSequence = response.Sequence
-				for sent, activity := range pendingActivity {
-					if sent <= response.Sequence {
-						activity.registry.acknowledgeWorkspaceActivity(activity.revision)
-						delete(pendingActivity, sent)
-					}
-				}
-				permitUntil = time.Now().Add(time.Duration(response.PermitValidForMilliseconds) * time.Millisecond)
-				if !permit.Stop() {
-					select {
-					case <-permit.C:
-					default:
-					}
-				}
-				permit.Reset(time.Duration(response.PermitValidForMilliseconds) * time.Millisecond)
-				if response.Config == nil {
-					continue
-				}
-				if runtime != nil && proto.Equal(config, response.Config) {
-					if err := runtime.routes.ReplaceSharedGatewayRuntimes(gatewayRuntimes(response.Runtimes)); err != nil {
-						terminalErr = err
-						connected = false
-						break
-					}
-					continue
-				}
-				if runtime != nil {
-					runtime.stop()
-				}
-				started, err := startGateway(ctx, output, client, certificates, health, response)
-				if err != nil {
-					terminalErr = err
-					connected = false
-					break
-				}
-				runtime = started
-				config = response.Config
-			case <-heartbeat.C:
-				if err := sendActivity(); err != nil {
-					connected = false
-				}
-			case <-gatewayActivityChanges(runtime):
-				if err := sendActivity(); err != nil {
-					connected = false
-				}
-			case <-permit.C:
-				if runtime != nil {
-					runtime.stop()
-					runtime, config = nil, nil
-				}
-				connected = false
-			case <-errors:
-				connected = false
-			case <-gatewayRuntimeDone(runtime):
-				if ctx.Err() == nil {
-					terminalErr = fmt.Errorf("gateway listener stopped unexpectedly")
-				}
-				connected = false
-			case <-ctx.Done():
-				connected = false
-			}
-			if !connected {
-				break
-			}
+		sequence++
+		request := &componentv1.GatewayControlRequest{SessionId: sessionID, Sequence: sequence}
+		pending = &pendingWorkspaceActivity{sequence: sequence, sentAt: time.Now()}
+		if runtime != nil {
+			activity := runtime.sessions.Activity(pending.sentAt)
+			request.ActiveSessions, request.WorkspaceSessions = activity.runtimes, activity.workspaces
+			pending.registry, pending.revision = runtime.sessions, activity.revision
 		}
-		heartbeat.Stop()
-		if !permit.Stop() {
-			select {
-			case <-permit.C:
-			default:
-			}
-		}
-		cancelStream()
-		_ = stream.CloseSend()
-		_ = stream.Close()
-		if terminalErr != nil {
-			return terminalErr
-		}
-		if !waitGatewayReconnect(ctx) {
-			break
-		}
+		dirty = false
+		ackTimeout = time.After(gatewayControlAckTimeout)
+		reports <- request
 	}
 	return nil
 }
 
-func gatewayControlDeadline(runtimeActive bool, permitUntil, now time.Time) time.Time {
-	if runtimeActive && !permitUntil.IsZero() {
-		return permitUntil
+// Keep both directions off the permit loop: a blocked HTTP/2 write must not
+// prevent us from closing listeners or observing the Manager's rejection.
+func runGatewayStream(ctx context.Context, client componentv1connect.ComponentServiceClient, reports <-chan *componentv1.GatewayControlRequest, responses chan<- *componentv1.GatewayControlResponse, failures chan<- error) {
+	stream, err := client.GatewayControl(ctx)
+	if err != nil {
+		failures <- fmt.Errorf("open control stream: %w", err)
+		return
 	}
-	return now.Add(gatewayInitialControlResponseTimeout)
+	go func() {
+		defer stream.CloseSend()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case report := <-reports:
+				if err := stream.Send(report); err != nil {
+					if !errors.Is(err, io.EOF) {
+						failures <- fmt.Errorf("send activity: %w", err)
+					}
+					return
+				}
+			}
+		}
+	}()
+	defer stream.Close()
+	for {
+		response, err := stream.Receive()
+		if err != nil {
+			failures <- err
+			return
+		}
+		select {
+		case responses <- response:
+		case <-ctx.Done():
+			return
+		}
+	}
 }
 
-func gatewayActivityChanges(runtime *runningGateway) <-chan struct{} {
-	if runtime == nil || runtime.sessions == nil {
-		return nil
-	}
-	return runtime.sessions.ActivityChanges()
-}
-
-func waitGatewayReconnect(ctx context.Context) bool {
-	select {
-	case <-ctx.Done():
-		return false
-	case <-time.After(time.Second):
+func gatewayControlRevoked(err error) bool {
+	switch connect.CodeOf(err) {
+	case connect.CodeUnauthenticated, connect.CodePermissionDenied, connect.CodeNotFound, connect.CodeInvalidArgument, connect.CodeFailedPrecondition:
 		return true
+	default:
+		return false
 	}
-}
-
-func gatewayRuntimeDone(runtime *runningGateway) <-chan struct{} {
-	if runtime == nil {
-		return nil
-	}
-	return runtime.done
 }
 
 type runningGateway struct {
@@ -245,10 +252,7 @@ type runningGateway struct {
 }
 
 func startGateway(parent context.Context, output io.Writer, client componentv1connect.ComponentServiceClient, certificates *transport.FileCertificates, health *healthcheck.State, snapshot *componentv1.GatewayControlResponse) (*runningGateway, error) {
-	if snapshot == nil || snapshot.Config == nil {
-		return nil, fmt.Errorf("gateway snapshot is incomplete")
-	}
-	config, err := gatewayConfig(snapshot.Config)
+	config, err := componentpkg.GatewayConfigFromProto(snapshot.GetConfig())
 	if err != nil {
 		return nil, err
 	}
@@ -264,40 +268,23 @@ func startGateway(parent context.Context, output io.Writer, client componentv1co
 	if err != nil {
 		return nil, fmt.Errorf("read Gateway session key: %w", err)
 	}
-	httpLn, err := net.Listen("tcp", config.HTTP.Listen)
-	if err != nil {
-		return nil, err
-	}
-	sshLn, err := net.Listen("tcp", config.SSH.Listen)
-	if err != nil {
-		_ = httpLn.Close()
-		return nil, err
-	}
-	ctx, cancel := context.WithCancel(parent)
-	backend := &agentBackend{Manager: client, Certificates: certificates}
-	routes := newRouteStore(backend)
 	sessions, err := newSessionRegistryFromConfig(config, sessionKey)
 	if err != nil {
-		cancel()
-		routes.Close()
-		_ = httpLn.Close()
-		_ = sshLn.Close()
 		return nil, fmt.Errorf("initialize Gateway sessions: %w", err)
 	}
 	sessions.requireWorkspaceAck = true
-	access := newAccessControllerFromConfig(config)
-	control := &componentControlPlane{Client: client}
 	origin, err := newOriginPolicy(config.HTTP.PublicURL)
 	if err != nil {
-		cancel()
-		_ = httpLn.Close()
-		_ = sshLn.Close()
+		return nil, err
+	}
+	routes := newRouteStore(&agentBackend{Manager: client, Certificates: certificates})
+	access := newAccessControllerFromConfig(config)
+	control := &componentControlPlane{Client: client}
+	sshServer, err := newSSHServer(signer, routes, routes, control, sessions, access, config)
+	if err != nil {
 		return nil, err
 	}
 	if err := routes.ReplaceSharedGatewayRuntimes(gatewayRuntimes(snapshot.Runtimes)); err != nil {
-		cancel()
-		_ = httpLn.Close()
-		_ = sshLn.Close()
 		return nil, err
 	}
 	httpServer := &http.Server{
@@ -305,14 +292,18 @@ func startGateway(parent context.Context, output io.Writer, client componentv1co
 		ReadHeaderTimeout: gatewayHTTPReadHeaderTime,
 		MaxHeaderBytes:    gatewayHTTPMaxHeaderBytes,
 	}
-	sshServer, err := newSSHServer(signer, routes, routes, control, sessions, access, config)
+	httpLn, err := net.Listen("tcp", config.HTTP.Listen)
 	if err != nil {
-		cancel()
 		routes.Close()
-		_ = httpLn.Close()
-		_ = sshLn.Close()
 		return nil, err
 	}
+	sshLn, err := net.Listen("tcp", config.SSH.Listen)
+	if err != nil {
+		_ = httpLn.Close()
+		routes.Close()
+		return nil, err
+	}
+	ctx, cancel := context.WithCancel(parent)
 	runtime := &runningGateway{cancel: cancel, http: httpServer, httpLn: httpLn, sshLn: sshLn, routes: routes, sessions: sessions, health: health, done: make(chan struct{})}
 	go func() {
 		defer close(runtime.done)
@@ -360,46 +351,6 @@ func (r *runningGateway) stop() {
 		case <-ctx.Done():
 		}
 	})
-}
-
-func gatewayConfig(value *componentv1.GatewayConfigurationSnapshot) (configpkg.GatewayConfig, error) {
-	if value == nil {
-		return configpkg.GatewayConfig{}, fmt.Errorf("gateway configuration is missing")
-	}
-	config := configpkg.GatewayConfig{
-		HTTP: configpkg.GatewayHTTPConfig{
-			Listen: value.HttpListen, PublicURL: value.PublicUrl,
-			TrustedProxyCIDRs: append([]string(nil), value.TrustedProxyCidrs...),
-		},
-		SSH: configpkg.GatewaySSHConfig{
-			Listen: value.SshListen, PublicAddr: value.SshPublicAddress,
-			HandshakeTimeout:         configpkg.Duration(time.Duration(value.SshHandshakeTimeoutMilliseconds) * time.Millisecond),
-			MaxChannelsPerConnection: int(value.MaxChannelsPerSshConnection),
-			Auth: configpkg.GatewaySSHAuthConfig{
-				MaxAttemptsPerIP:          int(value.SshAuthMaxAttemptsPerIp),
-				MaxAttemptsPerCodespace:   int(value.SshAuthMaxAttemptsPerCodespace),
-				MaxAttemptsPerIPCodespace: int(value.SshAuthMaxAttemptsPerIpCodespace),
-				MaxAttemptsPerPublicKey:   int(value.SshAuthMaxAttemptsPerPublicKey),
-				FailureWindow:             configpkg.Duration(time.Duration(value.SshAuthFailureWindowMilliseconds) * time.Millisecond),
-			},
-		},
-		Sessions: configpkg.GatewaySessionConfig{
-			TTL:                configpkg.Duration(time.Duration(value.SessionTtlMilliseconds) * time.Millisecond),
-			IdleTimeout:        configpkg.Duration(time.Duration(value.SessionIdleTimeoutMilliseconds) * time.Millisecond),
-			RevalidateInterval: configpkg.Duration(time.Duration(value.RevalidateIntervalMilliseconds) * time.Millisecond),
-			MaxPerCodespace:    int(value.MaxSessionsPerCodespace), MaxPerUser: int(value.MaxSessionsPerUser),
-		},
-		Limits: configpkg.GatewayLimitsConfig{
-			MaxInflightTotal: int(value.MaxInflight), MaxInflightPerSession: int(value.MaxInflightPerSession),
-			PublicMaxConnectionsPerEndpoint: int(value.PublicMaxConnectionsPerEndpoint),
-			PublicMaxConnectionsPerIP:       int(value.PublicMaxConnectionsPerIp),
-			ValidationMaxInflight:           int(value.ValidationMaxInflight),
-		},
-	}
-	if err := config.Validate(); err != nil {
-		return configpkg.GatewayConfig{}, fmt.Errorf("invalid Gateway configuration snapshot: %w", err)
-	}
-	return config, nil
 }
 
 func gatewayRuntimes(routes []*componentv1.GatewayRuntimeRoute) []runtimeSnapshot {

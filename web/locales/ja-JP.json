@@ -23,6 +23,7 @@
     "ready": "準備完了",
     "notReady": "未準備",
     "pendingStatus": "状態の更新待ち",
+    "unknownStatus": "ステータス不明",
     "discard": "未保存の変更を破棄しますか？",
     "technicalDetails": "技術詳細",
     "unavailableOption": "{name}（利用不可）"
@@ -45,6 +46,7 @@
     "CredentialUnavailable": "サイトの認証情報を利用できません。",
     "Disabled": "サイトは無効です。",
     "IdentityUnavailable": "ID 検証を利用できません。",
+    "IdentityCheckUnavailable": "サイト ID の確認を一時的に利用できません。",
     "IdentityConflict": "サイトの ID が別のサイトと競合しています。",
     "CleanupRequired": "サイトのクリーンアップが必要です。",
     "NamespaceConflict": "サイトの名前空間 ID が一致しません。",

@@ -375,8 +375,7 @@ run_cluster_tests() {
 
 run_cluster_tests "Kubernetes API integration" \
 	'^(TestKubernetesE2EResourceOwnership|TestKubernetesE2EAgentCertificate|TestKubernetesE2EManagerServing)$' 8m
-run_cluster_tests "component lifecycle" '^TestKubernetesE2EComponentWorkloads$' 5m
-run_cluster_tests "Manager leader failover" '^TestKubernetesE2EManagerFailover$' 5m
+run_cluster_tests "component lifecycle and Manager leader failover" '^TestKubernetesE2EComponentWorkloads$' 8m
 run_cluster_tests "Runtime Agent process model" '^TestKubernetesE2EAgentProcesses$' 6m
 run_cluster_tests "Runtime network access" '^TestKubernetesE2ENetworkPolicy$' 6m
 run_cluster_tests "Runtime, Docker persistence, and Dev Container" '^TestKubernetesE2EDockerPersistence$' 80m

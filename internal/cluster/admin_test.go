@@ -425,8 +425,16 @@ func TestAdminComponentCredentialsFollowCommittedReferences(t *testing.T) {
 		require.NoError(t, c.Create(ctx, deployment))
 	}
 	now := metav1.NowMicro()
-	cacheLease := &coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Name: "cache-owner-" + cache.Name, Namespace: namespace, Labels: map[string]string{ComponentUIDLabel: string(cache.UID)}, Annotations: map[string]string{"codespace.gitea.dev/cache-bytes": "1024", "codespace.gitea.dev/mirror-bytes": "2048", "codespace.gitea.dev/cleanup-result": "complete"}}, Spec: coordinationv1.LeaseSpec{RenewTime: &now, LeaseDurationSeconds: ptr.To(int32(15))}}
+	cacheLease := &coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Name: "cache-owner-" + cache.Name, Namespace: namespace, Labels: map[string]string{ComponentUIDLabel: string(cache.UID)}, Annotations: map[string]string{"codespace.gitea.dev/cache-bytes": "1024", "codespace.gitea.dev/mirror-bytes": "2048", "codespace.gitea.dev/cleanup-result": "complete"}, OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(cache, api.GroupVersion.WithKind("CodespaceComponent"))}}, Spec: coordinationv1.LeaseSpec{HolderIdentity: ptr.To(cacheOwnerHolder(string(cache.UID), "session", max(cache.Generation, 1))), RenewTime: &now, LeaseDurationSeconds: ptr.To(int32(cacheOwnerTTL / time.Second))}}
 	require.NoError(t, c.Create(ctx, cacheLease))
+	pending, err := server.componentStatus(ctx, cache)
+	require.NoError(t, err)
+	require.False(t, pending.Available, "ready replicas and a lease still require confirmation of the current configuration")
+	cache.Status = api.CodespaceComponentStatus{
+		ObservedGeneration: cache.Generation,
+		Conditions:         []metav1.Condition{{Type: "Available", ObservedGeneration: cache.Generation, Status: metav1.ConditionTrue}},
+	}
+	require.NoError(t, c.Update(ctx, cache))
 
 	items, err := server.listResources(ctx, "components")
 	require.NoError(t, err)

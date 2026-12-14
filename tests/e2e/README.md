@@ -35,9 +35,11 @@ preserving flush requests. Existing test workers need the same
 [Kata storage configuration](../../charts/gitea-codespace/README.md#choose-a-workspace-runtime)
 to avoid host writeback cache exhausting the Pod limit during nested builds.
 
-The worker needs direct TCP access to `1.1.1.1:443` for the Internet access test,
-as well as connectivity to the registries and package sources used by the
-Dev Container fixtures.
+The Internet access test opens a direct TCP connection to `1.1.1.1:443` from a
+Runtime Pod. The fixtures also need access to their registries and package
+sources. If downloads in the Docker persistence test require a proxy, export
+`CODESPACE_E2E_HTTP_PROXY=http://proxy.example:3128`. Only that test's Pod
+receives the proxy settings; the direct TCP check still needs its own route.
 
 ## Build and run
 
@@ -114,6 +116,9 @@ resulting kernel installed and selected by their Kata handler before running
 the test.
 
 ## Test coverage
+
+The component test switches Manager leaders with Gateway and Cache running and
+checks that the same Cache writer renews its lease after the switch.
 
 Each runtime runs the shared lifecycle, network isolation, Docker persistence,
 SSH forwarding, and fake Web IDE scenarios. The SSH checks exercise TUN/TAP,

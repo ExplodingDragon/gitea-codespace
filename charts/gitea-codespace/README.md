@@ -301,6 +301,19 @@ appropriate for the services they expose.
 
 ## Operations
 
+### Component availability
+
+Gateway and Cache reconnect automatically after a Manager leader change.
+Existing traffic can continue while the current permit is valid, but requests
+that need fresh authorization may temporarily return HTTP 503. If a component
+stays unready, check the `codespace-manager` Lease in the management namespace,
+then check the component logs for a disconnect followed by recovery, permit
+expiry, or revocation.
+
+If only one site shows `Unknown`, check connectivity and certificate trust
+between Manager and that Gitea server. Manager retries the identity check before
+accepting new work for the site.
+
 ### Certificate trust
 
 Back up `Secret/<Helm fullname>-internal-ca` because running workspaces and
@@ -357,6 +370,12 @@ through the maintenance policy below.
 
 Cache is cluster-internal and uses Manager's internal CA. Use a persistent
 volume for the local backend or shared object storage for the S3 backend.
+
+To delete a Cache, remove it from every site that references it, disable it,
+and wait for the writer lease to expire (up to 30 seconds after the last
+renewal). Then delete it in the administration interface. Waiting prevents a
+new writer from taking over storage while the old writer still has permission
+to use it. Deleting a filesystem Cache also removes its PVC.
 
 The maximum cache size covers committed blobs in both build and mirror storage.
 It is a soft limit checked during maintenance; the free-space reserve checks

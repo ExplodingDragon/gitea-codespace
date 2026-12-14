@@ -19,7 +19,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
-	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -362,7 +361,7 @@ func (s *AdminServer) validateResourceDeletion(ctx context.Context, object clien
 			if err != nil && !apierrors.IsNotFound(err) {
 				return fmt.Errorf("could not verify the cache writer lease")
 			}
-			if err == nil && lease.Spec.RenewTime != nil && time.Now().Before(lease.Spec.RenewTime.Add(time.Duration(ptr.Deref(lease.Spec.LeaseDurationSeconds, 0))*time.Second)) {
+			if err == nil && time.Now().Before(cacheLeaseDeadline(&lease)) {
 				return fmt.Errorf("disable the cache and wait for its active writer lease to expire before deleting it")
 			}
 		}

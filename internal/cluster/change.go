@@ -86,6 +86,9 @@ type ChangeNotifier struct {
 }
 
 func (n *ChangeNotifier) Subscribe(uid types.UID) (<-chan struct{}, func()) {
+	if n == nil {
+		return nil, func() {}
+	}
 	channel := make(chan struct{}, 1)
 	n.mu.Lock()
 	if n.subscribers == nil {

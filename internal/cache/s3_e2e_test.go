@@ -47,7 +47,7 @@ func TestCacheS3E2E(t *testing.T) {
 			t.Error(err)
 		}
 	}()
-	server := httptest.NewServer(cache.httpHandler())
+	server := httptest.NewServer(cache.handler)
 	defer server.Close()
 	token := testRegistryToken(t, cache, "repo", configpkg.CachePolicy{Build: true})
 	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}

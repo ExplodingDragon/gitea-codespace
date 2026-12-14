@@ -3,6 +3,7 @@ import {computed} from 'vue';
 import {NCheckbox, NFormItem, NInput} from 'naive-ui';
 import {useI18n} from 'vue-i18n';
 import type {OutboundProxy} from '../api';
+import {splitFormList} from '../utils/form';
 
 const props = defineProps<{
   modelValue?: OutboundProxy;
@@ -38,17 +39,6 @@ const enabled = computed({
   get: () => Boolean(props.modelValue),
   set: (value) => emit('update:modelValue', value ? {noProxy: []} : undefined),
 });
-const noProxy = computed({
-  get: () => props.modelValue?.noProxy?.join('\n') ?? '',
-  set: (value) =>
-    update(
-      'noProxy',
-      value
-        .split(/[\n,]/)
-        .map((item) => item.trim())
-        .filter(Boolean),
-    ),
-});
 
 function update<K extends keyof OutboundProxy>(key: K, value: OutboundProxy[K]) {
   emit('update:modelValue', {...props.modelValue, [key]: value});
@@ -81,10 +71,11 @@ function update<K extends keyof OutboundProxy>(key: K, value: OutboundProxy[K]) 
         :feedback="t('proxy.noProxyHelp')"
       >
         <NInput
-          v-model:value="noProxy"
+          :default-value="modelValue.noProxy?.join('\n')"
           type="textarea"
-          :autosize="{minRows: 3, maxRows: 8}"
+          :rows="3"
           placeholder="registry.internal.example&#10;10.0.0.0/8"
+          @update:value="update('noProxy', splitFormList($event))"
         />
       </NFormItem>
       <NFormItem
@@ -95,7 +86,7 @@ function update<K extends keyof OutboundProxy>(key: K, value: OutboundProxy[K]) 
         <NInput
           :value="modelValue.caBundle"
           type="textarea"
-          :autosize="{minRows: 4, maxRows: 12}"
+          :rows="4"
           placeholder="-----BEGIN CERTIFICATE-----"
           @update:value="update('caBundle', $event)"
         />

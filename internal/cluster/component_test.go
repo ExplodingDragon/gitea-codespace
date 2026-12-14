@@ -24,6 +24,7 @@ import (
 	"gitea.dev/codespace/internal/accessticket"
 	cachepkg "gitea.dev/codespace/internal/cache"
 	api "gitea.dev/codespace/internal/cluster/api/v1alpha1"
+	componentpkg "gitea.dev/codespace/internal/component"
 	configpkg "gitea.dev/codespace/internal/config"
 	agentv1 "gitea.dev/codespace/internal/rpc/agent/v1"
 	componentv1 "gitea.dev/codespace/internal/rpc/component/v1"
@@ -77,6 +78,7 @@ func TestGatewayOpenCodeUsesOnlyTargetRuntimeSite(t *testing.T) {
 	site := testSite("target", "target-site")
 	site.Spec.URL = targetServer.URL
 	site.Status.CanonicalURL = "https://target.gitea.example.com"
+	site.Status.Conditions = []metav1.Condition{{Type: "InfrastructureReady", Status: metav1.ConditionTrue, ObservedGeneration: site.Generation}}
 	site.Spec.Credential = api.ResourceReference{Name: "target-credential", UID: "target-credential-uid"}
 	unrelatedSite := testSite("unrelated", "unrelated-site")
 	unrelatedSite.Spec.URL = unrelatedServer.URL
@@ -121,6 +123,7 @@ func TestGatewaySnapshotAndAccessTicketUseCurrentPodIdentity(t *testing.T) {
 	hostKey := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: encoded})
 	component := testGatewayComponent("gateway", "gateway-uid")
 	component.Spec.Gateway.EndpointBaseURL = "https://workspace.example"
+	component.Spec.Gateway.TrustedProxyCIDRs = []string{"10.0.0.0/8", "2001:db8::/32"}
 	component.Spec.Gateway.SSHExternalAddress = "workspace.example:2222"
 	secret := testComponentCredential(component, map[string][]byte{"hostKey": hostKey})
 	site := testSite("example", "site-uid")
@@ -136,33 +139,31 @@ func TestGatewaySnapshotAndAccessTicketUseCurrentPodIdentity(t *testing.T) {
 	}
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: cs.Status.Pod.Name, Namespace: cs.Namespace, UID: cs.Status.Pod.UID, OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(cs, api.GroupVersion.WithKind("Codespace"))}}, Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "10.1.2.3", PodIPs: []corev1.PodIP{{IP: "10.1.2.3"}}}}
 	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(component, secret, site, cs, pod).Build()
-	index := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(component, secret, site, cs, pod).
+	index := fake.NewClientBuilder().WithScheme(testScheme(t)).WithStatusSubresource(site).WithObjects(component, secret, site, cs, pod).
 		WithIndex(&api.CodespaceComponent{}, IdentityUIDIndex, func(object client.Object) []string { return []string{string(object.GetUID())} }).
 		WithIndex(&api.GiteaSite{}, SiteGatewayUIDIndex, func(object client.Object) []string { return []string{string(object.(*api.GiteaSite).Spec.Gateway.UID)} }).
 		WithIndex(&api.Codespace{}, RuntimeSiteUIDIndex, func(object client.Object) []string { return []string{string(object.(*api.Codespace).Spec.Site.UID)} }).
 		WithIndex(&api.Codespace{}, RuntimeKeyIndex, func(object client.Object) []string { return []string{object.(*api.Codespace).RuntimeKey()} }).Build()
 	_, signingKey, err := ed25519.GenerateKey(rand.Reader)
 	require.NoError(t, err)
-	server := &ComponentServer{Client: c, IdentityIndex: index, ManagementNamespace: "codespace-system", Tickets: &AccessTickets{privateKey: signingKey}, Changes: &ChangeNotifier{}}
-	ctx := contextWithComponent(t.Context(), componentIdentity{Role: "gateway", UID: string(component.UID)})
-	snapshot, err := server.gatewaySnapshot(ctx, componentIdentity{Role: "gateway", UID: string(component.UID)})
+	server := &ComponentServer{Client: c, IdentityIndex: index, ManagementNamespace: "codespace-system", Tickets: &AccessTickets{privateKey: signingKey}, Activity: &RuntimeActivityTracker{}, Changes: &ChangeNotifier{}}
+	identity := componentIdentity{Role: "gateway", UID: string(component.UID)}
+	ctx := contextWithComponent(t.Context(), identity)
+	snapshot, _, err := server.gatewaySnapshot(ctx, identity, nil)
 	require.NoError(t, err)
-	require.EqualValues(t, 30_000, snapshot.Config.SshHandshakeTimeoutMilliseconds)
-	require.EqualValues(t, 30, snapshot.Config.SshAuthMaxAttemptsPerIp)
-	require.EqualValues(t, 20, snapshot.Config.SshAuthMaxAttemptsPerCodespace)
-	require.EqualValues(t, 10, snapshot.Config.SshAuthMaxAttemptsPerIpCodespace)
-	require.EqualValues(t, 30, snapshot.Config.SshAuthMaxAttemptsPerPublicKey)
-	require.EqualValues(t, 600_000, snapshot.Config.SshAuthFailureWindowMilliseconds)
-	require.EqualValues(t, 64, snapshot.Config.PublicMaxConnectionsPerEndpoint)
-	require.EqualValues(t, 16, snapshot.Config.PublicMaxConnectionsPerIp)
-	require.EqualValues(t, 128, snapshot.Config.ValidationMaxInflight)
+	want, err := gatewayComponentConfig(component)
+	require.NoError(t, err)
+	got, err := componentpkg.GatewayConfigFromProto(snapshot.Config)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
 	require.Len(t, snapshot.Runtimes, 1)
 	route := snapshot.Runtimes[0]
 	require.Equal(t, "10.1.2.3:8444", route.AgentAddress)
 	require.Equal(t, "pod-uid", route.PodUid)
 	require.EqualValues(t, 4, route.TargetVersion)
 
-	issued, err := server.IssueAgentAccess(ctx, &componentv1.IssueAgentAccessRequest{RuntimeKey: cs.RuntimeKey(), Capability: agentv1.AccessCapability_ACCESS_CAPABILITY_ENDPOINT, EndpointId: "workspace"})
+	request := &componentv1.IssueAgentAccessRequest{RuntimeKey: cs.RuntimeKey(), Capability: agentv1.AccessCapability_ACCESS_CAPABILITY_ENDPOINT, EndpointId: "workspace"}
+	issued, err := server.IssueAgentAccess(ctx, request)
 	require.NoError(t, err)
 	claims, err := accessticket.Verify(signingKey.Public().(ed25519.PublicKey), issued.Ticket, time.Now())
 	require.NoError(t, err)
@@ -171,18 +172,7 @@ func TestGatewaySnapshotAndAccessTicketUseCurrentPodIdentity(t *testing.T) {
 	require.EqualValues(t, cs.Status.Target.Version, claims.TargetVersion)
 
 	t.Run("control publishes routes and confirms workspace activity", func(t *testing.T) {
-		identity := componentIdentity{Role: "gateway", UID: string(component.UID)}
-		rpcServer := connect.NewServer()
-		componentv1connect.RegisterComponentServiceHandler(rpcServer, server)
-		mux := http.NewServeMux()
-		connecthttp.Mount(mux, rpcServer)
-		httpServer := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			mux.ServeHTTP(w, r.WithContext(contextWithComponent(r.Context(), identity)))
-		}))
-		httpServer.EnableHTTP2 = true
-		httpServer.StartTLS()
-		defer httpServer.Close()
-		remote := componentv1connect.NewComponentServiceClient(connect.NewClient(connecthttp.NewTransport(httpServer.Client(), httpServer.URL, connecthttp.WithGRPC())))
+		remote := testComponentClient(t, server, identity)
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
 		stream, err := remote.GatewayControl(ctx)
@@ -199,10 +189,14 @@ func TestGatewaySnapshotAndAccessTicketUseCurrentPodIdentity(t *testing.T) {
 			Identity: &componentv1.WorkspaceSessionIdentity{SessionId: "browser-session", SiteUid: string(site.UID), UserId: 1, RuntimeKey: cs.RuntimeKey()},
 			Active:   true, LastActiveUnixMilliseconds: time.Now().Add(-24 * time.Hour).UnixMilli(),
 		}
-		require.NoError(t, stream.Send(&componentv1.GatewayControlRequest{SessionId: "gateway-process", Sequence: 2, ActiveSessions: map[string]int64{cs.RuntimeKey(): 1}, WorkspaceSessions: []*componentv1.WorkspaceSessionActivity{activity}}))
+		require.NoError(t, stream.Send(&componentv1.GatewayControlRequest{SessionId: "gateway-process", Sequence: 2, ActiveSessions: map[string]int64{cs.RuntimeKey(): 1, "stale": 3}, WorkspaceSessions: []*componentv1.WorkspaceSessionActivity{activity}}))
 		response, err = stream.Receive()
 		require.NoError(t, err)
 		require.Nil(t, response.Config)
+		server.Activity.mu.Lock()
+		counts := server.Activity.gateways[gatewayActivityKey{componentUID: identity.UID, instance: "gateway-process"}].counts
+		server.Activity.mu.Unlock()
+		require.Equal(t, map[string]int64{cs.RuntimeKey(): 1}, counts)
 		require.EqualValues(t, 2, response.Sequence)
 		require.Positive(t, response.PermitValidForMilliseconds)
 		lookup, err := remote.LookupWorkspaceSession(ctx, &componentv1.LookupWorkspaceSessionRequest{Identity: activity.Identity})
@@ -218,7 +212,7 @@ func TestGatewaySnapshotAndAccessTicketUseCurrentPodIdentity(t *testing.T) {
 		require.NoError(t, err)
 		require.NotNil(t, response.Config)
 		require.EqualValues(t, 2, response.Sequence)
-		require.Positive(t, response.PermitValidForMilliseconds)
+		require.Zero(t, response.PermitValidForMilliseconds)
 		require.Len(t, response.Runtimes, 1)
 		require.Equal(t, updated.Status.Target.Version, response.Runtimes[0].TargetVersion)
 		updated.Status.Target = nil
@@ -254,15 +248,73 @@ func TestGatewaySnapshotAndAccessTicketUseCurrentPodIdentity(t *testing.T) {
 		reconnected, err := remote.GatewayControl(ctx)
 		require.NoError(t, err)
 		defer func() { _ = reconnected.Close() }()
-		require.NoError(t, reconnected.Send(&componentv1.GatewayControlRequest{SessionId: "gateway-process", Sequence: 1}))
+		require.NoError(t, reconnected.Send(&componentv1.GatewayControlRequest{SessionId: "gateway-process", Sequence: 4, WorkspaceSessions: []*componentv1.WorkspaceSessionActivity{activity}}))
 		response, err = reconnected.Receive()
 		require.NoError(t, err)
 		require.NotNil(t, response.Config)
 		require.Len(t, response.Runtimes, 1)
 		require.Equal(t, cs.RuntimeKey(), response.Runtimes[0].RuntimeKey)
+
+		// A malformed report must leave the entire last accepted snapshot intact.
+		require.NoError(t, reconnected.Send(&componentv1.GatewayControlRequest{SessionId: "gateway-process", Sequence: 5, ActiveSessions: map[string]int64{cs.RuntimeKey(): -1}}))
+		_, err = reconnected.Receive()
+		require.Equal(t, connect.CodeInvalidArgument, connect.CodeOf(err))
+		lookup, err = remote.LookupWorkspaceSession(ctx, &componentv1.LookupWorkspaceSessionRequest{Identity: activity.Identity})
+		require.NoError(t, err)
+		require.True(t, lookup.Renewable)
 	})
 
-	request := &componentv1.IssueAgentAccessRequest{RuntimeKey: cs.RuntimeKey(), Capability: agentv1.AccessCapability_ACCESS_CAPABILITY_ENDPOINT, EndpointId: "workspace"}
+	t.Run("transient identity failures retain only unchanged routes until the first deadline", func(t *testing.T) {
+		reconciler := &SiteReconciler{Client: index}
+		current := site.DeepCopy()
+		require.NoError(t, index.Get(ctx, client.ObjectKeyFromObject(site), current))
+		var deadline time.Time
+		for range 2 {
+			result, err := reconciler.condition(ctx, current, "IdentityUnavailable", context.DeadlineExceeded)
+			require.NoError(t, err)
+			require.Equal(t, 5*time.Second, result.RequeueAfter)
+			retained, expires, err := server.gatewaySnapshot(ctx, identity, snapshot)
+			require.NoError(t, err)
+			require.Len(t, retained.Runtimes, 1)
+			if deadline.IsZero() {
+				deadline = expires
+			}
+			require.Equal(t, deadline, expires)
+			retained.Runtimes[0].TargetVersion++
+			changed, _, err := server.gatewaySnapshot(ctx, identity, retained)
+			require.NoError(t, err)
+			require.Empty(t, changed.Runtimes)
+		}
+		initial, _, err := server.gatewaySnapshot(ctx, identity, nil)
+		require.NoError(t, err)
+		require.Empty(t, initial.Runtimes)
+		current.Status.Conditions[0].LastTransitionTime = metav1.NewTime(time.Now().Add(-siteIdentityGrace))
+		require.NoError(t, index.Status().Update(ctx, current))
+		expired, _, err := server.gatewaySnapshot(ctx, identity, snapshot)
+		require.NoError(t, err)
+		require.Empty(t, expired.Runtimes)
+		_, err = reconciler.condition(ctx, current, "IdentityVerified", nil)
+		require.NoError(t, err)
+	})
+
+	t.Run("Kubernetes outage is not an authorization denial", func(t *testing.T) {
+		server.Client = interceptor.NewClient(c, interceptor.Funcs{
+			Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+				return context.DeadlineExceeded
+			},
+		})
+		defer func() { server.Client = c }()
+		_, err := server.IssueAgentAccess(ctx, request)
+		require.Equal(t, connect.CodeUnavailable, connect.CodeOf(err))
+		for _, auth := range []*componentv1.AuthorizeGatewayRequest{
+			{Request: &componentv1.AuthorizeGatewayRequest_OpenCode{OpenCode: &componentv1.OpenCodeAuthorization{Code: "one-time", RuntimeKey: cs.RuntimeKey(), EndpointId: "workspace"}}},
+			{Request: &componentv1.AuthorizeGatewayRequest_SshSession{SshSession: &componentv1.SSHSessionAuthorization{RuntimeKey: cs.RuntimeKey()}}},
+		} {
+			_, err := server.AuthorizeGateway(ctx, auth)
+			require.Equal(t, connect.CodeUnavailable, connect.CodeOf(err))
+		}
+	})
+
 	current := cs.DeepCopy()
 	current.Status.Target = nil
 	require.NoError(t, c.Update(ctx, current))
@@ -303,7 +355,7 @@ func TestGatewaySnapshotAndAccessTicketUseCurrentPodIdentity(t *testing.T) {
 			if unavailable != "missing pod" {
 				require.NoError(t, index.Create(ctx, otherPod))
 			}
-			result, err := server.gatewaySnapshot(ctx, componentIdentity{Role: "gateway", UID: string(component.UID)})
+			result, _, err := server.gatewaySnapshot(ctx, identity, nil)
 			require.NoError(t, err)
 			require.Len(t, result.Runtimes, 1)
 			require.Equal(t, cs.RuntimeKey(), result.Runtimes[0].RuntimeKey)
@@ -322,14 +374,14 @@ func TestGatewaySnapshotAndAccessTicketUseCurrentPodIdentity(t *testing.T) {
 			return c.Get(ctx, key, obj, opts...)
 		},
 	})
-	_, err = server.gatewaySnapshot(ctx, componentIdentity{Role: "gateway", UID: string(component.UID)})
+	_, _, err = server.gatewaySnapshot(ctx, identity, nil)
 	require.ErrorContains(t, err, "apiserver read failed")
 	server.IdentityIndex = index
 
 	require.NoError(t, c.Delete(t.Context(), component))
 	component.ResourceVersion, component.UID = "", types.UID("replacement")
 	require.NoError(t, c.Create(t.Context(), component))
-	_, err = server.gatewaySnapshot(ctx, componentIdentity{Role: "gateway", UID: string(component.UID)})
+	_, _, err = server.gatewaySnapshot(ctx, identity, nil)
 	require.Error(t, err)
 }
 
@@ -337,17 +389,16 @@ func contextWithComponent(ctx context.Context, identity componentIdentity) conte
 	return context.WithValue(ctx, componentIdentityContextKey{}, identity)
 }
 
-func TestGatewayActivityUsesAuthorizedSnapshot(t *testing.T) {
-	tracker := &RuntimeActivityTracker{}
-	server := &ComponentServer{Activity: tracker}
-	identity := componentIdentity{UID: "gateway-uid"}
-
-	err := server.replaceGatewayActivity(identity, "session", map[string]int64{"current": 2, "stale": 3}, map[string]string{"current": "site"})
-	require.NoError(t, err)
-	require.Equal(t, map[string]int64{"current": 2}, tracker.gateways[gatewayActivityKey{componentUID: identity.UID, instance: "session"}].counts)
-
-	err = server.replaceGatewayActivity(identity, "session", map[string]int64{"current": -1}, map[string]string{"current": "site"})
-	require.Equal(t, connect.CodeInvalidArgument, connect.CodeOf(err))
+func testComponentClient(t *testing.T, server *ComponentServer, identity componentIdentity) componentv1connect.ComponentServiceClient {
+	t.Helper()
+	_, handler := server.Handler()
+	httpServer := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handler.ServeHTTP(w, r.WithContext(contextWithComponent(r.Context(), identity)))
+	}))
+	httpServer.EnableHTTP2 = true
+	httpServer.StartTLS()
+	t.Cleanup(httpServer.Close)
+	return componentv1connect.NewComponentServiceClient(connect.NewClient(connecthttp.NewTransport(httpServer.Client(), httpServer.URL, connecthttp.WithGRPC())))
 }
 
 func TestCacheComponentRuntimeConfig(t *testing.T) {
@@ -394,6 +445,10 @@ func TestCacheControlAndRuntimeCredential(t *testing.T) {
 	namespace := "codespace-system"
 	component := testCacheComponent("cache", "cache-uid")
 	component.Generation = 7
+	component.Status = api.CodespaceComponentStatus{
+		ObservedGeneration: component.Generation,
+		Conditions:         []metav1.Condition{{Type: "Available", Status: metav1.ConditionTrue, Reason: "DeploymentReady", ObservedGeneration: component.Generation}},
+	}
 	component.Spec.Cache.Upstreams = map[string]api.CacheUpstream{"ghcr.io:5443": {Allow: []string{"devcontainers/*"}}}
 	secret := testComponentCredential(component, map[string][]byte{
 		"registryKey": []byte(strings.Repeat("r", 32)), "tokenKey": []byte(strings.Repeat("t", 32)),
@@ -407,25 +462,26 @@ func TestCacheControlAndRuntimeCredential(t *testing.T) {
 	identityIndex := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(component).
 		WithIndex(&api.CodespaceComponent{}, IdentityUIDIndex, func(object client.Object) []string { return []string{string(object.GetUID())} }).Build()
 	server := &ComponentServer{Client: c, IdentityIndex: identityIndex, ManagementNamespace: namespace}
-	cacheContext := contextWithComponent(ctx, componentIdentity{Role: "cache", UID: string(component.UID)})
+	identity := componentIdentity{Role: "cache", UID: string(component.UID)}
+	cacheContext := contextWithComponent(ctx, identity)
 
-	identity, material, err := server.cacheForRequest(cacheContext)
+	material, err := server.cacheForIdentity(cacheContext, identity)
 	require.NoError(t, err)
 	require.EqualValues(t, component.Generation, material.config.Revision)
 
 	sessionID := "11111111-1111-4111-8111-111111111111"
 	material.config.Enabled = false
-	err = server.claimCache(cacheContext, identity, material, sessionID)
+	err = server.updateCacheOwner(cacheContext, material, &componentv1.CacheControlRequest{SessionId: sessionID, Sequence: 1}, true)
 	require.Equal(t, connect.CodeFailedPrecondition, connect.CodeOf(err))
 	material.config.Enabled = true
-	err = server.claimCache(cacheContext, identity, material, sessionID)
+	err = server.updateCacheOwner(cacheContext, material, &componentv1.CacheControlRequest{SessionId: sessionID, Sequence: 1}, true)
 	require.NoError(t, err)
 	var ownerLease coordinationv1.Lease
 	require.NoError(t, c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: "cache-owner-" + component.Name}, &ownerLease))
 	require.True(t, metav1.IsControlledBy(&ownerLease, component))
-	err = server.claimCache(cacheContext, identity, material, "22222222-2222-4222-8222-222222222222")
+	err = server.updateCacheOwner(cacheContext, material, &componentv1.CacheControlRequest{SessionId: "22222222-2222-4222-8222-222222222222", Sequence: 1}, true)
 	require.Equal(t, connect.CodeResourceExhausted, connect.CodeOf(err))
-	for _, step := range []struct {
+	for index, step := range []struct {
 		name   string
 		status *componentv1.CacheStatus
 		bytes  string
@@ -436,14 +492,14 @@ func TestCacheControlAndRuntimeCredential(t *testing.T) {
 		{"maintenance", nil, "10", "20", "ok"},
 		{"empty heartbeat", &componentv1.CacheStatus{}, "0", "0", ""},
 	} {
-		require.NoError(t, server.renewCache(cacheContext, identity, material, sessionID, step.status), step.name)
+		require.NoError(t, server.updateCacheOwner(cacheContext, material, &componentv1.CacheControlRequest{SessionId: sessionID, Sequence: uint64(index + 2), Status: step.status}, false), step.name)
 		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(&ownerLease), &ownerLease))
 		require.Equal(t, step.bytes, ownerLease.Annotations[cacheBytesAnnotation], step.name)
 		require.Equal(t, step.mirror, ownerLease.Annotations[cacheMirrorBytesAnnotation], step.name)
 		require.Equal(t, step.result, ownerLease.Annotations[cacheCleanupResultAnnotation], step.name)
 	}
 	material.config.Enabled = false
-	require.Equal(t, connect.CodeFailedPrecondition, connect.CodeOf(server.renewCache(cacheContext, identity, material, sessionID, nil)))
+	require.Equal(t, connect.CodeFailedPrecondition, connect.CodeOf(server.updateCacheOwner(cacheContext, material, &componentv1.CacheControlRequest{SessionId: sessionID, Sequence: 5}, false)))
 	material.config.Enabled = true
 
 	operation := &codespacev1.OperationPayload{Command: &codespacev1.OperationPayload_Create{Create: &codespacev1.CreateOperationPayload{
@@ -499,11 +555,15 @@ func TestCacheControlAndRuntimeCredential(t *testing.T) {
 	credentialUntil, err := cacheCredentialDeadline(&gcLease)
 	require.NoError(t, err)
 	fallback := testCacheComponent("cache-fallback", "cache-fallback-uid")
+	fallback.Status = api.CodespaceComponentStatus{
+		ObservedGeneration: fallback.Generation,
+		Conditions:         []metav1.Condition{{Type: "Available", Status: metav1.ConditionTrue, ObservedGeneration: fallback.Generation}},
+	}
 	fallbackLease := ownerLease.DeepCopy()
 	fallbackLease.Name, fallbackLease.ResourceVersion = cacheOwnerLeaseName(fallback.Name), ""
 	fallbackLease.Labels[ComponentUIDLabel] = string(fallback.UID)
 	fallbackLease.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(fallback, api.GroupVersion.WithKind("CodespaceComponent"))}
-	fallbackLease.Spec.HolderIdentity = ptr.To(cacheOwnerHolder(componentIdentity{UID: string(fallback.UID)}, sessionID, fallback.Generation))
+	fallbackLease.Spec.HolderIdentity = ptr.To(cacheOwnerHolder(string(fallback.UID), sessionID, fallback.Generation))
 	for _, scenario := range []string{"next cache", "without cache", "canceled"} {
 		t.Run(scenario, func(t *testing.T) {
 			currentSite := site.DeepCopy()
@@ -542,14 +602,14 @@ func TestCacheControlAndRuntimeCredential(t *testing.T) {
 		})
 	}
 
-	idle, err := server.beginCacheGC(cacheContext, identity, material, sessionID, false)
+	idle, err := server.beginCacheGC(cacheContext, material, sessionID, false)
 	require.NoError(t, err)
 	require.Nil(t, idle)
-	grant, err := server.beginCacheGC(cacheContext, identity, material, sessionID, true)
+	grant, err := server.beginCacheGC(cacheContext, material, sessionID, true)
 	require.NoError(t, err)
 	require.Equal(t, credentialUntil.UnixMilli(), grant.ReadyAtUnixMilliseconds)
 	require.GreaterOrEqual(t, grant.ExpiresAtUnixMilliseconds-grant.ReadyAtUnixMilliseconds, cacheGCTTL.Milliseconds())
-	repeatedGrant, err := server.beginCacheGC(cacheContext, identity, material, sessionID, true)
+	repeatedGrant, err := server.beginCacheGC(cacheContext, material, sessionID, true)
 	require.NoError(t, err)
 	require.Equal(t, grant, repeatedGrant)
 	runtimeCache, err = server.runtimeCache(ctx, cs, operation)
@@ -566,8 +626,8 @@ func TestCacheControlAndRuntimeCredential(t *testing.T) {
 	require.NoError(t, c.Update(ctx, &ownerLease))
 	previousSession := sessionID
 	sessionID = "replacement-session"
-	require.NoError(t, server.claimCache(cacheContext, identity, material, sessionID))
-	resumedGrant, err := server.beginCacheGC(cacheContext, identity, material, sessionID, false)
+	require.NoError(t, server.updateCacheOwner(cacheContext, material, &componentv1.CacheControlRequest{SessionId: sessionID, Sequence: 1}, true))
+	resumedGrant, err := server.beginCacheGC(cacheContext, material, sessionID, false)
 	require.NoError(t, err)
 	require.NotEqual(t, grant.Id, resumedGrant.Id)
 	require.Equal(t, grant.ReadyAtUnixMilliseconds, resumedGrant.ReadyAtUnixMilliseconds)
@@ -580,7 +640,7 @@ func TestCacheControlAndRuntimeCredential(t *testing.T) {
 	protectedUntil, err := cacheCredentialDeadline(&gcLease)
 	require.NoError(t, err)
 	require.WithinDuration(t, credentialUntil, protectedUntil, 0)
-	notDue, err := server.beginCacheGC(cacheContext, identity, material, sessionID, true)
+	notDue, err := server.beginCacheGC(cacheContext, material, sessionID, true)
 	require.NoError(t, err)
 	require.Nil(t, notDue)
 	gcLease.Annotations[cacheLastCleanupAnnotation] = time.Now().Add(-material.config.GCInterval.ToStdlib()).Format(time.RFC3339Nano)
@@ -593,7 +653,7 @@ func TestCacheControlAndRuntimeCredential(t *testing.T) {
 		Update: func(ctx context.Context, underlying client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
 			if obj.GetName() == gcLease.Name && !raced {
 				raced = true
-				grant, err = maintenanceServer.beginCacheGC(cacheContext, identity, material, sessionID, true)
+				grant, err = maintenanceServer.beginCacheGC(cacheContext, material, sessionID, true)
 				require.NoError(t, err)
 			}
 			return underlying.Update(ctx, obj, opts...)
@@ -613,8 +673,7 @@ func TestCacheControlAndRuntimeCredential(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, runtimeCache)
 
-	wrongContext := contextWithComponent(ctx, componentIdentity{Role: "cache", UID: "other-cache"})
-	_, _, err = server.cacheForRequest(wrongContext)
+	_, err = server.cacheForIdentity(ctx, componentIdentity{Role: "cache", UID: "other-cache"})
 	require.Equal(t, connect.CodePermissionDenied, connect.CodeOf(err))
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(&ownerLease), &ownerLease))
 	ownerLease.Spec.RenewTime = &expired
@@ -625,24 +684,10 @@ func TestCacheControlAndRuntimeCredential(t *testing.T) {
 	ownerLease.Labels[ComponentUIDLabel] = "deleted-component"
 	ownerLease.Spec.HolderIdentity = ptr.To("deleted/component/owner/1")
 	require.NoError(t, c.Update(ctx, &ownerLease))
-	err = server.claimCache(cacheContext, identity, material, sessionID)
-	require.NoError(t, err)
-	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(&ownerLease), &ownerLease))
-	require.Equal(t, string(component.UID), ownerLease.Labels[ComponentUIDLabel])
-	require.True(t, metav1.IsControlledBy(&ownerLease, component))
-	ownerLease.Spec.RenewTime = &expired
-	require.NoError(t, c.Update(ctx, &ownerLease))
-	rpcServer := connect.NewServer()
-	componentv1connect.RegisterComponentServiceHandler(rpcServer, server)
-	mux := http.NewServeMux()
-	connecthttp.Mount(mux, rpcServer)
-	httpServer := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mux.ServeHTTP(w, r.WithContext(contextWithComponent(r.Context(), identity)))
-	}))
-	httpServer.EnableHTTP2 = true
-	httpServer.StartTLS()
-	defer httpServer.Close()
-	remote := componentv1connect.NewComponentServiceClient(connect.NewClient(connecthttp.NewTransport(httpServer.Client(), httpServer.URL, connecthttp.WithGRPC())))
+	err = server.updateCacheOwner(cacheContext, material, &componentv1.CacheControlRequest{SessionId: sessionID, Sequence: 1}, true)
+	require.Equal(t, connect.CodeFailedPrecondition, connect.CodeOf(err))
+	require.NoError(t, c.Delete(ctx, &ownerLease))
+	remote := testComponentClient(t, server, identity)
 	stream, err := remote.CacheControl(ctx)
 	require.NoError(t, err)
 	defer func() { _ = stream.Close() }()
@@ -653,6 +698,6 @@ func TestCacheControlAndRuntimeCredential(t *testing.T) {
 	require.NoError(t, stream.CloseSend())
 	_, err = stream.Receive()
 	require.ErrorIs(t, err, io.EOF)
-	err = server.claimCache(cacheContext, identity, material, "replacement")
+	err = server.updateCacheOwner(cacheContext, material, &componentv1.CacheControlRequest{SessionId: "replacement", Sequence: 1}, true)
 	require.Equal(t, connect.CodeResourceExhausted, connect.CodeOf(err))
 }

@@ -23,6 +23,7 @@
     "ready": "Ready",
     "notReady": "Not ready",
     "pendingStatus": "Waiting for status",
+    "unknownStatus": "Status unknown",
     "discard": "Discard unsaved changes?",
     "technicalDetails": "Technical details",
     "unavailableOption": "{name} (unavailable)"
@@ -45,6 +46,7 @@
     "CredentialUnavailable": "The site credential is unavailable.",
     "Disabled": "The site is disabled.",
     "IdentityUnavailable": "Identity verification is unavailable.",
+    "IdentityCheckUnavailable": "The site identity check is temporarily unavailable.",
     "IdentityConflict": "The site identity conflicts with another site.",
     "CleanupRequired": "Site cleanup is required.",
     "NamespaceConflict": "The site namespace identity conflicts with this site.",

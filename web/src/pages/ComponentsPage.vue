@@ -16,7 +16,7 @@ import {useDirtyForm} from '../composables/useDirtyForm';
 import CacheFields from '../components/CacheFields.vue';
 import GatewayFields from '../components/GatewayFields.vue';
 import MeasurementInput from '../components/MeasurementInput.vue';
-import {cloneFormValue} from '../utils/form';
+import {cloneFormValue, splitFormList} from '../utils/form';
 import {ingressEndpointURL, loadBalancerSSHAddress} from '../utils/gateway';
 import {measurementBaseValue} from '../utils/measurement';
 
@@ -171,10 +171,7 @@ async function save() {
     if (spec.gateway) {
       if (!Number.isInteger(spec.gateway.replicas) || spec.gateway.replicas < 1 || spec.gateway.replicas > 64)
         throw new Error(t('component.invalidReplicas'));
-      spec.gateway.trustedProxyCIDRs = trustedProxyCIDRs.value
-        .split(/[\n,]/)
-        .map((value) => value.trim())
-        .filter(Boolean);
+      spec.gateway.trustedProxyCIDRs = splitFormList(trustedProxyCIDRs.value);
       const ingress = spec.gateway.httpExposure.ingress;
       if (spec.gateway.httpExposure.mode === 'ingress') {
         if (!ingress || !cluster.value.ingressClasses.some(({name: className}) => className === ingress.className))
@@ -230,14 +227,9 @@ async function save() {
       for (const item of upstreams.value) {
         const host = item.host.trim().toLowerCase();
         if (!host || spec.cache.upstreams[host]) throw new Error(t('component.duplicateRegistry'));
-        const allow = item.allow
-          .split(/[\n,]/)
-          .map((value) => value.trim())
-          .filter(Boolean);
+        const allow = splitFormList(item.allow);
         if (!allow.length) throw new Error(t('component.emptyMirrorRepositories'));
-        spec.cache.upstreams[host] = {
-          allow,
-        };
+        spec.cache.upstreams[host] = {allow};
       }
     }
     const saved = await request<Resource<Component, ComponentStatus>>(
@@ -446,7 +438,7 @@ function rotateHostKey(item: Resource<Component, ComponentStatus>) {
         <tr>
           <th>{{ t('component.component') }}</th>
           <th>{{ t('component.role') }}</th>
-          <th>{{ t('component.address') }}</th>
+          <th class="component-address">{{ t('component.address') }}</th>
           <th>{{ t('component.state') }}</th>
           <th class="table-actions">{{ t('common.actions') }}</th>
         </tr>
@@ -460,7 +452,9 @@ function rotateHostKey(item: Resource<Component, ComponentStatus>) {
             <strong>{{ item.spec.displayName }}</strong>
             <p class="muted">{{ item.name }}</p>
           </td>
-          <td>{{ item.spec.role === 'gateway' ? t('component.gateway') : t('component.cache') }}</td>
+          <td class="component-role">
+            {{ item.spec.role === 'gateway' ? t('component.gateway') : t('component.cache') }}
+          </td>
           <td>
             <template v-if="item.spec.gateway">{{ item.spec.gateway.endpointBaseURL }}</template>
             <template v-else-if="item.status?.serviceName">

@@ -13,31 +13,14 @@ import (
 	"net"
 	"net/http"
 	"time"
+	"uuid"
 
 	"connectrpc.com/connect/v2"
 	"gitea.dev/codespace/internal/healthcheck"
 	"gitea.dev/codespace/internal/transport"
 )
 
-var errCacheServiceBusy = errors.New("another cache service is active")
-
 const cacheStorageScanTimeout = 5 * time.Minute
-
-func waitCacheManagerRetry(ctx context.Context) bool {
-	timer := time.NewTimer(time.Second)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return false
-	case <-timer.C:
-		return true
-	}
-}
-
-func isCacheAuthorizationError(err error) bool {
-	code := connect.CodeOf(err)
-	return code == connect.CodeUnauthenticated || code == connect.CodePermissionDenied
-}
 
 // RunOptions identifies the cache component and its mounted TLS identity.
 type RunOptions struct {
@@ -58,264 +41,209 @@ func Run(ctx context.Context, output io.Writer, control Control, options RunOpti
 	if err != nil {
 		return err
 	}
+	owner := Owner{CacheID: options.ID, ID: uuid.NewV4().String()}
+	var unavailable bool
 	for ctx.Err() == nil {
-		controlConfig, err := control.GetCache(ctx, options.ID)
-		if err != nil {
-			if isCacheAuthorizationError(err) {
-				return fmt.Errorf("cache Manager authorization failed: %w", err)
-			}
-			if !waitCacheManagerRetry(ctx) {
-				return nil
-			}
-			continue
+		// Reuse the ID if the initial reply was lost after Manager acquired
+		// the Lease. A stopped registry always starts with a new writer ID.
+		claim, err := control.ClaimCache(ctx, owner)
+		if err == nil {
+			unavailable = false
+			err = runCacheInstance(ctx, output, control, owner, claim, tlsConfig, health)
+			owner.ID = uuid.NewV4().String()
+		} else if connect.CodeOf(err) == connect.CodeFailedPrecondition {
+			owner.ID = uuid.NewV4().String()
 		}
-		config := controlConfig.Config
-		if config.ID != options.ID || controlConfig.RegistryKey == "" || len(controlConfig.TokenKey) < 32 {
-			return fmt.Errorf("manager returned an invalid cache configuration")
+		if ctx.Err() != nil {
+			return nil
 		}
-		if !config.Enabled {
-			if !waitCacheManagerRetry(ctx) {
-				return nil
-			}
-			continue
+		switch connect.CodeOf(err) {
+		case connect.CodeUnauthenticated, connect.CodePermissionDenied:
+			return fmt.Errorf("cache Manager authorization revoked: %w", err)
 		}
-		instanceCtx, cancel := context.WithCancel(ctx)
-		done := make(chan error, 1)
-		go func() { done <- runCacheInstance(instanceCtx, output, control, controlConfig, tlsConfig, health) }()
-		ticker := time.NewTicker(2 * time.Second)
-		watching := true
-		var terminalErr error
-		for watching {
-			select {
-			case <-ctx.Done():
-				watching = false
-			case err := <-done:
-				done = nil
-				watching = false
-				if err != nil && !errors.Is(err, errCacheServiceBusy) && ctx.Err() == nil {
-					if isCacheAuthorizationError(err) {
-						terminalErr = fmt.Errorf("cache Manager authorization failed: %w", err)
-					} else {
-						slog.Error("Run cache service", "cache_id", options.ID, "error", err)
-					}
-				}
-			case <-ticker.C:
-				updated, loadErr := control.GetCache(ctx, options.ID)
-				if loadErr != nil {
-					if isCacheAuthorizationError(loadErr) {
-						terminalErr = fmt.Errorf("cache Manager authorization failed: %w", loadErr)
-						watching = false
-					}
-					// Keep serving during a transient control-plane outage. The
-					// Manager lease still fences the process after its TTL.
-					continue
-				}
-				if updated.Config.ID != options.ID || updated.RegistryKey == "" || len(updated.TokenKey) < 32 {
-					terminalErr = fmt.Errorf("manager returned an invalid cache configuration")
-					watching = false
-					continue
-				}
-				if updated.Config.Revision != config.Revision || !updated.Config.Enabled {
-					watching = false
-				}
-			}
+		if !unavailable {
+			slog.Warn("Cache registry unavailable", "cache_id", options.ID, "error", err)
+			unavailable = true
 		}
-		ticker.Stop()
-		cancel()
-		if done != nil {
-			<-done
-		}
-		if terminalErr != nil {
-			return terminalErr
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(time.Second):
 		}
 	}
 	return nil
 }
 
-func runCacheInstance(ctx context.Context, output io.Writer, control Control, controlConfig ControlConfig, tlsConfig *tls.Config, health *healthcheck.State) (resultErr error) {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	defer health.NotReady()
-	config := controlConfig.Config
-	owner, err := control.ClaimCache(ctx, config.ID)
-	if err != nil {
-		return err
-	}
-	permitTimer := time.AfterFunc(time.Until(owner.ExpiresAt), cancel)
-	defer permitTimer.Stop()
-	defer func() {
-		releaseCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		resultErr = errors.Join(resultErr, control.ReleaseCache(releaseCtx, owner))
-	}()
-	cache, err := newRegistryCache(ctx, config, controlConfig.RegistryKey, controlConfig.TokenKey)
+func runCacheInstance(parent context.Context, output io.Writer, control Control, owner Owner, claim Claim, tlsConfig *tls.Config, health *healthcheck.State) (resultErr error) {
+	ctx, cancel := context.WithCancelCause(parent)
+	defer cancel(nil)
+	defer control.ReleaseCache(owner)
+	config := claim.Config
+	id := config.ID
+	// The watchdog runs independently of storage initialization, maintenance,
+	// and blocked RPCs. A late renewal cannot revive an expired writer.
+	expired := errors.New("cache writer permit expired")
+	permit := time.AfterFunc(time.Until(claim.ExpiresAt), func() { cancel(expired) })
+	defer permit.Stop()
+	cache, err := newRegistryCache(ctx, config, claim.RegistryKey, claim.TokenKey)
 	if err != nil {
 		return err
 	}
 	defer func() { resultErr = errors.Join(resultErr, cache.Close()) }()
-	cache.owner = owner
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	listener, err := cache.openListener()
+	listener, err := net.Listen("tcp", config.Listen)
 	if err != nil {
-		return err
+		return fmt.Errorf("listen cache registry %s: %w", config.Listen, err)
 	}
 	defer func() { _ = listener.Close() }()
 	server := &http.Server{
-		Handler:           cache.httpHandler(),
+		Handler:           cache.handler,
 		TLSConfig:         tlsConfig,
 		ReadHeaderTimeout: 10 * time.Second,
 		MaxHeaderBytes:    64 * 1024,
 	}
 	server.BaseContext = func(_ net.Listener) context.Context { return ctx }
-	defer func() { _ = server.Close() }()
-	stopServer := context.AfterFunc(ctx, func() { _ = server.Close() })
+	stopServer := context.AfterFunc(ctx, func() {
+		health.NotReady()
+		_ = server.Close()
+	})
 	defer stopServer()
 	serveDone := make(chan error, 1)
 	go func() { serveDone <- server.ServeTLS(listener, "", "") }()
 	maintenanceDone := make(chan struct{})
-	go func() { defer close(maintenanceDone); cache.maintain(ctx, control) }()
+	go func() { defer close(maintenanceDone); cache.maintain(ctx, control, owner) }()
 	health.Ready()
 	_, _ = fmt.Fprintf(output, "codespace cache registry listening on %s\n", listener.Addr())
-	ticker := time.NewTicker(5 * time.Second)
-	defer ticker.Stop()
-	running := true
-	for running {
-		cache.statusMu.Lock()
-		status := cache.status
-		cache.statusMu.Unlock()
-		deadline, heartbeatErr := control.HeartbeatCache(ctx, owner, status)
-		if heartbeatErr != nil {
-			resultErr = heartbeatErr
-			// Stop maintenance before waiting for it below. A failed heartbeat
-			// means Manager may have already assigned this cache to another
-			// process, so the old process must stop all work immediately.
-			cancel()
-			break
-		}
-		if ctx.Err() != nil || !time.Now().Before(deadline) {
-			resultErr = fmt.Errorf("cache execution permit expired")
-			cancel()
-			break
-		}
-		permitTimer.Reset(time.Until(deadline))
+	defer func() {
+		health.NotReady()
+		cancel(nil)
+		_ = server.Close()
+		<-maintenanceDone
+	}()
+	// Publish status as soon as the storage probe and listener are ready.
+	heartbeat := time.NewTimer(0)
+	defer heartbeat.Stop()
+	var disconnected time.Time
+	var retry <-chan time.Time
+	for {
+		var deadline time.Time
 		select {
 		case <-ctx.Done():
-			running = false
+			if parent.Err() != nil {
+				return nil
+			}
+			return context.Cause(ctx)
 		case err := <-serveDone:
-			serveDone = nil
-			resultErr = err
-			cancel()
-			running = false
-		case <-ticker.C:
+			if ctx.Err() == nil {
+				return err
+			}
+			continue
+		case err = <-claim.Disconnected:
+		case <-retry:
+			retry = nil
+			var next Claim
+			next, err = control.ClaimCache(ctx, owner)
+			if err == nil {
+				if next.Config.Revision != config.Revision || !next.Config.Enabled {
+					return fmt.Errorf("cache configuration changed")
+				}
+				deadline, claim.Disconnected = next.ExpiresAt, next.Disconnected
+			}
+		case <-heartbeat.C:
+			cache.statusMu.Lock()
+			status := cache.status
+			cache.statusMu.Unlock()
+			deadline, err = control.HeartbeatCache(ctx, owner, status)
+		}
+		if ctx.Err() != nil {
+			continue
+		}
+		if err != nil {
+			switch connect.CodeOf(err) {
+			case connect.CodePermissionDenied, connect.CodeUnauthenticated, connect.CodeFailedPrecondition, connect.CodeResourceExhausted, connect.CodeNotFound:
+				return err
+			}
+			if disconnected.IsZero() {
+				disconnected = time.Now()
+				slog.Warn("Cache control disconnected", "cache_id", id, "permit_remaining", time.Until(claim.ExpiresAt), "error", err)
+			}
+			claim.Disconnected = nil
+			heartbeat.Stop()
+			retry = time.After(time.Second)
+			continue
+		}
+		if !time.Now().Before(claim.ExpiresAt) || !time.Now().Before(deadline) || !permit.Reset(time.Until(deadline)) {
+			return expired
+		}
+		claim.ExpiresAt = deadline
+		heartbeat.Reset(5 * time.Second)
+		if !disconnected.IsZero() {
+			slog.Info("Cache control restored", "cache_id", id, "disconnected_for", time.Since(disconnected))
+			disconnected = time.Time{}
 		}
 	}
-	health.NotReady()
-	cancel()
-	shutdown, stop := context.WithTimeout(context.Background(), 30*time.Second)
-	defer stop()
-	if shutdownErr := server.Shutdown(shutdown); shutdownErr != nil {
-		resultErr = errors.Join(resultErr, shutdownErr, server.Close())
-	}
-	if serveDone != nil {
-		<-serveDone
-	}
-	<-maintenanceDone
-	if errors.Is(resultErr, context.Canceled) || errors.Is(resultErr, http.ErrServerClosed) {
-		return nil
-	}
-	return resultErr
 }
 
-func (c *registryCache) maintain(ctx context.Context, control Control) {
+func (c *registryCache) maintain(ctx context.Context, control Control, owner Owner) {
 	interval := 5 * time.Minute
 	if c.gcInterval > 0 {
 		interval = min(interval, max(2*time.Second, c.gcInterval))
 	}
-	timer := time.NewTimer(0)
-	defer timer.Stop()
+	var delay time.Duration
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-timer.C:
+		case <-time.After(delay):
 		}
-		timer.Reset(interval)
-		current, err := control.GetCache(ctx, c.id)
+		delay = interval
+		// Recover a pending freeze before scanning, even for an empty store.
+		grant, err := control.BeginCacheGC(ctx, owner, false)
 		if err != nil {
-			continue
-		}
-		if !current.Config.Enabled || current.Config.Revision != c.configRevision {
-			continue
-		}
-		// Recover a pending freeze before scanning: even an empty store must
-		// complete the grant left by a disconnected owner.
-		grant, err := control.BeginCacheGC(ctx, c.owner, false)
-		if err != nil {
-			if ctx.Err() == nil {
-				slog.Warn("Authorize cache cleanup", "cache_id", c.id, "error", err)
-			}
-			timer.Reset(min(interval, time.Minute))
-			continue
-		}
-		if grant.ID == "" {
-			scanCtx, stopScan := context.WithTimeout(ctx, cacheStorageScanTimeout)
-			scan, scanErr := c.scanStorage(scanCtx)
-			stopScan()
-			timer.Reset(interval)
-			if scanErr != nil {
-				if ctx.Err() == nil {
-					slog.Warn("Scan cache storage", "cache_id", c.id, "error", scanErr)
-				}
-				continue
-			}
-			if !scan.needsCleanup || c.gcInterval <= 0 || time.Now().Before(c.lastCleanup.Add(c.gcInterval)) {
-				continue
-			}
-			grant, err = control.BeginCacheGC(ctx, c.owner, true)
-			if err != nil {
-				if ctx.Err() == nil {
-					slog.Warn("Authorize cache cleanup", "cache_id", c.id, "error", err)
-				}
-				continue
-			}
-			if grant.ID == "" {
-				continue
-			}
-		}
-		// Manager freezes credential issuance before returning ReadyAt. Waiting
-		// until that point protects uploads whose manifest request follows the
-		// blob request that obtained the credential.
-		deadline := grant.ExpiresAt.Add(-5 * time.Second)
-		if grant.ReadyAt.IsZero() || !grant.ReadyAt.Before(deadline) {
-			if ctx.Err() == nil {
-				_ = control.CompleteCacheGC(ctx, grant)
-			}
-			continue
-		}
-		readyTimer := time.NewTimer(time.Until(grant.ReadyAt))
-		select {
-		case <-ctx.Done():
-			readyTimer.Stop()
-			return
-		case <-readyTimer.C:
-		}
-		gcCtx, stop := context.WithDeadline(ctx, deadline)
-		err = c.prune(gcCtx)
-		stop()
-		if ctx.Err() != nil {
-			// Keep the Manager's pending grant. A control stream rotation can
-			// resume the same maintenance window after this process reconnects.
-			return
-		}
-		completeErr := control.CompleteCacheGC(ctx, grant)
-		timer.Reset(interval)
-		if completeErr != nil {
-			err = errors.Join(err, completeErr)
+			delay = min(interval, time.Minute)
+		} else {
+			err = c.runMaintenance(ctx, control, owner, grant)
 		}
 		if err != nil && ctx.Err() == nil {
-			slog.Warn("Clean cache", "cache_id", c.id, "error", err)
+			slog.Warn("Cache maintenance failed", "cache_id", c.id, "error", err)
 		}
 	}
+}
+
+func (c *registryCache) runMaintenance(ctx context.Context, control Control, owner Owner, grant GCGrant) error {
+	if grant.ID == "" {
+		scanCtx, stopScan := context.WithTimeout(ctx, cacheStorageScanTimeout)
+		scan, err := c.scanStorage(scanCtx)
+		stopScan()
+		if err != nil {
+			return fmt.Errorf("scan cache storage: %w", err)
+		}
+		if !scan.needsCleanup || c.gcInterval <= 0 || time.Now().Before(c.lastCleanup.Add(c.gcInterval)) {
+			return nil
+		}
+		grant, err = control.BeginCacheGC(ctx, owner, true)
+		if err != nil || grant.ID == "" {
+			return err
+		}
+	}
+	// Let uploads using credentials issued before the freeze finish before pruning.
+	deadline := grant.ExpiresAt.Add(-5 * time.Second)
+	if grant.ReadyAt.IsZero() || !grant.ReadyAt.Before(deadline) || !time.Now().Before(deadline) {
+		return control.CompleteCacheGC(ctx, owner, grant)
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(time.Until(grant.ReadyAt)):
+	}
+	gcCtx, stop := context.WithDeadline(ctx, deadline)
+	err := c.prune(gcCtx)
+	stop()
+	if ctx.Err() != nil {
+		// A replacement writer can resume the pending maintenance window.
+		return ctx.Err()
+	}
+	return errors.Join(err, control.CompleteCacheGC(ctx, owner, grant))
 }

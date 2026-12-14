@@ -32,15 +32,14 @@ func TestGatewaySharedAuthorizationHasIndependentWaiters(t *testing.T) {
 			}
 			lookup := func(ctx context.Context) error {
 				var decision gatewayAccessDecision
-				var full bool
 				var err error
 				if cached {
-					decision, full, err = controller.validateAccess(ctx, key, time.Now(), validate)
+					decision, err = controller.validateAccess(ctx, key, time.Now(), validate)
 				} else {
-					decision, full, err = controller.validateAccessUncached(ctx, key, validate)
+					decision, err = controller.validateAccessUncached(ctx, key, validate)
 				}
-				if full || (err == nil && !decision.Allowed) {
-					return fmt.Errorf("unexpected authorization result: full=%t decision=%+v", full, decision)
+				if err == nil && !decision.Allowed {
+					return fmt.Errorf("unexpected authorization result: decision=%+v", decision)
 				}
 				return err
 			}
@@ -66,17 +65,15 @@ func TestGatewaySharedAuthorizationTimeoutReleasesCapacity(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		controller := newAccessController(accessConfig{ValidationMaxInflight: 1})
 		key := gatewayAuthorizationKey{kind: gatewayAuthorizationKindPublic, siteUID: "site", runtimeKey: "runtime", endpointID: "web"}
-		_, full, err := controller.validateAccessUncached(t.Context(), key, func(ctx context.Context) (gatewayAccessDecision, error) {
+		_, err := controller.validateAccessUncached(t.Context(), key, func(ctx context.Context) (gatewayAccessDecision, error) {
 			<-ctx.Done()
 			return gatewayAccessDecision{}, ctx.Err()
 		})
-		require.False(t, full)
 		require.ErrorIs(t, err, context.DeadlineExceeded)
-		decision, full, err := controller.validateAccessUncached(t.Context(), key, func(context.Context) (gatewayAccessDecision, error) {
+		decision, err := controller.validateAccessUncached(t.Context(), key, func(context.Context) (gatewayAccessDecision, error) {
 			return gatewayAccessDecision{Allowed: true}, nil
 		})
 		require.NoError(t, err)
-		require.False(t, full)
 		require.True(t, decision.Allowed)
 	})
 }
@@ -96,9 +93,10 @@ func TestGatewayAccessStateIsScopedBySite(t *testing.T) {
 		return gatewayAccessDecision{Allowed: true}, nil
 	}
 	for _, siteUID := range []string{"site-1", "site-1", "site-2"} {
-		decision, full, err := controller.ValidatePublicEndpoint(t.Context(), siteUID, "runtime", "web", now, validate)
-		if err != nil || full || !decision.Allowed {
-			t.Fatalf("validate site %q: decision=%#v full=%v err=%v", siteUID, decision, full, err)
+		key := gatewayAuthorizationKey{kind: gatewayAuthorizationKindPublic, siteUID: siteUID, runtimeKey: "runtime", endpointID: "web"}
+		decision, err := controller.validateAccess(t.Context(), key, now, validate)
+		if err != nil || !decision.Allowed {
+			t.Fatalf("validate site %q: decision=%#v err=%v", siteUID, decision, err)
 		}
 	}
 	if validations != 2 {
@@ -120,91 +118,45 @@ func TestGatewayAccessStateIsScopedBySite(t *testing.T) {
 	second.Release()
 }
 
-func TestGatewayAccessControllerUsesPositiveAuthorizationTTL(t *testing.T) {
+func TestGatewayConfirmedDenialInvalidatesPositiveAuthorization(t *testing.T) {
 	controller := newAccessControllerFromConfig(validGatewayConfig())
-	if controller.Config.AllowedTTL != 30*time.Second {
-		t.Fatalf("allowed TTL = %s, want 30s", controller.Config.AllowedTTL)
+	now := time.Now()
+	validations := 0
+	allowed := true
+	validate := func(context.Context) (gatewayAccessDecision, error) {
+		validations++
+		return gatewayAccessDecision{Allowed: allowed, DeniedCategory: "permission_revoked"}, nil
 	}
+
+	key := gatewayAuthorizationKey{kind: gatewayAuthorizationKindPublic, siteUID: "site", runtimeKey: "runtime", endpointID: "web"}
+	decision, err := controller.validateAccess(t.Context(), key, now, validate)
+	require.NoError(t, err)
+	require.True(t, decision.Allowed)
+	require.Equal(t, 1, validations)
+
+	allowed = false
+	decision, err = controller.validateAccessUncached(t.Context(), key, validate)
+	require.NoError(t, err)
+	require.False(t, decision.Allowed)
+
+	decision, err = controller.validateAccess(t.Context(), key, now.Add(time.Second), validate)
+	require.NoError(t, err)
+	require.False(t, decision.Allowed)
+	require.Equal(t, 3, validations, "a confirmed denial must not reuse the earlier positive cache entry")
 }
 
-func TestGatewayAccessCachePrunesExpiredBeforeApplyingLimit(t *testing.T) {
-	cache := newGatewayAccessCache(time.Minute)
-	cache.maxKeys = 2
+func TestGatewayAccessCacheEviction(t *testing.T) {
 	now := time.Unix(100, 0)
-	expiredKey := gatewayAuthorizationKey{
-		kind:       gatewayAuthorizationKindEndpoint,
-		userID:     1,
-		runtimeKey: "codespace-expired",
-		endpointID: "web",
-	}
-	currentKey := gatewayAuthorizationKey{
-		kind:       gatewayAuthorizationKindEndpoint,
-		userID:     1,
-		runtimeKey: "codespace-current",
-		endpointID: "web",
-	}
-	newKey := gatewayAuthorizationKey{
-		kind:       gatewayAuthorizationKindEndpoint,
-		userID:     1,
-		runtimeKey: "codespace-new",
-		endpointID: "web",
-	}
-	cache.allowed[expiredKey] = now.Add(-time.Second)
-	cache.allowed[currentKey] = now.Add(time.Minute)
-
-	cache.MarkAllowed(newKey, now)
-
-	if len(cache.allowed) != 2 {
-		t.Fatalf("allowed cache size = %d, want 2", len(cache.allowed))
-	}
-	if cache.IsAllowed(expiredKey, now) {
-		t.Fatalf("expired key remained allowed")
-	}
-	if !cache.IsAllowed(currentKey, now) {
-		t.Fatalf("current key was pruned")
-	}
-	if !cache.IsAllowed(newKey, now) {
-		t.Fatalf("new key was not allowed")
-	}
-}
-
-func TestGatewayAccessCacheEvictsOldestWhenFull(t *testing.T) {
-	cache := newGatewayAccessCache(time.Minute)
-	cache.maxKeys = 2
-	now := time.Unix(100, 0)
-	oldKey := gatewayAuthorizationKey{
-		kind:       gatewayAuthorizationKindEndpoint,
-		userID:     1,
-		runtimeKey: "codespace-old",
-		endpointID: "web",
-	}
-	currentKey := gatewayAuthorizationKey{
-		kind:       gatewayAuthorizationKindEndpoint,
-		userID:     1,
-		runtimeKey: "codespace-current",
-		endpointID: "web",
-	}
-	newKey := gatewayAuthorizationKey{
-		kind:       gatewayAuthorizationKindEndpoint,
-		userID:     1,
-		runtimeKey: "codespace-new",
-		endpointID: "web",
-	}
-	cache.allowed[oldKey] = now.Add(10 * time.Second)
-	cache.allowed[currentKey] = now.Add(30 * time.Second)
-
-	cache.MarkAllowed(newKey, now)
-
-	if len(cache.allowed) != 2 {
-		t.Fatalf("allowed cache size = %d, want 2", len(cache.allowed))
-	}
-	if cache.IsAllowed(oldKey, now) {
-		t.Fatalf("oldest key remained allowed")
-	}
-	if !cache.IsAllowed(currentKey, now) {
-		t.Fatalf("current key was pruned")
-	}
-	if !cache.IsAllowed(newKey, now) {
-		t.Fatalf("new key was not allowed")
+	session := gatewaySession{siteUID: "site", userID: 1, runtimeKey: "runtime"}
+	old, current, added := session.authorizationKey("old"), session.authorizationKey("current"), session.authorizationKey("added")
+	for _, ttl := range []time.Duration{-time.Second, 10 * time.Second} {
+		cache := newGatewayAccessCache(time.Minute)
+		cache.maxKeys = 2
+		cache.allowed[old] = now.Add(ttl)
+		cache.allowed[current] = now.Add(30 * time.Second)
+		cache.MarkAllowed(added, now)
+		require.Equal(t, map[gatewayAuthorizationKey]time.Time{
+			current: now.Add(30 * time.Second), added: now.Add(time.Minute),
+		}, cache.allowed)
 	}
 }

@@ -8,7 +8,6 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
 	"os"
 	"path"
@@ -37,9 +36,6 @@ const Username = "gitea-codespace"
 
 type registryCache struct {
 	id                   string
-	configRevision       int64
-	enabled              bool
-	listen               string
 	storageDir           string
 	storageConfig        configpkg.CacheStorageConfig
 	driver               storagedriver.StorageDriver
@@ -54,7 +50,6 @@ type registryCache struct {
 	handler              http.Handler
 	registries           []*handlers.App
 	storageLock          *os.File
-	owner                Owner
 	maintenance          sync.RWMutex
 	maintenanceRequested atomic.Bool
 	sessionsMu           sync.Mutex
@@ -77,9 +72,9 @@ type registryCacheUpstream struct {
 // newRegistryCache opens a registry with scoped authorization supplied by the Manager client.
 // The caller must close it to release its storage lock and upstream registries.
 func newRegistryCache(ctx context.Context, config configpkg.CacheConfig, cacheKey string, tokenKey []byte) (*registryCache, error) {
-	cache, err := newRegistryCacheConfig(config)
-	if err != nil || !cache.enabled {
-		return cache, err
+	cache, err := parseRegistryConfig(config)
+	if err != nil {
+		return nil, err
 	}
 	if strings.TrimSpace(cacheKey) == "" || len(tokenKey) < 32 {
 		return nil, fmt.Errorf("cache registry keys are invalid")
@@ -128,9 +123,9 @@ func newRegistryCache(ctx context.Context, config configpkg.CacheConfig, cacheKe
 	return cache, nil
 }
 
-func newRegistryCacheConfig(registry configpkg.CacheConfig) (*registryCache, error) {
+func parseRegistryConfig(registry configpkg.CacheConfig) (*registryCache, error) {
 	if !registry.Enabled {
-		return &registryCache{}, nil
+		return nil, fmt.Errorf("cache registry is disabled")
 	}
 	var err error
 	maxBytes := int64(0)
@@ -158,17 +153,14 @@ func newRegistryCacheConfig(registry configpkg.CacheConfig) (*registryCache, err
 		}
 	}
 	cache := &registryCache{
-		id:             registry.ID,
-		configRevision: registry.Revision,
-		enabled:        true,
-		listen:         registry.Listen,
-		storageDir:     filepath.Join(registry.Storage.Path, registry.ID),
-		storageConfig:  registry.Storage,
-		maxBytes:       maxBytes,
-		minFreeBytes:   minFreeBytes,
-		maxAge:         registry.MaxAge.ToStdlib(),
-		gcInterval:     registry.GCInterval.ToStdlib(),
-		upstreams:      upstreams,
+		id:            registry.ID,
+		storageDir:    filepath.Join(registry.Storage.Path, registry.ID),
+		storageConfig: registry.Storage,
+		maxBytes:      maxBytes,
+		minFreeBytes:  minFreeBytes,
+		maxAge:        registry.MaxAge.ToStdlib(),
+		gcInterval:    registry.GCInterval.ToStdlib(),
+		upstreams:     upstreams,
 	}
 	return cache, nil
 }
@@ -194,24 +186,6 @@ func (c *registryCache) storageParameters(mirror string) map[string]any {
 	}
 	s3 := c.storageConfig.S3
 	return map[string]any{"bucket": s3.Bucket, "region": s3.Region, "regionendpoint": s3.Endpoint, "forcepathstyle": s3.ForcePathStyle, "accesskey": s3.AccessKey, "secretkey": s3.SecretKey, "rootdirectory": path.Join(s3.Prefix, c.id, root)}
-}
-
-func (c *registryCache) openListener() (net.Listener, error) {
-	if c == nil || !c.enabled {
-		return nil, nil
-	}
-	listener, err := net.Listen("tcp", c.listen)
-	if err != nil {
-		return nil, fmt.Errorf("listen cache registry %s: %w", c.listen, err)
-	}
-	return listener, nil
-}
-
-func (c *registryCache) httpHandler() http.Handler {
-	if c == nil || !c.enabled {
-		return http.NotFoundHandler()
-	}
-	return c.handler
 }
 
 func (c *registryCache) wrapDistributionHandler(ctx context.Context) http.Handler {

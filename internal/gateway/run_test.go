@@ -4,56 +4,60 @@
 package gateway
 
 import (
+	"context"
+	"io"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"connectrpc.com/connect/v2"
+	"connectrpc.com/connect/v2/connectinprocess"
+	"gitea.dev/codespace/internal/healthcheck"
 	componentv1 "gitea.dev/codespace/internal/rpc/component/v1"
+	"gitea.dev/codespace/internal/rpc/component/v1/componentv1connect"
+	"gitea.dev/codespace/internal/transport"
 	"github.com/stretchr/testify/require"
 )
 
-func TestGatewayControlDeadlinePreservesActivePermit(t *testing.T) {
-	now := time.Unix(100, 0)
-	permitUntil := now.Add(5 * time.Second)
-
-	require.Equal(t, permitUntil, gatewayControlDeadline(true, permitUntil, now))
-	require.Equal(t, now.Add(gatewayInitialControlResponseTimeout), gatewayControlDeadline(false, permitUntil, now))
-	require.Equal(t, now.Add(gatewayInitialControlResponseTimeout), gatewayControlDeadline(true, time.Time{}, now))
+type stalledGatewayManager struct {
+	componentv1connect.UnimplementedComponentServiceHandler
+	reports chan *componentv1.GatewayControlRequest
 }
 
-func TestGatewayConfigurationSnapshotIsComplete(t *testing.T) {
-	want := validGatewayConfig()
-	want.HTTP.Listen = ":8080"
-	want.HTTP.PublicURL = "https://workspace.example.com"
-	want.HTTP.TrustedProxyCIDRs = []string{"10.0.0.0/8", "2001:db8::/32"}
-	want.SSH.Listen = ":2222"
-	want.SSH.PublicAddr = "workspace.example.com:22"
-
-	snapshot := &componentv1.GatewayConfigurationSnapshot{
-		HttpListen: want.HTTP.Listen, PublicUrl: want.HTTP.PublicURL,
-		SshListen: want.SSH.Listen, SshPublicAddress: want.SSH.PublicAddr,
-		TrustedProxyCidrs:                append([]string(nil), want.HTTP.TrustedProxyCIDRs...),
-		SessionTtlMilliseconds:           want.Sessions.TTL.ToStdlib().Milliseconds(),
-		SessionIdleTimeoutMilliseconds:   want.Sessions.IdleTimeout.ToStdlib().Milliseconds(),
-		RevalidateIntervalMilliseconds:   want.Sessions.RevalidateInterval.ToStdlib().Milliseconds(),
-		MaxSessionsPerCodespace:          int32(want.Sessions.MaxPerCodespace),
-		MaxSessionsPerUser:               int32(want.Sessions.MaxPerUser),
-		MaxInflight:                      int32(want.Limits.MaxInflightTotal),
-		MaxInflightPerSession:            int32(want.Limits.MaxInflightPerSession),
-		MaxChannelsPerSshConnection:      int32(want.SSH.MaxChannelsPerConnection),
-		SshHandshakeTimeoutMilliseconds:  want.SSH.HandshakeTimeout.ToStdlib().Milliseconds(),
-		SshAuthMaxAttemptsPerIp:          int32(want.SSH.Auth.MaxAttemptsPerIP),
-		SshAuthMaxAttemptsPerCodespace:   int32(want.SSH.Auth.MaxAttemptsPerCodespace),
-		SshAuthMaxAttemptsPerIpCodespace: int32(want.SSH.Auth.MaxAttemptsPerIPCodespace),
-		SshAuthMaxAttemptsPerPublicKey:   int32(want.SSH.Auth.MaxAttemptsPerPublicKey),
-		SshAuthFailureWindowMilliseconds: want.SSH.Auth.FailureWindow.ToStdlib().Milliseconds(),
-		PublicMaxConnectionsPerEndpoint:  int32(want.Limits.PublicMaxConnectionsPerEndpoint),
-		PublicMaxConnectionsPerIp:        int32(want.Limits.PublicMaxConnectionsPerIP),
-		ValidationMaxInflight:            int32(want.Limits.ValidationMaxInflight),
+func (s *stalledGatewayManager) GatewayControl(ctx context.Context, stream componentv1connect.ComponentServiceGatewayControlServerStream) error {
+	report, err := stream.Receive()
+	if err != nil {
+		return err
 	}
+	s.reports <- report
+	if report.Sequence > 1 {
+		return connect.NewError(connect.CodePermissionDenied, "gateway removed")
+	}
+	// Neither a configuration push nor an unrelated acknowledgment is a reply.
+	if err := stream.Send(&componentv1.GatewayControlResponse{Sequence: report.Sequence, Config: &componentv1.GatewayConfigurationSnapshot{}}); err != nil {
+		return err
+	}
+	if err := stream.Send(&componentv1.GatewayControlResponse{Sequence: report.Sequence + 1, PermitValidForMilliseconds: 30000}); err != nil {
+		return err
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
 
-	got, err := gatewayConfig(snapshot)
-	require.NoError(t, err)
-	require.Equal(t, want, got)
-	_, err = gatewayConfig(&componentv1.GatewayConfigurationSnapshot{})
-	require.ErrorContains(t, err, "invalid Gateway configuration snapshot")
+func TestGatewayReconnectsAfterMissingConfirmationUntilRevoked(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		manager := &stalledGatewayManager{reports: make(chan *componentv1.GatewayControlRequest, 2)}
+		server := connect.NewServer()
+		componentv1connect.RegisterComponentServiceHandler(server, manager)
+		client := componentv1connect.NewComponentServiceClient(connect.NewClient(connectinprocess.New(server)))
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+		start := time.Now()
+		err := Run(ctx, io.Discard, client, &transport.FileCertificates{}, &healthcheck.State{})
+		require.Equal(t, connect.CodePermissionDenied, connect.CodeOf(err))
+		require.Equal(t, gatewayControlAckTimeout+time.Second, time.Since(start))
+		first, next := <-manager.reports, <-manager.reports
+		require.Equal(t, first.SessionId, next.SessionId)
+		require.Equal(t, first.Sequence+1, next.Sequence)
+	})
 }

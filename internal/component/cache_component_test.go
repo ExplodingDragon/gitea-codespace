@@ -5,8 +5,6 @@ package component
 
 import (
 	"context"
-	"io"
-	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -17,172 +15,74 @@ import (
 )
 
 type cacheTestStream struct {
+	ctx       context.Context
 	requests  chan *componentv1.CacheControlRequest
 	responses chan *componentv1.CacheControlResponse
-	closed    bool
-	done      chan struct{}
-	closeOnce sync.Once
 }
 
 func (s *cacheTestStream) Send(request *componentv1.CacheControlRequest) error {
 	select {
 	case s.requests <- request:
 		return nil
-	case <-s.done:
-		return context.Canceled
+	case <-s.ctx.Done():
+		return s.ctx.Err()
 	}
 }
 
 func (s *cacheTestStream) Receive() (*componentv1.CacheControlResponse, error) {
 	select {
-	case response, ok := <-s.responses:
-		if !ok {
-			return nil, io.EOF
-		}
+	case response := <-s.responses:
 		return response, nil
-	case <-s.done:
-		return nil, context.Canceled
+	case <-s.ctx.Done():
+		return nil, s.ctx.Err()
 	}
 }
 
-func (s *cacheTestStream) Close() error {
-	s.closeOnce.Do(func() {
-		s.closed = true
-		if s.done != nil {
-			close(s.done)
-		}
-	})
-	return nil
-}
-
-func TestCacheMaintenanceAcknowledgmentAndCancellation(t *testing.T) {
+func TestCacheMaintenanceAndHeartbeatShareControl(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		stream := &cacheTestStream{
-			requests: make(chan *componentv1.CacheControlRequest, 1), responses: make(chan *componentv1.CacheControlResponse, 1),
-		}
-		client := &CacheComponentClient{
-			stream: stream, cacheID: "cache", sessionID: "session", permitUntil: time.Now().Add(time.Minute),
-			ready: make(chan struct{}), waiters: make(map[uint64]chan *componentv1.CacheControlResponse),
-		}
-		go client.receive(t.Context(), stream, "")
+		ctx, cancel := context.WithCancelCause(t.Context())
+		defer cancel(nil)
+		stream := &cacheTestStream{ctx: ctx, requests: make(chan *componentv1.CacheControlRequest), responses: make(chan *componentv1.CacheControlResponse)}
 		owner := cachepkg.Owner{CacheID: "cache", ID: "session"}
-		ctx, cancel := context.WithCancel(t.Context())
-		done := make(chan error, 1)
+		conn := &cacheConnection{ctx: ctx, cancel: cancel, owner: owner, stream: stream, waiters: make(map[uint64]chan *componentv1.CacheControlResponse)}
+		client := &CacheComponentClient{active: conn}
+		go func() { cancel(conn.receive()) }()
+		maintenance := make(chan error, 1)
 		go func() {
 			_, err := client.BeginCacheGC(ctx, owner, true)
-			done <- err
+			maintenance <- err
 		}()
-		request := <-stream.requests
-		require.Nil(t, request.Status)
-		require.True(t, request.GetBeginGc().GetStartIfIdle())
-		cancel()
-		require.ErrorIs(t, <-done, context.Canceled)
-		synctest.Wait()
-		require.Empty(t, client.waiters)
-
-		// A late acknowledgment cannot complete the next maintenance request.
-		stream.responses <- &componentv1.CacheControlResponse{Sequence: request.Sequence, PermitValidForMilliseconds: 15000}
-		grant := cachepkg.GCGrant{CacheID: "cache", ID: "grant"}
-		go func() { done <- client.CompleteCacheGC(t.Context(), grant) }()
-		request = <-stream.requests
-		synctest.Wait()
-		require.Empty(t, done)
-		require.Equal(t, grant.ID, request.GetCompleteGc().GrantId)
-		require.Nil(t, request.Status)
-		stream.responses <- &componentv1.CacheControlResponse{Sequence: request.Sequence, PermitValidForMilliseconds: 15000}
-		require.NoError(t, <-done)
-
-		var issued cachepkg.GCGrant
-		go func() {
-			var err error
-			issued, err = client.BeginCacheGC(t.Context(), owner, false)
-			done <- err
-		}()
-		request = <-stream.requests
-		require.False(t, request.GetBeginGc().GetStartIfIdle())
-		stream.responses <- &componentv1.CacheControlResponse{
-			Sequence: request.Sequence, PermitValidForMilliseconds: 15000,
-			GcGrant: &componentv1.CacheGCGrant{CacheId: "cache", Id: "next-grant", ReadyAtUnixMilliseconds: time.Now().UnixMilli(), ExpiresAtUnixMilliseconds: time.Now().Add(time.Minute).UnixMilli()},
+		gc := <-stream.requests
+		require.True(t, gc.GetBeginGc().GetStartIfIdle())
+		type heartbeatResult struct {
+			deadline time.Time
+			err      error
 		}
-		require.NoError(t, <-done)
-		require.Equal(t, "next-grant", issued.ID)
-
-		go func() { done <- client.CompleteCacheGC(t.Context(), issued) }()
-		<-stream.requests
-		require.ErrorIs(t, <-done, context.DeadlineExceeded)
-		require.Empty(t, client.waiters)
-
-		go func() { done <- client.CompleteCacheGC(t.Context(), issued) }()
-		<-stream.requests
-		close(stream.responses)
-		require.Error(t, <-done)
-		synctest.Wait()
-		require.Empty(t, client.waiters)
-		require.True(t, stream.closed)
-	})
-}
-
-func TestCachePermitUsesAcknowledgedRequestSendTime(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		stream := &cacheTestStream{requests: make(chan *componentv1.CacheControlRequest, 1), responses: make(chan *componentv1.CacheControlResponse, 1)}
-		client := &CacheComponentClient{
-			stream: stream, cacheID: "cache", sessionID: "session", permitUntil: time.Now().Add(10 * time.Second),
-			ready: make(chan struct{}), waiters: make(map[uint64]chan *componentv1.CacheControlResponse),
+		result := make(chan heartbeatResult, 1)
+		heartbeat := func() {
+			deadline, err := client.HeartbeatCache(t.Context(), owner, cachepkg.Status{CacheBytes: 10})
+			result <- heartbeatResult{deadline, err}
 		}
-		go client.receive(t.Context(), stream, "")
-		done := make(chan error, 1)
 		sent := time.Now()
-		go func() {
-			_, err := client.HeartbeatCache(t.Context(), cachepkg.Owner{}, cachepkg.Status{CacheBytes: 10, MirrorBytes: 20, CleanupResult: "ok"})
-			done <- err
-		}()
-		request := <-stream.requests
-		require.Equal(t, &componentv1.CacheStatus{CacheBytes: 10, MirrorBytes: 20, CleanupResult: "ok"}, request.Status)
+		go heartbeat()
+		report := <-stream.requests
+		require.Equal(t, gc.Sequence+1, report.Sequence)
+		require.EqualValues(t, 10, report.Status.CacheBytes)
 		time.Sleep(4 * time.Second)
-		stream.responses <- &componentv1.CacheControlResponse{Sequence: request.Sequence, PermitValidForMilliseconds: 15000}
-		require.NoError(t, <-done)
-		require.Equal(t, sent.Add(14*time.Second), client.permitUntil)
-		time.Sleep(time.Second)
-		stream.responses <- &componentv1.CacheControlResponse{Sequence: request.Sequence, PermitValidForMilliseconds: 15000}
+		stream.responses <- &componentv1.CacheControlResponse{Sequence: report.Sequence, PermitValidForMilliseconds: 30000}
+		ack := <-result
+		require.NoError(t, ack.err)
+		require.Equal(t, sent.Add(29*time.Second), ack.deadline)
+		stream.responses <- &componentv1.CacheControlResponse{Sequence: report.Sequence, PermitValidForMilliseconds: 30000}
 		synctest.Wait()
-		require.Equal(t, sent.Add(14*time.Second), client.permitUntil)
-		go func() {
-			_, err := client.HeartbeatCache(t.Context(), cachepkg.Owner{}, cachepkg.Status{})
-			done <- err
-		}()
-		request = <-stream.requests
-		require.Equal(t, &componentv1.CacheStatus{}, request.Status)
-		require.ErrorIs(t, <-done, context.DeadlineExceeded)
-		stream.responses <- &componentv1.CacheControlResponse{Sequence: request.Sequence, PermitValidForMilliseconds: 15000}
-		close(stream.responses)
+		require.Empty(t, maintenance)
+		stream.responses <- &componentv1.CacheControlResponse{Sequence: gc.Sequence, PermitValidForMilliseconds: 30000}
+		require.NoError(t, <-maintenance)
+		// A blocked write must cancel the stream as well as the request.
+		go heartbeat()
+		require.ErrorIs(t, (<-result).err, context.DeadlineExceeded)
 		synctest.Wait()
-		require.Error(t, client.streamErr)
-		require.Equal(t, sent.Add(14*time.Second), client.permitUntil)
+		require.ErrorIs(t, context.Cause(ctx), context.DeadlineExceeded)
+		require.Empty(t, conn.waiters)
 	})
-}
-
-func TestCachePermitClosesExpiredOrBlockedStream(t *testing.T) {
-	for _, mode := range []string{"expired", "blocked"} {
-		t.Run(mode, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				stream := &cacheTestStream{requests: make(chan *componentv1.CacheControlRequest), done: make(chan struct{})}
-				client := &CacheComponentClient{
-					stream: stream, cacheID: "cache", sessionID: "session", permitUntil: time.Now().Add(3 * time.Second),
-					ready: make(chan struct{}), waiters: make(map[uint64]chan *componentv1.CacheControlResponse),
-				}
-				var err error
-				if mode == "expired" {
-					close(client.ready)
-					client.permitUntil = time.Now().Add(-time.Second)
-					_, err = client.GetCache(t.Context(), "cache")
-				} else {
-					_, err = client.HeartbeatCache(t.Context(), cachepkg.Owner{}, cachepkg.Status{})
-				}
-				require.Error(t, err)
-				require.True(t, stream.closed)
-				require.Empty(t, client.sent)
-				require.Empty(t, client.waiters)
-			})
-		})
-	}
 }

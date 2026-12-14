@@ -159,7 +159,6 @@ func (r *ComponentReconciler) Reconcile(ctx context.Context, request ctrl.Reques
 		if deployment.Status.ReadyReplicas < desired {
 			condition.Reason = "DeploymentDegraded"
 		}
-		condition.Message = fmt.Sprintf("Component workload has %d of %d replicas ready", deployment.Status.ReadyReplicas, desired)
 	}
 	observedGeneration := component.Generation
 	err = updateComponentStatus(ctx, r.Client, &component, func(current *api.CodespaceComponent) error {

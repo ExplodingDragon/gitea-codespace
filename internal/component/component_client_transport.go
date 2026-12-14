@@ -4,12 +4,15 @@
 package component
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"connectrpc.com/connect/v2"
@@ -19,14 +22,96 @@ import (
 	"gitea.dev/codespace/internal/transport"
 )
 
-const componentRequestTimeout = 5 * time.Second
-
 // ManagerConnection owns one component's authenticated connection to Manager.
 // Gateway also reuses Certificates for its Agent mTLS client connections.
 type ManagerConnection struct {
 	Service      componentv1connect.ComponentServiceClient
 	Certificates *transport.FileCertificates
 	httpClient   *http.Client
+}
+
+// A control stream pins an HTTP/2 connection to a Manager and a pair of
+// certificates. Reconnect with a fresh pool; Agent traffic has its own pool.
+type managerTransport struct {
+	certificates *transport.FileCertificates
+	mu           sync.Mutex
+	current      *http.Transport
+}
+
+func (t *managerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	control := req.URL.Path == componentv1connect.ComponentServiceGatewayControlProcedure || req.URL.Path == componentv1connect.ComponentServiceCacheControlProcedure
+	t.mu.Lock()
+	current := t.current
+	if control {
+		t.current = current.Clone()
+		current.CloseIdleConnections()
+		current = t.current
+	}
+	t.mu.Unlock()
+	if !control {
+		resp, err := current.RoundTrip(req)
+		if resp != nil && (resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusMisdirectedRequest) {
+			t.mu.Lock()
+			if current == t.current {
+				t.current = current.Clone()
+			}
+			t.mu.Unlock()
+			current.CloseIdleConnections()
+		}
+		return resp, err
+	}
+	cert, roots, err := t.certificates.Load()
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithCancel(req.Context())
+	resp, err := current.RoundTrip(req.WithContext(ctx))
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	resp.Body = &managerControlBody{ReadCloser: resp.Body, stop: cancel}
+	expires := cert.Leaf.NotAfter
+	if resp.TLS != nil && len(resp.TLS.PeerCertificates) != 0 && resp.TLS.PeerCertificates[0].NotAfter.Before(expires) {
+		expires = resp.TLS.PeerCertificates[0].NotAfter
+	}
+	go func() {
+		ticker := time.NewTicker(time.Minute)
+		defer ticker.Stop()
+		deadline := time.NewTimer(time.Until(expires))
+		defer deadline.Stop()
+		defer cancel()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-deadline.C:
+				return
+			case <-ticker.C:
+				next, pool, err := t.certificates.Load()
+				if err != nil || !cert.Leaf.Equal(next.Leaf) || !roots.Equal(pool) {
+					return
+				}
+			}
+		}
+	}()
+	return resp, nil
+}
+
+func (t *managerTransport) CloseIdleConnections() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.current.CloseIdleConnections()
+}
+
+type managerControlBody struct {
+	io.ReadCloser
+	stop context.CancelFunc
+}
+
+func (b *managerControlBody) Close() error {
+	b.stop()
+	return b.ReadCloser.Close()
 }
 
 // NewManagerConnection validates the component environment and constructs the
@@ -66,7 +151,7 @@ func NewManagerConnection() (*ManagerConnection, error) {
 	httpTransport.ForceAttemptHTTP2 = true
 	httpTransport.TLSClientConfig = tlsConfig
 	httpClient := &http.Client{
-		Transport: httpTransport,
+		Transport: &managerTransport{certificates: certificates, current: httpTransport},
 		// Component credentials are bound to the configured Manager endpoint.
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}

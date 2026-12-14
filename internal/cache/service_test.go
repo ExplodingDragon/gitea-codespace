@@ -5,7 +5,6 @@ package cache
 
 import (
 	"context"
-	"crypto/tls"
 	"errors"
 	"io"
 	"net/http"
@@ -16,6 +15,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"connectrpc.com/connect/v2"
 	configpkg "gitea.dev/codespace/internal/config"
 	"gitea.dev/codespace/internal/healthcheck"
 	"github.com/distribution/distribution/v3/registry/storage/driver/filesystem"
@@ -41,96 +41,101 @@ func TestCacheAuthenticationExpiry(t *testing.T) {
 	})
 }
 
-func TestCacheServiceStopsMaintenanceWhenManagerLeaseIsLost(t *testing.T) {
-	control := &fakeCacheControl{
-		config:       ControlConfig{Config: configpkg.CacheConfig{ID: "test", Enabled: true, Listen: "127.0.0.1:0", Storage: configpkg.CacheStorageConfig{Driver: "filesystem", Path: t.TempDir()}}, RegistryKey: "test-key", TokenKey: []byte(strings.Repeat("t", 32))},
-		heartbeatErr: errors.New("cache service ownership lost"),
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	done := make(chan error, 1)
-	tlsConfig := testCacheTLSConfig(t)
-	go func() {
-		done <- runCacheInstance(ctx, io.Discard, control, control.config, tlsConfig, &healthcheck.State{})
-	}()
-	select {
-	case err := <-done:
-		if err == nil || err.Error() != "cache service ownership lost" {
-			t.Fatalf("runCacheInstance error = %v", err)
+func TestCacheServiceLosesWriterPermit(t *testing.T) {
+	for _, stalled := range []bool{false, true} {
+		name := "revoked"
+		if stalled {
+			name = "heartbeat blocked until expiry"
 		}
-	case <-ctx.Done():
-		t.Fatal("cache instance did not stop after manager lease loss")
+		t.Run(name, func(t *testing.T) {
+			control := &fakeCacheControl{
+				heartbeatErr:   connect.NewError(connect.CodeFailedPrecondition, "cache service ownership lost"),
+				stallHeartbeat: stalled, heartbeatSignal: make(chan struct{}, 1),
+			}
+			if stalled {
+				control.permitDuration = 500 * time.Millisecond
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			done := startTestRegistry(t, ctx, control, &healthcheck.State{})
+			select {
+			case err := <-done:
+				require.NotEmpty(t, control.heartbeatSignal)
+				if stalled {
+					require.ErrorContains(t, err, "cache writer permit expired")
+				} else {
+					require.ErrorIs(t, err, control.heartbeatErr)
+				}
+				require.Empty(t, control.owner.ID)
+			case <-ctx.Done():
+				t.Fatal("registry did not stop after losing its writer permit")
+			}
+		})
 	}
 }
 
-func TestCacheServiceExpiresWhileHeartbeatIsBlocked(t *testing.T) {
-	control := &fakeCacheControl{
-		config:         ControlConfig{Config: configpkg.CacheConfig{ID: "test", Enabled: true, Listen: "127.0.0.1:0", Storage: configpkg.CacheStorageConfig{Driver: "filesystem", Path: t.TempDir()}}, RegistryKey: "test-key", TokenKey: []byte(strings.Repeat("t", 32))},
-		permitDuration: 50 * time.Millisecond, stallHeartbeat: true,
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	released := make(chan struct{})
-	tlsConfig := testCacheTLSConfig(t)
-	go func() {
-		_ = runCacheInstance(ctx, io.Discard, control, control.config, tlsConfig, &healthcheck.State{})
-		close(released)
-	}()
-	select {
-	case <-released:
-		control.mu.Lock()
-		defer control.mu.Unlock()
-		if control.owner.ID != "" {
-			t.Fatal("expired cache owner was not released")
-		}
-	case <-ctx.Done():
-		t.Fatal("blocked heartbeat prevented the cache permit from expiring")
-	}
-}
-
-func testCacheTLSConfig(t *testing.T) *tls.Config {
+func startTestRegistry(t *testing.T, ctx context.Context, control *fakeCacheControl, health *healthcheck.State) <-chan error {
 	t.Helper()
 	server := httptest.NewTLSServer(http.NotFoundHandler())
 	t.Cleanup(server.Close)
-	return server.TLS.Clone()
+	control.claim = Claim{
+		Config: configpkg.CacheConfig{
+			ID: "test", Enabled: true, Listen: "127.0.0.1:0",
+			Storage: configpkg.CacheStorageConfig{Driver: "filesystem", Path: t.TempDir()},
+		},
+		RegistryKey: "test-key", TokenKey: []byte(strings.Repeat("t", 32)),
+	}
+	owner := Owner{CacheID: "test", ID: "writer"}
+	claim, err := control.ClaimCache(ctx, owner)
+	require.NoError(t, err)
+	done := make(chan error, 1)
+	go func() { done <- runCacheInstance(ctx, io.Discard, control, owner, claim, server.TLS.Clone(), health) }()
+	return done
 }
 
 // fakeCacheControl models the Manager contract. Manager integration tests cover
 // lease and revision conditions against Kubernetes resources.
 type fakeCacheControl struct {
-	mu             sync.Mutex
-	config         ControlConfig
-	owner          Owner
-	heartbeatErr   error
-	permitDuration time.Duration
-	stallHeartbeat bool
-	gcGrant        GCGrant
-	beginSignal    chan struct{}
-	completeSignal chan struct{}
-	completeCount  int
+	mu              sync.Mutex
+	claim           Claim
+	owner           Owner
+	heartbeatErr    error
+	permitDuration  time.Duration
+	stallHeartbeat  bool
+	heartbeatSignal chan struct{}
+	gcGrant         GCGrant
+	beginSignal     chan struct{}
+	completeSignal  chan struct{}
+	completeCount   int
+	reconnected     chan struct{}
 }
 
-func (f *fakeCacheControl) GetCache(context.Context, string) (ControlConfig, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.config, nil
-}
-
-func (f *fakeCacheControl) ClaimCache(_ context.Context, id string) (Owner, error) {
+func (f *fakeCacheControl) ClaimCache(_ context.Context, owner Owner) (Claim, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.owner.ID != "" {
-		return Owner{}, errCacheServiceBusy
+		if owner != f.owner {
+			return Claim{}, errors.New("writer replaced")
+		}
+		f.heartbeatErr = nil
+		close(f.reconnected)
 	}
 	duration := f.permitDuration
 	if duration == 0 {
 		duration = 15 * time.Second
 	}
-	f.owner = Owner{CacheID: id, ID: "owner", ExpiresAt: time.Now().Add(duration)}
-	return f.owner, nil
+	f.owner = owner
+	f.claim.ExpiresAt = time.Now().Add(duration)
+	return f.claim, nil
 }
 
 func (f *fakeCacheControl) HeartbeatCache(ctx context.Context, owner Owner, _ Status) (time.Time, error) {
+	if f.heartbeatSignal != nil {
+		select {
+		case f.heartbeatSignal <- struct{}{}:
+		default:
+		}
+	}
 	if f.stallHeartbeat {
 		<-ctx.Done()
 		return time.Time{}, ctx.Err()
@@ -146,13 +151,32 @@ func (f *fakeCacheControl) HeartbeatCache(ctx context.Context, owner Owner, _ St
 	return time.Now().Add(15 * time.Second), nil
 }
 
-func (f *fakeCacheControl) ReleaseCache(_ context.Context, owner Owner) error {
+func TestCacheServiceKeepsRegistryDuringTransientControlFailure(t *testing.T) {
+	control := &fakeCacheControl{
+		heartbeatErr: errors.New("temporary Manager outage"), reconnected: make(chan struct{}),
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	health := &healthcheck.State{}
+	done := startTestRegistry(t, ctx, control, health)
+	select {
+	case <-control.reconnected:
+	case <-time.After(3 * time.Second):
+		t.Fatal("cache heartbeat did not recover")
+	}
+	recorder := httptest.NewRecorder()
+	health.Handler().ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	require.Equal(t, http.StatusOK, recorder.Code)
+	cancel()
+	require.NoError(t, <-done)
+}
+
+func (f *fakeCacheControl) ReleaseCache(owner Owner) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if owner.ID == f.owner.ID {
 		f.owner = Owner{}
 	}
-	return nil
 }
 
 func (f *fakeCacheControl) BeginCacheGC(context.Context, Owner, bool) (GCGrant, error) {
@@ -165,7 +189,7 @@ func (f *fakeCacheControl) BeginCacheGC(context.Context, Owner, bool) (GCGrant, 
 	return f.gcGrant, nil
 }
 
-func (f *fakeCacheControl) CompleteCacheGC(context.Context, GCGrant) error {
+func (f *fakeCacheControl) CompleteCacheGC(context.Context, Owner, GCGrant) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.completeCount++
@@ -189,16 +213,15 @@ func TestCacheMaintenanceGrant(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				readyAt := time.Now().Add(time.Minute)
 				control := &fakeCacheControl{
-					config:      ControlConfig{Config: configpkg.CacheConfig{ID: "test", Revision: 1, Enabled: true}},
 					gcGrant:     GCGrant{CacheID: "test", ID: "grant", ReadyAt: readyAt, ExpiresAt: readyAt.Add(time.Minute)},
 					beginSignal: make(chan struct{}), completeSignal: make(chan struct{}),
 				}
 				beginSignal, completeSignal := control.beginSignal, control.completeSignal
-				cache := &registryCache{id: "test", configRevision: 1, gcInterval: time.Hour, driver: driver}
+				cache := &registryCache{id: "test", gcInterval: time.Hour, driver: driver}
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 				done := make(chan struct{})
-				go func() { cache.maintain(ctx, control); close(done) }()
+				go func() { cache.maintain(ctx, control, Owner{CacheID: "test", ID: "writer"}); close(done) }()
 				<-beginSignal
 				synctest.Wait()
 				control.mu.Lock()

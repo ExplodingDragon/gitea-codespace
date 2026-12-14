@@ -45,8 +45,8 @@ func SignCredential(secret []byte, cacheID, namespace string, policy configpkg.C
 	return base64.RawURLEncoding.EncodeToString(payload) + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil)), nil
 }
 
-// VerifyCredential verifies one locally supplied cache credential and returns
-// its repository namespace and allowed registry operations.
+// VerifyCredential checks the token locally and returns the build namespace
+// and permissions for build caches and public mirrors.
 func VerifyCredential(secret []byte, cacheID, token string, now time.Time) (Session, error) {
 	payloadText, signatureText, ok := strings.Cut(token, ".")
 	if !ok || len(secret) < 32 {

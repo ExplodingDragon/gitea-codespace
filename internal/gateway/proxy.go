@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 
+	"connectrpc.com/connect/v2"
 	"gitea.dev/codespace/internal/runtimeendpoint"
 	"gitea.dev/codespace/internal/runtimeidentity"
 )
@@ -94,10 +95,15 @@ func proxyGatewayEndpoint(
 				err = errors.Join(err, cause)
 			}
 		}
+		stage := gatewayUpstreamStage(err, "proxy_stream")
+		statusCode := http.StatusBadGateway
+		if code := connect.CodeOf(err); stage == "ticket_issue" && (code == connect.CodeUnavailable || code == connect.CodeDeadlineExceeded || errors.Is(err, context.DeadlineExceeded)) {
+			statusCode = http.StatusServiceUnavailable
+		}
 		attrs := append([]slog.Attr{}, logAttrs...)
 		attrs = append(attrs,
-			slog.String("stage", gatewayUpstreamStage(err, "proxy_stream")),
-			slog.Int("status_code", http.StatusBadGateway),
+			slog.String("stage", stage),
+			slog.Int("status_code", statusCode),
 			slog.Any("error", err),
 		)
 		if target, ok := gatewayUpstreamTarget(err); ok {
@@ -106,11 +112,16 @@ func proxyGatewayEndpoint(
 		gatewayLog(request.Context(), slog.LevelError, "gateway_proxy_failed", attrs...)
 		title := "Endpoint is unavailable"
 		message := "Codespace Gateway could not connect to the runtime endpoint. The service may still be starting."
-		if route.EndpointID == runtimeendpoint.WorkspaceEndpointID {
+		category := "gateway upstream unavailable"
+		if statusCode == http.StatusServiceUnavailable {
+			title = "Authorization is temporarily unavailable"
+			message = "Codespace Gateway cannot obtain runtime access authorization right now. Try again shortly."
+			category = "gateway authorization unavailable"
+		} else if route.EndpointID == runtimeendpoint.WorkspaceEndpointID {
 			title = "Workspace is unavailable"
 			message = "Codespace Gateway could not connect to the Web IDE. The Provider may still be starting or may have exited."
 		}
-		writeGatewayError(writer, request, http.StatusBadGateway, title, message, "gateway upstream unavailable")
+		writeGatewayError(writer, request, statusCode, title, message, category)
 	}
 	proxy.ServeHTTP(writer, request)
 }

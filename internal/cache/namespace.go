@@ -10,9 +10,8 @@ import (
 	"fmt"
 )
 
-// Namespace returns a stable, unguessable registry path scoped to one Gitea
-// site and user. The signed cache credential independently binds
-// and authorizes this namespace on every registry request.
+// Namespace identifies a user's build cache across repositories on one site.
+// The signed credential authorizes access independently of the path.
 func Namespace(secret []byte, siteUID string, userID int64) string {
 	scope := sha256.Sum256(fmt.Appendf(nil, "%s/%d", siteUID, userID))
 	prefix := "v1-" + hex.EncodeToString(scope[:])

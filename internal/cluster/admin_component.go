@@ -112,11 +112,6 @@ func (s *AdminServer) componentStatus(ctx context.Context, component *api.Codesp
 	if err == nil && metav1.IsControlledBy(&deployment, component) {
 		status.DesiredReplicas = ptr.Deref(deployment.Spec.Replicas, int32(1))
 		status.ReadyReplicas = deployment.Status.ReadyReplicas
-		if component.Spec.Role == "gateway" {
-			status.Available = status.ReadyReplicas > 0
-		} else {
-			status.Available = status.ReadyReplicas == 1
-		}
 	}
 	var service corev1.Service
 	if err := s.Client.Get(ctx, types.NamespacedName{Namespace: s.Namespace, Name: component.Name}, &service); err != nil && !apierrors.IsNotFound(err) {
@@ -125,6 +120,7 @@ func (s *AdminServer) componentStatus(ctx context.Context, component *api.Codesp
 		status.ServiceNamespace, status.ServiceName = service.Namespace, service.Name
 	}
 	if component.Spec.Role != "cache" {
+		status.Available = status.ReadyReplicas > 0
 		status.HTTPExposureConfigured = meta.IsStatusConditionTrue(component.Status.Conditions, "HTTPExposureConfigured")
 		status.SSHExposureConfigured = meta.IsStatusConditionTrue(component.Status.Conditions, "SSHExposureConfigured")
 		var loadBalancer corev1.Service
@@ -151,8 +147,6 @@ func (s *AdminServer) componentStatus(ctx context.Context, component *api.Codesp
 	} else if !apierrors.IsNotFound(err) {
 		return status, err
 	}
-	deploymentAvailable := status.Available
-	status.Available = false
 	var lease coordinationv1.Lease
 	err = s.Client.Get(ctx, types.NamespacedName{Namespace: s.Namespace, Name: cacheOwnerLeaseName(component.Name)}, &lease)
 	if apierrors.IsNotFound(err) {
@@ -161,15 +155,11 @@ func (s *AdminServer) componentStatus(ctx context.Context, component *api.Codesp
 	if err != nil {
 		return status, err
 	}
-	if lease.Labels[ComponentUIDLabel] != string(component.UID) || lease.Spec.RenewTime == nil {
-		return status, nil
-	}
-	expires := lease.Spec.RenewTime.Add(time.Duration(ptr.Deref(lease.Spec.LeaseDurationSeconds, 0)) * time.Second)
-	if time.Now().After(expires) {
+	if !cacheOwnerLeaseValid(&lease, component, max(component.Generation, 1), time.Now()) {
 		return status, nil
 	}
 	status.LastHeartbeat = lease.Spec.RenewTime
-	status.Available = deploymentAvailable
+	status.Available = status.ReadyReplicas == 1 && cacheWorkloadReady(component)
 	status.CacheBytes, _ = strconv.ParseInt(lease.Annotations[cacheBytesAnnotation], 10, 64)
 	status.MirrorBytes, _ = strconv.ParseInt(lease.Annotations[cacheMirrorBytesAnnotation], 10, 64)
 	status.CleanupResult = lease.Annotations[cacheCleanupResultAnnotation]

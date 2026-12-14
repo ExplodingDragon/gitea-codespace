@@ -86,7 +86,7 @@ func handleGatewayOpen(
 		writeGatewayError(writer, request, http.StatusForbidden, "Open link is invalid", "The open link is missing a valid one-time code. Open the codespace again from Gitea.", "invalid open code request")
 		return
 	}
-	reservation, limitStatus := access.ReserveRequest()
+	reservation, limitStatus := access.reserveRequest("")
 	if limitStatus != 0 {
 		clearGatewayReturnToIfPresent(writer, request, originPolicy)
 		writeGatewayError(writer, request, http.StatusServiceUnavailable, "Gateway is busy", "Codespace Gateway has no request capacity available right now. Try again shortly.", "gateway capacity unavailable")
@@ -242,7 +242,7 @@ func handleGatewayWorkspace(
 		writeGatewayError(writer, request, http.StatusUnauthorized, "Session is no longer valid", "This gateway session belongs to a different codespace runtime. Open the codespace again from Gitea.", "gateway session site mismatch")
 		return
 	}
-	reservation, limitStatus := access.reserveSessionRequest(session.id)
+	reservation, limitStatus := access.reserveRequest(session.id)
 	if limitStatus != 0 {
 		if limitStatus == http.StatusTooManyRequests {
 			writeGatewayError(writer, request, http.StatusTooManyRequests, "Too many requests", "This gateway session has too many concurrent requests. Close unused tabs and try again.", "gateway session request limit reached")
@@ -253,18 +253,12 @@ func handleGatewayWorkspace(
 	}
 	defer reservation.Release()
 
-	decision, validationFull, err := access.validateEndpointSession(
-		request.Context(),
-		session.siteUID,
-		session.userID,
-		session.runtimeKey,
-		session.endpointID,
-		time.Now(),
-		func(ctx context.Context) (gatewayAccessDecision, error) {
-			return controlPlane.RevalidateEndpointSession(ctx, session.siteUID, session.userID, session.runtimeKey, session.endpointID)
-		},
-	)
-	if validationFull {
+	key := session.authorizationKey(session.endpointID)
+	validate := func(ctx context.Context) (gatewayAccessDecision, error) {
+		return controlPlane.RevalidateEndpointSession(ctx, key.siteUID, key.userID, key.runtimeKey, key.endpointID)
+	}
+	decision, err := access.validateAccess(request.Context(), key, time.Now(), validate)
+	if errors.Is(err, errGatewayAccessLimitReached) {
 		writeGatewayError(writer, request, http.StatusServiceUnavailable, "Authorization is busy", "Codespace Gateway has no authorization capacity available right now. Try again shortly.", "gateway authorization capacity unavailable")
 		return
 	}
@@ -291,20 +285,7 @@ func handleGatewayWorkspace(
 	request = request.WithContext(requestContext)
 
 	revalidate := func(ctx context.Context) (gatewayAccessDecision, error) {
-		decision, validationFull, err := access.RevalidateEndpointSession(
-			ctx,
-			session.siteUID,
-			session.userID,
-			session.runtimeKey,
-			session.endpointID,
-			func(ctx context.Context) (gatewayAccessDecision, error) {
-				return controlPlane.RevalidateEndpointSession(ctx, session.siteUID, session.userID, session.runtimeKey, session.endpointID)
-			},
-		)
-		if validationFull {
-			return gatewayAccessDecision{}, errGatewayAccessLimitReached
-		}
-		return decision, err
+		return access.validateAccessUncached(ctx, key, validate)
 	}
 	proxyContext := gatewayProxyRequestContext{
 		runtimeKey:     session.runtimeKey,
@@ -387,17 +368,12 @@ func handleGatewayPublicEndpoint(
 	}
 	defer reservation.Release()
 
-	decision, validationFull, err := access.ValidatePublicEndpoint(
-		request.Context(),
-		siteUID,
-		runtimeKey,
-		endpointID,
-		time.Now(),
-		func(ctx context.Context) (gatewayAccessDecision, error) {
-			return controlPlane.ValidatePublicEndpoint(ctx, siteUID, runtimeKey, endpointID)
-		},
-	)
-	if validationFull {
+	key := gatewayAuthorizationKey{kind: gatewayAuthorizationKindPublic, siteUID: siteUID, runtimeKey: runtimeKey, endpointID: endpointID}
+	validate := func(ctx context.Context) (gatewayAccessDecision, error) {
+		return controlPlane.ValidatePublicEndpoint(ctx, siteUID, runtimeKey, endpointID)
+	}
+	decision, err := access.validateAccess(request.Context(), key, time.Now(), validate)
+	if errors.Is(err, errGatewayAccessLimitReached) {
 		writeGatewayError(writer, request, http.StatusServiceUnavailable, "Authorization is busy", "Codespace Gateway has no authorization capacity available right now. Try again shortly.", "gateway authorization capacity unavailable")
 		return
 	}
@@ -436,19 +412,7 @@ func handleGatewayPublicEndpoint(
 		access.Config.StreamRevalidateInterval,
 		gatewayProxyLogAttrs(request, route, proxyContext),
 		func(ctx context.Context) (gatewayAccessDecision, error) {
-			decision, validationFull, err := access.revalidatePublicEndpoint(
-				ctx,
-				siteUID,
-				runtimeKey,
-				endpointID,
-				func(ctx context.Context) (gatewayAccessDecision, error) {
-					return controlPlane.ValidatePublicEndpoint(ctx, siteUID, runtimeKey, endpointID)
-				},
-			)
-			if validationFull {
-				return gatewayAccessDecision{}, errGatewayAccessLimitReached
-			}
-			return decision, err
+			return access.validateAccessUncached(ctx, key, validate)
 		},
 	)
 	defer cancelProxyRevalidation()

@@ -23,6 +23,7 @@
     "ready": "已就绪",
     "notReady": "未就绪",
     "pendingStatus": "等待状态更新",
+    "unknownStatus": "状态未知",
     "discard": "放弃未保存的更改？",
     "technicalDetails": "技术详情",
     "unavailableOption": "{name}（当前不可用）"
@@ -45,6 +46,7 @@
     "CredentialUnavailable": "站点凭据当前不可用。",
     "Disabled": "站点已停用。",
     "IdentityUnavailable": "身份验证当前不可用。",
+    "IdentityCheckUnavailable": "站点身份检查暂时不可用。",
     "IdentityConflict": "站点身份与其他站点冲突。",
     "CleanupRequired": "需要清理站点资源。",
     "NamespaceConflict": "站点命名空间身份不匹配。",

@@ -25,8 +25,10 @@ import (
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/retry"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -34,11 +36,12 @@ import (
 
 const (
 	cacheCredentialTTL           = time.Hour
-	cacheOwnerTTL                = 15 * time.Second
+	cacheOwnerTTL                = 30 * time.Second
 	cacheGCTTL                   = 10 * time.Minute
 	cacheBytesAnnotation         = "codespace.gitea.dev/cache-bytes"
 	cacheMirrorBytesAnnotation   = "codespace.gitea.dev/mirror-bytes"
 	cacheCleanupResultAnnotation = "codespace.gitea.dev/cleanup-result"
+	cacheOwnerSequenceAnnotation = "codespace.gitea.dev/cache-owner-sequence"
 )
 
 func cacheOwnerLeaseName(componentName string) string {
@@ -89,7 +92,7 @@ func (s *ComponentServer) runtimeCache(ctx context.Context, cs *api.Codespace, o
 		}
 		// Register the entire credential lifetime before the client can use it.
 		// GC and issuance update the same Lease, including on Manager restart.
-		err = s.updateCacheGCLease(ctx, material.component, func(lease *coordinationv1.Lease) error {
+		err = s.updateCacheLease(ctx, material.component, cacheGCLeaseName(material.component.Name), func(lease *coordinationv1.Lease) error {
 			if time.Now().Before(cacheLeaseDeadline(lease)) {
 				return connect.NewError(connect.CodeResourceExhausted, "cache maintenance is in progress")
 			}
@@ -139,7 +142,17 @@ func (s *ComponentServer) runtimeCache(ctx context.Context, cs *api.Codespace, o
 	return nil, ctx.Err()
 }
 
+func cacheWorkloadReady(component *api.CodespaceComponent) bool {
+	available := meta.FindStatusCondition(component.Status.Conditions, "Available")
+	return component.Spec.Cache != nil && component.Spec.Cache.Enabled && component.DeletionTimestamp.IsZero() &&
+		component.Status.ObservedGeneration == component.Generation && available != nil &&
+		available.ObservedGeneration == component.Generation && available.Status == metav1.ConditionTrue
+}
+
 func (s *ComponentServer) cacheAvailable(ctx context.Context, material *cacheMaterial) (bool, error) {
+	if !cacheWorkloadReady(material.component) {
+		return false, nil
+	}
 	var lease coordinationv1.Lease
 	if err := s.Client.Get(ctx, types.NamespacedName{Namespace: s.ManagementNamespace, Name: cacheOwnerLeaseName(material.component.Name)}, &lease); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -147,30 +160,21 @@ func (s *ComponentServer) cacheAvailable(ctx context.Context, material *cacheMat
 		}
 		return false, err
 	}
-	holder := strings.Split(ptr.Deref(lease.Spec.HolderIdentity, ""), "/")
-	duration := time.Duration(ptr.Deref(lease.Spec.LeaseDurationSeconds, 0)) * time.Second
-	return lease.Labels[ComponentUIDLabel] == string(material.component.UID) && metav1.IsControlledBy(&lease, material.component) && lease.Spec.RenewTime != nil && duration > 0 && time.Now().Before(lease.Spec.RenewTime.Add(duration)) && len(holder) == 3 && holder[0] == string(material.component.UID) && holder[1] != "" && holder[2] == strconv.FormatInt(material.config.Revision, 10), nil
+	return cacheOwnerLeaseValid(&lease, material.component, material.config.Revision, time.Now()), nil
 }
 
-func (s *ComponentServer) cacheByUID(ctx context.Context, uid string) (*cacheMaterial, error) {
-	reader := s.IdentityIndex
-	if reader == nil {
-		reader = s.Client
+func cacheOwnerLeaseValid(lease *coordinationv1.Lease, component *api.CodespaceComponent, revision int64, now time.Time) bool {
+	if lease.Labels[ComponentUIDLabel] != string(component.UID) || !metav1.IsControlledBy(lease, component) || !lease.DeletionTimestamp.IsZero() || !now.Before(cacheLeaseDeadline(lease)) {
+		return false
 	}
-	var components api.CodespaceComponentList
-	if err := reader.List(ctx, &components, client.MatchingFields{IdentityUIDIndex: uid}); err != nil {
+	holder := strings.Split(ptr.Deref(lease.Spec.HolderIdentity, ""), "/")
+	return len(holder) == 3 && holder[0] == string(component.UID) && holder[1] != "" && holder[2] == strconv.FormatInt(revision, 10)
+}
+
+func (s *ComponentServer) cacheForIdentity(ctx context.Context, identity componentIdentity) (*cacheMaterial, error) {
+	component, err := s.currentComponent(ctx, identity)
+	if err != nil {
 		return nil, err
-	}
-	if len(components.Items) != 1 {
-		return nil, connect.NewError(connect.CodePermissionDenied, "cache component identity is no longer configured")
-	}
-	indexedUID := components.Items[0].UID
-	component := &api.CodespaceComponent{}
-	if err := s.Client.Get(ctx, client.ObjectKeyFromObject(&components.Items[0]), component); err != nil {
-		return nil, err
-	}
-	if component.UID != indexedUID || string(component.UID) != uid || component.Spec.Role != "cache" || !component.DeletionTimestamp.IsZero() {
-		return nil, connect.NewError(connect.CodePermissionDenied, "cache component identity is no longer configured")
 	}
 	return s.cacheMaterial(ctx, component)
 }
@@ -194,10 +198,13 @@ func (s *ComponentServer) cacheMaterial(ctx context.Context, component *api.Code
 	secretName := component.Name + "-cache"
 	var secret corev1.Secret
 	if err := s.Client.Get(ctx, types.NamespacedName{Namespace: s.ManagementNamespace, Name: secretName}, &secret); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, connect.NewError(connect.CodePermissionDenied, "cache credentials were removed")
+		}
 		return nil, fmt.Errorf("load cache Secret: %w", err)
 	}
 	if secret.Labels[ComponentUIDLabel] != string(component.UID) || !metav1.IsControlledBy(&secret, component) || !secret.DeletionTimestamp.IsZero() {
-		return nil, fmt.Errorf("cache Secret identity is invalid")
+		return nil, connect.NewError(connect.CodePermissionDenied, "cache Secret identity is invalid")
 	}
 	if len(secret.Data["registryKey"]) < 32 || len(secret.Data["tokenKey"]) < 32 {
 		return nil, fmt.Errorf("cache signing material is invalid")
@@ -212,69 +219,85 @@ func (s *ComponentServer) cacheMaterial(ctx context.Context, component *api.Code
 	return &cacheMaterial{component: component, config: config, secret: &secret}, nil
 }
 
-func (s *ComponentServer) cacheForRequest(ctx context.Context) (componentIdentity, *cacheMaterial, error) {
-	identity, err := componentIdentityFromContext(ctx, "cache")
-	if err != nil {
-		return componentIdentity{}, nil, err
+func cacheLeaseDeadline(lease *coordinationv1.Lease) time.Time {
+	if ptr.Deref(lease.Spec.HolderIdentity, "") == "" || lease.Spec.RenewTime == nil {
+		return time.Time{}
 	}
-	material, err := s.cacheByUID(ctx, identity.UID)
-	if err != nil {
-		return componentIdentity{}, nil, err
-	}
-	return identity, material, nil
+	return lease.Spec.RenewTime.Add(time.Duration(ptr.Deref(lease.Spec.LeaseDurationSeconds, 0)) * time.Second)
 }
 
-func cacheOwnerHolder(identity componentIdentity, sessionID string, revision int64) string {
-	return strings.Join([]string{identity.UID, sessionID, strconv.FormatInt(revision, 10)}, "/")
-}
-
-func (s *ComponentServer) claimCache(ctx context.Context, identity componentIdentity, material *cacheMaterial, sessionID string) error {
-	if !material.config.Enabled {
-		return connect.NewError(connect.CodeFailedPrecondition, "cache is disabled")
-	}
-	now := metav1.NowMicro()
-	lease := &coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Name: cacheOwnerLeaseName(material.component.Name), Namespace: s.ManagementNamespace}}
-	err := s.Client.Get(ctx, client.ObjectKeyFromObject(lease), lease)
-	missing := apierrors.IsNotFound(err)
-	if err != nil && !missing {
-		return err
-	}
-	if !missing && lease.Spec.RenewTime != nil && time.Now().Before(lease.Spec.RenewTime.Add(time.Duration(ptr.Deref(lease.Spec.LeaseDurationSeconds, 0))*time.Second)) {
-		return connect.NewError(connect.CodeResourceExhausted, "cache storage already has an active writer")
-	}
-	lease.Labels = map[string]string{ComponentUIDLabel: identity.UID}
-	lease.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(material.component, api.GroupVersion.WithKind("CodespaceComponent"))}
-	lease.Spec = coordinationv1.LeaseSpec{HolderIdentity: ptr.To(cacheOwnerHolder(identity, sessionID, material.config.Revision)), LeaseDurationSeconds: ptr.To(int32(cacheOwnerTTL / time.Second)), AcquireTime: &now, RenewTime: &now}
-	if missing {
-		return s.Client.Create(ctx, lease)
-	}
-	return s.Client.Update(ctx, lease)
-}
-
-func (s *ComponentServer) renewCache(ctx context.Context, identity componentIdentity, material *cacheMaterial, sessionID string, status *componentv1.CacheStatus) error {
-	if !material.config.Enabled {
-		return connect.NewError(connect.CodeFailedPrecondition, "cache is disabled")
-	}
-	var lease coordinationv1.Lease
-	if err := s.Client.Get(ctx, types.NamespacedName{Namespace: s.ManagementNamespace, Name: cacheOwnerLeaseName(material.component.Name)}, &lease); err != nil {
-		return err
-	}
-	holder := strings.Split(ptr.Deref(lease.Spec.HolderIdentity, ""), "/")
-	if lease.Labels[ComponentUIDLabel] != identity.UID || len(holder) != 3 || holder[0] != identity.UID || holder[1] != sessionID {
-		return connect.NewError(connect.CodeFailedPrecondition, "cache owner lease is no longer current")
-	}
-	now := metav1.NowMicro()
-	lease.Spec.HolderIdentity = ptr.To(cacheOwnerHolder(identity, sessionID, material.config.Revision))
-	lease.Spec.RenewTime = &now
-	if status != nil {
+// The writer and maintenance Leases have independent lifetimes, but both
+// require the same component ownership checks and resourceVersion retry.
+func (s *ComponentServer) updateCacheLease(ctx context.Context, component *api.CodespaceComponent, name string, update func(*coordinationv1.Lease) error) error {
+	return retry.OnError(retry.DefaultRetry, func(err error) bool {
+		return apierrors.IsConflict(err) || apierrors.IsAlreadyExists(err)
+	}, func() error {
+		lease := &coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: s.ManagementNamespace}}
+		err := s.Client.Get(ctx, client.ObjectKeyFromObject(lease), lease)
+		missing := apierrors.IsNotFound(err)
+		if err != nil && !missing {
+			return err
+		}
+		if missing {
+			lease.Labels = map[string]string{ComponentUIDLabel: string(component.UID)}
+			lease.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(component, api.GroupVersion.WithKind("CodespaceComponent"))}
+		} else if lease.Labels[ComponentUIDLabel] != string(component.UID) || !metav1.IsControlledBy(lease, component) || !lease.DeletionTimestamp.IsZero() {
+			return connect.NewError(connect.CodeFailedPrecondition, "cache Lease ownership changed")
+		}
 		if lease.Annotations == nil {
 			lease.Annotations = make(map[string]string)
 		}
-		lease.Annotations[cacheBytesAnnotation] = strconv.FormatInt(status.CacheBytes, 10)
-		lease.Annotations[cacheMirrorBytesAnnotation] = strconv.FormatInt(status.MirrorBytes, 10)
-		lease.Annotations[cacheCleanupResultAnnotation] = status.CleanupResult
+		if err := update(lease); err != nil {
+			return err
+		}
+		if missing {
+			return s.Client.Create(ctx, lease)
+		}
+		return s.Client.Update(ctx, lease)
+	})
+}
+
+func cacheOwnerHolder(uid, sessionID string, revision int64) string {
+	return strings.Join([]string{uid, sessionID, strconv.FormatInt(revision, 10)}, "/")
+}
+
+// A reconnect advances the same writer's sequence. A delayed request from
+// the old stream must not renew a replaced writer, even after a leader change.
+func (s *ComponentServer) updateCacheOwner(ctx context.Context, material *cacheMaterial, request *componentv1.CacheControlRequest, claim bool) error {
+	if !material.config.Enabled {
+		return connect.NewError(connect.CodeFailedPrecondition, "cache is disabled")
 	}
-	return s.Client.Update(ctx, &lease)
+	uid := string(material.component.UID)
+	holder := cacheOwnerHolder(uid, request.SessionId, material.config.Revision)
+	return s.updateCacheLease(ctx, material.component, cacheOwnerLeaseName(material.component.Name), func(lease *coordinationv1.Lease) error {
+		now := metav1.NowMicro()
+		current := ptr.Deref(lease.Spec.HolderIdentity, "")
+		sameWriter := strings.HasPrefix(current, uid+"/"+request.SessionId+"/")
+		if !now.Time.Before(cacheLeaseDeadline(lease)) {
+			if !claim || sameWriter {
+				return connect.NewError(connect.CodeFailedPrecondition, "cache writer lease expired")
+			}
+			lease.Spec.AcquireTime = &now
+			lease.Spec.HolderIdentity = ptr.To(holder)
+		} else {
+			if claim && !sameWriter {
+				return connect.NewError(connect.CodeResourceExhausted, "cache storage already has an active writer")
+			}
+			sequence, _ := strconv.ParseUint(lease.Annotations[cacheOwnerSequenceAnnotation], 10, 64)
+			if current != holder || request.Sequence <= sequence {
+				return connect.NewError(connect.CodeFailedPrecondition, "cache writer, configuration or stream is no longer current")
+			}
+		}
+		lease.Spec.LeaseDurationSeconds = ptr.To(int32(cacheOwnerTTL / time.Second))
+		lease.Spec.RenewTime = &now
+		lease.Annotations[cacheOwnerSequenceAnnotation] = strconv.FormatUint(request.Sequence, 10)
+		if status := request.Status; status != nil {
+			lease.Annotations[cacheBytesAnnotation] = strconv.FormatInt(status.CacheBytes, 10)
+			lease.Annotations[cacheMirrorBytesAnnotation] = strconv.FormatInt(status.MirrorBytes, 10)
+			lease.Annotations[cacheCleanupResultAnnotation] = status.CleanupResult
+		}
+		return nil
+	})
 }
 
 func (s *ComponentServer) CacheControl(ctx context.Context, stream componentv1connect.ComponentServiceCacheControlServerStream) error {
@@ -282,63 +305,32 @@ func (s *ComponentServer) CacheControl(ctx context.Context, stream componentv1co
 	if err != nil {
 		return err
 	}
-	if first.SessionId == "" || first.Sequence == 0 {
+	if first.SessionId == "" || strings.Contains(first.SessionId, "/") || first.Sequence == 0 {
 		return connect.NewError(connect.CodeInvalidArgument, "cache control identity is invalid")
 	}
-	identity, material, err := s.cacheForRequest(ctx)
+	identity, err := componentIdentityFromContext(ctx, "cache")
 	if err != nil {
 		return err
 	}
-	if err := s.claimCache(ctx, identity, material, first.SessionId); err != nil {
+	changes, unsubscribe := s.Changes.Subscribe(types.UID(identity.UID))
+	defer unsubscribe()
+	material, err := s.cacheForIdentity(ctx, identity)
+	if err != nil {
+		return err
+	}
+	if err := s.updateCacheOwner(ctx, material, first, true); err != nil {
 		return err
 	}
 	// Keep the Lease until expiry: disconnect does not prove the old cache stopped writing.
 
-	requests := make(chan *componentv1.CacheControlRequest)
-	receiveErrors := make(chan error, 1)
-	go func() {
-		for {
-			request, err := stream.Receive()
-			if err != nil {
-				receiveErrors <- err
-				return
-			}
-			select {
-			case requests <- request:
-			case <-ctx.Done():
-				return
-			}
-		}
-	}()
-	changes := (<-chan struct{})(nil)
-	unsubscribe := func() {}
-	if s.Changes != nil {
-		changes, unsubscribe = s.Changes.Subscribe(types.UID(identity.UID))
+	requests, receiveErrors := receiveControlRequests(ctx, stream.Receive)
+	sequence, lastRevision := first.Sequence, material.config.Revision
+	if err := stream.Send(&componentv1.CacheControlResponse{
+		Sequence: sequence, PermitValidForMilliseconds: cacheOwnerTTL.Milliseconds(), Config: componentpkg.CacheConfigToProto(material.config),
+	}); err != nil {
+		return err
 	}
-	defer unsubscribe()
-	lifetime := time.NewTimer(45 * time.Minute)
-	defer lifetime.Stop()
-	sequence, lastRevision := first.Sequence, int64(-1)
-	sendConfig := true
 	for {
-		if sendConfig {
-			_, current, err := s.cacheForRequest(ctx)
-			if err != nil {
-				return err
-			}
-			material = current
-			if material.config.Revision != lastRevision {
-				response := &componentv1.CacheControlResponse{Sequence: sequence, Config: componentpkg.CacheConfigToProto(material.config)}
-				if lastRevision == -1 {
-					response.PermitValidForMilliseconds = cacheOwnerTTL.Milliseconds()
-				}
-				if err := stream.Send(response); err != nil {
-					return err
-				}
-				lastRevision = material.config.Revision
-			}
-			sendConfig = false
-		}
 		select {
 		case <-ctx.Done():
 			return connect.NewError(connect.CodeCanceled, ctx.Err().Error()).WithCause(ctx.Err())
@@ -352,14 +344,17 @@ func (s *ComponentServer) CacheControl(ctx context.Context, stream componentv1co
 				return connect.NewError(connect.CodeInvalidArgument, "cache control sequence is invalid")
 			}
 			sequence = request.Sequence
-			_, material, err = s.cacheForRequest(ctx)
-			if err != nil || s.renewCache(ctx, identity, material, first.SessionId, request.Status) != nil {
-				return connect.NewError(connect.CodeFailedPrecondition, "cache owner lease is no longer current")
+			material, err = s.cacheForIdentity(ctx, identity)
+			if err != nil {
+				return err
+			}
+			if err := s.updateCacheOwner(ctx, material, request, false); err != nil {
+				return err
 			}
 			response := &componentv1.CacheControlResponse{Sequence: sequence, PermitValidForMilliseconds: cacheOwnerTTL.Milliseconds()}
 			switch maintenance := request.Maintenance.(type) {
 			case *componentv1.CacheControlRequest_BeginGc:
-				response.GcGrant, err = s.beginCacheGC(ctx, identity, material, first.SessionId, maintenance.BeginGc.GetStartIfIdle())
+				response.GcGrant, err = s.beginCacheGC(ctx, material, first.SessionId, maintenance.BeginGc.GetStartIfIdle())
 			case *componentv1.CacheControlRequest_CompleteGc:
 				err = s.completeCacheGC(ctx, material.component, first.SessionId, maintenance.CompleteGc.GrantId)
 			}
@@ -370,9 +365,16 @@ func (s *ComponentServer) CacheControl(ctx context.Context, stream componentv1co
 				return err
 			}
 		case <-changes:
-			sendConfig = true
-		case <-lifetime.C:
-			return nil
+			current, err := s.cacheForIdentity(ctx, identity)
+			if err != nil {
+				return err
+			}
+			if current.config.Revision != lastRevision {
+				if err := stream.Send(&componentv1.CacheControlResponse{Sequence: sequence, Config: componentpkg.CacheConfigToProto(current.config)}); err != nil {
+					return err
+				}
+				lastRevision = current.config.Revision
+			}
 		}
 	}
 }

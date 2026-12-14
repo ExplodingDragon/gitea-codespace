@@ -346,7 +346,10 @@ test('administration workflows preserve resource identity and validate cluster-b
   await expect(page.getByText('Request failed', {exact: false})).toBeVisible();
   await expect(field('Tag')).toHaveValue('standard');
   await expect(field('HTTP proxy')).toHaveValue('http://proxy-user:proxy-password@proxy.example:3128');
-  await field('Direct destinations').fill('registry.internal.example');
+  const destinations = field('Direct destinations');
+  await destinations.fill('registry.internal.example');
+  await destinations.press('Enter');
+  await destinations.pressSequentially('10.0.0.0/8');
   await page.getByRole('button', {name: 'Save template'}).click();
   await expect(page.getByText('Waiting for status', {exact: true})).toBeVisible();
   expect(environments[0].spec.runtime.devContainer.webIDE).toEqual({
@@ -375,7 +378,7 @@ test('administration workflows preserve resource identity and validate cluster-b
   });
   expect(environments[0].spec.runtime.proxy).toEqual({
     httpProxy: 'http://proxy-user:proxy-password@proxy.example:3128',
-    noProxy: ['registry.internal.example'],
+    noProxy: ['registry.internal.example', '10.0.0.0/8'],
   });
   await page.getByRole('button', {name: 'Edit template', exact: true}).click();
   await expect(page.getByRole('checkbox', {name: 'Enable remote build cache'})).toBeChecked();

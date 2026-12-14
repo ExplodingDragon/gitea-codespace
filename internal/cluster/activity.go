@@ -8,11 +8,12 @@ import (
 	"sync"
 	"time"
 
+	"connectrpc.com/connect/v2"
 	codespacev1 "gitea.dev/codespace-proto-go/codespace/v1"
+	componentv1 "gitea.dev/codespace/internal/rpc/component/v1"
 )
 
 const (
-	gatewayActivityTTL   = 30 * time.Second
 	gatewayPermitTTL     = 30 * time.Second
 	idleStopRetryDelay   = 5 * time.Second
 	idleStopPendingDelay = 30 * time.Second
@@ -23,11 +24,21 @@ type gatewayActivityKey struct {
 	instance     string
 }
 
-type gatewayActivityReport struct {
+// Both views come from one full report. Auto-stop counts include SSH, while
+// browser renewal requires the exact workspace session identity.
+type gatewayActivity struct {
 	counts      map[string]int64
-	reported    time.Time
-	permitUntil time.Time
-	connected   bool
+	sessions    map[string]*componentv1.WorkspaceSessionActivity
+	idleTimeout time.Duration
+}
+
+type gatewayActivityReport struct {
+	gatewayActivity
+	reported      time.Time
+	permitUntil   time.Time
+	connected     bool
+	key           gatewayActivityKey
+	firstSequence uint64
 }
 
 type runtimeActivity struct {
@@ -43,9 +54,10 @@ type runtimeActivity struct {
 // RuntimeActivityTracker joins ephemeral Gateway sessions with Gitea's
 // authoritative auto-stop policy for the current Manager leader term.
 type RuntimeActivityTracker struct {
-	mu       sync.Mutex
-	gateways map[gatewayActivityKey]gatewayActivityReport
-	runtimes map[string]*runtimeActivity
+	mu          sync.Mutex
+	firstReport time.Time
+	gateways    map[gatewayActivityKey]*gatewayActivityReport
+	runtimes    map[string]*runtimeActivity
 }
 
 func (t *RuntimeActivityTracker) ObserveSettings(siteUID, runtimeKey string, settings *codespacev1.EffectiveCodespaceRuntimeSettings, now time.Time) error {
@@ -74,46 +86,39 @@ func (t *RuntimeActivityTracker) ObserveInteraction(siteUID, runtimeKey string, 
 	state.retryAt = time.Time{}
 }
 
-func (t *RuntimeActivityTracker) ReplaceGateway(componentUID, instance string, counts map[string]int64, release bool, now time.Time) error {
-	if componentUID == "" || instance == "" {
-		return fmt.Errorf("gateway activity identity is incomplete")
-	}
-	key := gatewayActivityKey{componentUID: componentUID, instance: instance}
+// A full report replaces the previous stream for this replica. Its initial
+// sequence also orders two reconnects whose first requests arrive out of order.
+func (t *RuntimeActivityTracker) replaceGateway(report *gatewayActivityReport, activity gatewayActivity, now time.Time) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if release {
-		if report, ok := t.gateways[key]; ok {
-			report.connected = false
-			t.gateways[key] = report
-		}
-		return nil
-	}
-	copyCounts := make(map[string]int64, len(counts))
-	for runtimeKey, count := range counts {
-		if runtimeKey == "" || count < 0 {
-			return fmt.Errorf("gateway activity count is invalid")
-		}
-		if count > 0 {
-			copyCounts[runtimeKey] = count
-		}
-	}
 	if t.gateways == nil {
-		t.gateways = make(map[gatewayActivityKey]gatewayActivityReport)
+		t.gateways = make(map[gatewayActivityKey]*gatewayActivityReport)
+		t.firstReport = now
 	}
-	t.gateways[key] = gatewayActivityReport{counts: copyCounts, reported: now, permitUntil: now.Add(gatewayPermitTTL), connected: true}
+	current := t.gateways[report.key]
+	if current != report && (!report.reported.IsZero() || current != nil && current.firstSequence >= report.firstSequence) {
+		return connect.NewError(connect.CodeCanceled, "gateway control stream was replaced")
+	}
+	t.pruneGatewaysLocked(now)
+	report.gatewayActivity, report.reported, report.connected = activity, now, true
+	report.permitUntil = now.Add(gatewayPermitTTL)
+	t.gateways[report.key] = report
 	return nil
 }
 
-func (t *RuntimeActivityTracker) RenewGatewayPermit(componentUID, instance string, now time.Time) {
-	if componentUID == "" || instance == "" {
-		return
-	}
+func (t *RuntimeActivityTracker) releaseGateway(report *gatewayActivityReport) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	key := gatewayActivityKey{componentUID: componentUID, instance: instance}
-	if report, ok := t.gateways[key]; ok {
-		report.permitUntil = now.Add(gatewayPermitTTL)
-		t.gateways[key] = report
+	report.connected = false
+}
+
+// A disconnected replica can still prove recent browser activity after its
+// permit expires. Auto-stop only uses counts covered by a current permit.
+func (t *RuntimeActivityTracker) pruneGatewaysLocked(now time.Time) {
+	for key, report := range t.gateways {
+		if !report.connected && !now.Before(report.permitUntil) && now.Sub(report.reported) >= report.idleTimeout {
+			delete(t.gateways, key)
+		}
 	}
 }
 
@@ -130,15 +135,11 @@ func (t *RuntimeActivityTracker) IdleRequest(siteUID, runtimeKey, gatewayUID str
 	}
 	fresh, uncertain, sessions := false, false, int64(0)
 	for key, report := range t.gateways {
-		if key.componentUID != gatewayUID {
+		if key.componentUID != gatewayUID || !now.Before(report.permitUntil) {
 			continue
 		}
-		if !report.connected || now.Sub(report.reported) > gatewayActivityTTL {
-			if now.Before(report.permitUntil) {
-				uncertain = true
-				continue
-			}
-			delete(t.gateways, key)
+		if !report.connected {
+			uncertain = true
 			continue
 		}
 		if !report.reported.Before(state.activityAfter) {

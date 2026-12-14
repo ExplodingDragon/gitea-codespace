@@ -93,7 +93,7 @@ func TestCoordinatorRequestsIdleStopAfterObservedInactivity(t *testing.T) {
 	now := time.Now()
 	settings := &codespacev1.EffectiveCodespaceRuntimeSettings{IdleTimeoutSeconds: 1, InteractionGeneration: 2}
 	require.NoError(t, tracker.ObserveSettings(string(site.UID), "site-uid/1", settings, now.Add(-2*time.Second)))
-	require.NoError(t, tracker.ReplaceGateway(string(site.Spec.Gateway.UID), "gateway-pod", nil, false, now.Add(-2*time.Second)))
+	require.NoError(t, tracker.replaceGateway(&gatewayActivityReport{key: gatewayActivityKey{componentUID: string(site.Spec.Gateway.UID), instance: "gateway-pod"}}, gatewayActivity{}, now.Add(-2*time.Second)))
 	_, ready := tracker.IdleRequest(string(site.UID), "site-uid/1", string(site.Spec.Gateway.UID), true, now.Add(-2*time.Second))
 	require.False(t, ready)
 

@@ -9,17 +9,23 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"connectrpc.com/connect/v2"
 	"github.com/stretchr/testify/require"
 )
 
-func TestGatewayProxyUpstreamCancellationReturnsBadGateway(t *testing.T) {
-	for _, routeChanged := range []bool{false, true} {
-		name := "agent canceled"
-		if routeChanged {
-			name = "route changed"
-		}
-		t.Run(name, func(t *testing.T) {
-			routes := newRouteStore(gatewayTestBackend{endpointError: context.Canceled})
+func TestGatewayProxyFailure(t *testing.T) {
+	for _, test := range []struct {
+		name         string
+		err          error
+		routeChanged bool
+		status       int
+	}{
+		{"agent canceled", context.Canceled, false, http.StatusBadGateway},
+		{"route changed", context.Canceled, true, http.StatusBadGateway},
+		{"ticket unavailable", wrapGatewayUpstreamError("ticket_issue", connect.NewError(connect.CodeUnavailable, "manager unavailable")), false, http.StatusServiceUnavailable},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			routes := newRouteStore(gatewayTestBackend{endpointError: test.err})
 			defer routes.Close()
 			snapshot := testGatewayRuntime()
 			snapshot.Endpoints = []endpointSnapshot{{EndpointID: "app", Public: true}}
@@ -27,7 +33,7 @@ func TestGatewayProxyUpstreamCancellationReturnsBadGateway(t *testing.T) {
 			route, ok := routes.Get(snapshot.RuntimeKey, "app")
 			require.True(t, ok)
 			request := httptest.NewRequest(http.MethodGet, "http://workspace.test/", nil)
-			if routeChanged {
+			if test.routeChanged {
 				_, changed, release, ok := routes.BeginProxy(request, route.RuntimeKey, route.EndpointID)
 				require.True(t, ok)
 				defer release()
@@ -38,7 +44,11 @@ func TestGatewayProxyUpstreamCancellationReturnsBadGateway(t *testing.T) {
 			}
 			response := httptest.NewRecorder()
 			proxyGatewayEndpoint(response, request, routes, route, gatewayProxyRequestContext{})
-			require.Equal(t, http.StatusBadGateway, response.Code)
+			require.Equal(t, test.status, response.Code)
+			if test.status == http.StatusServiceUnavailable {
+				require.JSONEq(t, `{"error":"gateway authorization unavailable"}`, response.Body.String())
+				return
+			}
 			require.JSONEq(t, `{"error":"gateway upstream unavailable"}`, response.Body.String())
 		})
 	}

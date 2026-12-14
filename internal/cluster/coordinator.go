@@ -53,12 +53,8 @@ func (c *SiteCoordinator) Start(ctx context.Context) error {
 	}()
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
-	var changes <-chan struct{}
-	removeSubscriber := func() {}
-	if c.Changes != nil {
-		changes, removeSubscriber = c.Changes.Subscribe("")
-	}
-	defer removeSubscriber()
+	changes, unsubscribe := c.Changes.Subscribe("")
+	defer unsubscribe()
 	for {
 		var sites api.GiteaSiteList
 		if err := c.Client.List(ctx, &sites); err != nil {

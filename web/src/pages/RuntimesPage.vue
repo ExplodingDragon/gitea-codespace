@@ -107,7 +107,7 @@ onBeforeUnmount(() => window.clearTimeout(refreshTimer));
     {{ error }}
   </NAlert>
   <div class="table-scroll">
-    <table class="runtime-table">
+    <table>
       <thead>
         <tr>
           <th>{{ t('runtime.codespace') }}</th>

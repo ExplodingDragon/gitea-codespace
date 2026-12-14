@@ -10,6 +10,10 @@ const condition = computed(() =>
   props.resource.status?.conditions?.find((item) => item.type === 'Ready' || item.type === 'InfrastructureReady'),
 );
 const current = computed(() => condition.value?.observedGeneration === props.resource.generation);
+const conditionLabel = computed(() => {
+  if (condition.value?.status === 'True') return t('common.ready');
+  return condition.value?.status === 'Unknown' ? t('common.unknownStatus') : t('common.notReady');
+});
 const conditionSummary = computed(() => {
   const key = `conditions.${condition.value?.reason}`;
   return condition.value && te(key) ? t(key) : condition.value?.message;
@@ -29,7 +33,7 @@ const conditionSummary = computed(() => {
       size="small"
       :type="condition.status === 'True' ? 'success' : 'warning'"
     >
-      {{ condition.status === 'True' ? t('common.ready') : t('common.notReady') }}
+      {{ conditionLabel }}
     </NTag>
     <p
       v-if="condition.status !== 'True'"

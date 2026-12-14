@@ -18,11 +18,11 @@ import (
 	"connectrpc.com/connect/v2/connecthttp"
 	codespacev1 "gitea.dev/codespace-proto-go/codespace/v1"
 	api "gitea.dev/codespace/internal/cluster/api/v1alpha1"
+	componentpkg "gitea.dev/codespace/internal/component"
 	identitypkg "gitea.dev/codespace/internal/identity"
 	agentv1 "gitea.dev/codespace/internal/rpc/agent/v1"
 	componentv1 "gitea.dev/codespace/internal/rpc/component/v1"
 	"gitea.dev/codespace/internal/rpc/component/v1/componentv1connect"
-	"gitea.dev/codespace/internal/runtimeidentity"
 	"google.golang.org/protobuf/proto"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -47,13 +47,23 @@ func componentIdentityHandler(next http.Handler) http.Handler {
 			http.Error(w, "component identity is required", http.StatusUnauthorized)
 			return
 		}
-		parsed, err := identitypkg.ParseComponentURI(r.TLS.PeerCertificates[0].URIs[0])
+		certificate := r.TLS.PeerCertificates[0]
+		if !time.Now().Before(certificate.NotAfter) {
+			http.Error(w, "component identity has expired", http.StatusUnauthorized)
+			return
+		}
+		parsed, err := identitypkg.ParseComponentURI(certificate.URIs[0])
 		if err != nil {
 			http.Error(w, "component identity is invalid", http.StatusUnauthorized)
 			return
 		}
 		identity := componentIdentity{Role: parsed.Role, UID: parsed.UID}
-		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), componentIdentityContextKey{}, identity)))
+		ctx, cancel := context.WithDeadline(r.Context(), certificate.NotAfter)
+		defer cancel()
+		// A stream can still be waiting for its first message at certificate expiry.
+		stop := context.AfterFunc(ctx, func() { _ = r.Body.Close() })
+		defer stop()
+		next.ServeHTTP(w, r.WithContext(context.WithValue(ctx, componentIdentityContextKey{}, identity)))
 	})
 }
 
@@ -68,7 +78,6 @@ type ComponentServer struct {
 	Activity            *RuntimeActivityTracker
 	Changes             *ChangeNotifier
 	Connections         *siteConnectionStore
-	workspaceSessions   workspaceSessionTracker
 }
 
 func (s *ComponentServer) Handler() (string, http.Handler) {
@@ -87,69 +96,51 @@ func componentIdentityFromContext(ctx context.Context, role string) (componentId
 	return identity, nil
 }
 
-func (s *ComponentServer) gatewayConfig(ctx context.Context, identity componentIdentity) (*componentv1.GatewayConfigurationSnapshot, types.UID, error) {
-	reader := s.IdentityIndex
-	if reader == nil {
-		reader = s.Client
+// Use the index for the name and a live read for identity and deletion.
+func (s *ComponentServer) currentComponent(ctx context.Context, identity componentIdentity) (*api.CodespaceComponent, error) {
+	if s.IdentityIndex == nil {
+		return nil, connect.NewError(connect.CodeUnavailable, "component identity index is unavailable")
 	}
 	var components api.CodespaceComponentList
-	if err := reader.List(ctx, &components, client.MatchingFields{IdentityUIDIndex: identity.UID}); err != nil {
-		return nil, "", err
+	if err := s.IdentityIndex.List(ctx, &components, client.MatchingFields{IdentityUIDIndex: identity.UID}); err != nil {
+		return nil, err
 	}
 	if len(components.Items) != 1 {
-		return nil, "", connect.NewError(connect.CodePermissionDenied, "gateway component identity is no longer configured")
+		return nil, connect.NewError(connect.CodePermissionDenied, "component identity is no longer configured")
 	}
-	indexedUID := components.Items[0].UID
-	component := &api.CodespaceComponent{}
-	if err := s.Client.Get(ctx, client.ObjectKeyFromObject(&components.Items[0]), component); err != nil {
-		return nil, "", err
+	var component api.CodespaceComponent
+	if err := s.Client.Get(ctx, client.ObjectKeyFromObject(&components.Items[0]), &component); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, connect.NewError(connect.CodePermissionDenied, "component was removed")
+		}
+		return nil, err
 	}
-	if component.UID != indexedUID || string(component.UID) != identity.UID || component.Spec.Role != "gateway" || !component.DeletionTimestamp.IsZero() {
-		return nil, "", connect.NewError(connect.CodePermissionDenied, "gateway component identity is no longer configured")
+	if string(component.UID) != identity.UID || component.Spec.Role != identity.Role || !component.DeletionTimestamp.IsZero() {
+		return nil, connect.NewError(connect.CodePermissionDenied, "component identity is no longer current")
+	}
+	return &component, nil
+}
+
+func (s *ComponentServer) gatewaySnapshot(ctx context.Context, identity componentIdentity, previous *componentv1.GatewayControlResponse) (*componentv1.GatewayControlResponse, time.Time, error) {
+	component, err := s.currentComponent(ctx, identity)
+	if err != nil {
+		return nil, time.Time{}, err
 	}
 	config, err := gatewayComponentConfig(component)
 	if err != nil {
-		return nil, "", err
-	}
-	return &componentv1.GatewayConfigurationSnapshot{
-		HttpListen: config.HTTP.Listen, PublicUrl: config.HTTP.PublicURL, SshListen: config.SSH.Listen, SshPublicAddress: config.SSH.PublicAddr,
-		TrustedProxyCidrs:                append([]string(nil), config.HTTP.TrustedProxyCIDRs...),
-		SessionTtlMilliseconds:           config.Sessions.TTL.ToStdlib().Milliseconds(),
-		SessionIdleTimeoutMilliseconds:   config.Sessions.IdleTimeout.ToStdlib().Milliseconds(),
-		RevalidateIntervalMilliseconds:   config.Sessions.RevalidateInterval.ToStdlib().Milliseconds(),
-		MaxSessionsPerCodespace:          int32(config.Sessions.MaxPerCodespace),
-		MaxSessionsPerUser:               int32(config.Sessions.MaxPerUser),
-		MaxInflight:                      int32(config.Limits.MaxInflightTotal),
-		MaxInflightPerSession:            int32(config.Limits.MaxInflightPerSession),
-		MaxChannelsPerSshConnection:      int32(config.SSH.MaxChannelsPerConnection),
-		SshHandshakeTimeoutMilliseconds:  config.SSH.HandshakeTimeout.ToStdlib().Milliseconds(),
-		SshAuthMaxAttemptsPerIp:          int32(config.SSH.Auth.MaxAttemptsPerIP),
-		SshAuthMaxAttemptsPerCodespace:   int32(config.SSH.Auth.MaxAttemptsPerCodespace),
-		SshAuthMaxAttemptsPerIpCodespace: int32(config.SSH.Auth.MaxAttemptsPerIPCodespace),
-		SshAuthMaxAttemptsPerPublicKey:   int32(config.SSH.Auth.MaxAttemptsPerPublicKey),
-		SshAuthFailureWindowMilliseconds: config.SSH.Auth.FailureWindow.ToStdlib().Milliseconds(),
-		PublicMaxConnectionsPerEndpoint:  int32(config.Limits.PublicMaxConnectionsPerEndpoint),
-		PublicMaxConnectionsPerIp:        int32(config.Limits.PublicMaxConnectionsPerIP),
-		ValidationMaxInflight:            int32(config.Limits.ValidationMaxInflight),
-	}, component.UID, nil
-}
-
-func (s *ComponentServer) gatewaySnapshot(ctx context.Context, identity componentIdentity) (*componentv1.GatewayControlResponse, error) {
-	configuration, componentUID, err := s.gatewayConfig(ctx, identity)
-	if err != nil {
-		return nil, err
-	}
-	if configuration.PublicUrl == "" || configuration.SshPublicAddress == "" {
-		return nil, fmt.Errorf("gateway public URL and SSH address are required")
+		return nil, time.Time{}, err
 	}
 	var sites api.GiteaSiteList
-	if err := s.IdentityIndex.List(ctx, &sites, client.MatchingFields{SiteGatewayUIDIndex: string(componentUID)}); err != nil {
-		return nil, err
+	if err := s.IdentityIndex.List(ctx, &sites, client.MatchingFields{SiteGatewayUIDIndex: identity.UID}); err != nil {
+		return nil, time.Time{}, err
 	}
-	response := &componentv1.GatewayControlResponse{Config: configuration}
+	var deadline time.Time
+	response := &componentv1.GatewayControlResponse{Config: componentpkg.GatewayConfigToProto(config)}
 	for i := range sites.Items {
 		site := &sites.Items[i]
-		if !site.Spec.Enabled || site.Spec.Gateway.UID != componentUID || !meta.IsStatusConditionTrue(site.Status.Conditions, "InfrastructureReady") {
+		ready := gatewaySiteCondition(site, component.UID)
+		grace := identityGraceDeadline(ready)
+		if ready == nil || (ready.Status != metav1.ConditionTrue && (previous == nil || !time.Now().Before(grace))) {
 			continue
 		}
 		var runtimes api.CodespaceList
@@ -157,23 +148,49 @@ func (s *ComponentServer) gatewaySnapshot(ctx context.Context, identity componen
 			client.InNamespace("codespace-"+site.Name),
 			client.MatchingFields{RuntimeSiteUIDIndex: string(site.UID)},
 		); err != nil {
-			return nil, err
+			return nil, time.Time{}, err
 		}
 		for index := range runtimes.Items {
-			route, err := s.route(ctx, s.IdentityIndex, &runtimes.Items[index], site, componentUID)
+			route, err := runtimeRoute(ctx, s.IdentityIndex, &runtimes.Items[index], site)
 			if err != nil {
-				return nil, err
+				return nil, time.Time{}, err
 			}
-			if route != nil {
-				response.Runtimes = append(response.Runtimes, route)
+			if route == nil {
+				continue
 			}
+			if !grace.IsZero() {
+				// Only retain previously authorized, unchanged targets. Still honor stops and Pod replacements.
+				pos, found := slices.BinarySearchFunc(previous.Runtimes, route, compareRuntimeRoute)
+				if !found || !proto.Equal(previous.Runtimes[pos], route) {
+					continue
+				}
+				if deadline.IsZero() || grace.Before(deadline) {
+					deadline = grace
+				}
+			}
+			response.Runtimes = append(response.Runtimes, route)
 		}
 	}
-	slices.SortFunc(response.Runtimes, func(a, b *componentv1.GatewayRuntimeRoute) int { return strings.Compare(a.RuntimeKey, b.RuntimeKey) })
-	return response, nil
+	slices.SortFunc(response.Runtimes, compareRuntimeRoute)
+	return response, deadline, nil
 }
 
-func (s *ComponentServer) route(ctx context.Context, reader client.Reader, cs *api.Codespace, site *api.GiteaSite, gatewayUID types.UID) (*componentv1.GatewayRuntimeRoute, error) {
+func compareRuntimeRoute(a, b *componentv1.GatewayRuntimeRoute) int {
+	return strings.Compare(a.RuntimeKey, b.RuntimeKey)
+}
+
+func gatewaySiteCondition(site *api.GiteaSite, gatewayUID types.UID) *metav1.Condition {
+	if !site.Spec.Enabled || site.Spec.Gateway.UID != gatewayUID || site.Status.CanonicalURL == "" || !site.DeletionTimestamp.IsZero() {
+		return nil
+	}
+	ready := meta.FindStatusCondition(site.Status.Conditions, "InfrastructureReady")
+	if ready == nil || ready.ObservedGeneration != site.Generation {
+		return nil
+	}
+	return ready
+}
+
+func runtimeRoute(ctx context.Context, reader client.Reader, cs *api.Codespace, site *api.GiteaSite) (*componentv1.GatewayRuntimeRoute, error) {
 	if !cs.DeletionTimestamp.IsZero() || cs.Status.RecoveryAction != "" || cs.Status.Target == nil || !cs.Status.Target.Ready || cs.Status.Pod.UID == "" {
 		return nil, nil
 	}
@@ -186,10 +203,6 @@ func (s *ComponentServer) route(ctx context.Context, reader client.Reader, cs *a
 	}
 	if site == nil || site.Name != cs.Spec.Site.Name || site.UID != cs.Spec.Site.UID {
 		log.FromContext(ctx).Error(fmt.Errorf("runtime site identity changed"), "Reject runtime access target", "codespace", client.ObjectKeyFromObject(cs))
-		return nil, nil
-	}
-	ready := meta.FindStatusCondition(site.Status.Conditions, "InfrastructureReady")
-	if !site.Spec.Enabled || site.Spec.Gateway.UID != gatewayUID || site.Status.CanonicalURL == "" || !site.DeletionTimestamp.IsZero() || ready == nil || ready.Status != metav1.ConditionTrue || ready.ObservedGeneration != site.Generation {
 		return nil, nil
 	}
 	var pod corev1.Pod
@@ -227,46 +240,13 @@ func (s *ComponentServer) route(ctx context.Context, reader client.Reader, cs *a
 	return route, nil
 }
 
-func (s *ComponentServer) GatewayControl(ctx context.Context, stream componentv1connect.ComponentServiceGatewayControlServerStream) error {
-	identity, err := componentIdentityFromContext(ctx, "gateway")
-	if err != nil {
-		return err
-	}
-	first, err := stream.Receive()
-	if err != nil {
-		return err
-	}
-	if strings.TrimSpace(first.SessionId) == "" || first.Sequence == 0 {
-		return connect.NewError(connect.CodeInvalidArgument, "gateway control identity is invalid")
-	}
-	session := first.SessionId
-	snapshot, err := s.gatewaySnapshot(ctx, identity)
-	if err != nil {
-		return connect.NewError(connect.CodeUnavailable, err.Error()).WithCause(err)
-	}
-	authorizedSites := make(map[string]string, len(snapshot.Runtimes))
-	for _, runtime := range snapshot.Runtimes {
-		authorizedSites[runtime.RuntimeKey] = runtime.SiteUid
-	}
-	key := gatewayActivityKey{componentUID: identity.UID, instance: session}
-	workspaceReport := &workspaceSessionReport{idleTimeout: time.Duration(snapshot.Config.SessionIdleTimeoutMilliseconds) * time.Millisecond}
-	if err := s.replaceWorkspaceActivity(key, workspaceReport, first.WorkspaceSessions, authorizedSites); err != nil {
-		return err
-	}
-	defer func() {
-		if s.workspaceSessions.disconnect(key, workspaceReport) && s.Activity != nil {
-			_ = s.Activity.ReplaceGateway(identity.UID, session, nil, true, time.Now())
-		}
-	}()
-	if err := s.replaceGatewayActivity(identity, session, first.ActiveSessions, authorizedSites); err != nil {
-		return err
-	}
-
-	requests := make(chan *componentv1.GatewayControlRequest)
+// Keep receiving while the Manager also watches for configuration changes.
+func receiveControlRequests[T any](ctx context.Context, receive func() (*T, error)) (<-chan *T, <-chan error) {
+	requests := make(chan *T)
 	receiveErrors := make(chan error, 1)
 	go func() {
 		for {
-			request, err := stream.Receive()
+			request, err := receive()
 			if err != nil {
 				receiveErrors <- err
 				return
@@ -278,33 +258,79 @@ func (s *ComponentServer) GatewayControl(ctx context.Context, stream componentv1
 			}
 		}
 	}()
-	changes := (<-chan struct{})(nil)
-	unsubscribe := func() {}
-	if s.Changes != nil {
-		changes, unsubscribe = s.Changes.Subscribe(types.UID(identity.UID))
+	return requests, receiveErrors
+}
+
+func (s *ComponentServer) GatewayControl(ctx context.Context, stream componentv1connect.ComponentServiceGatewayControlServerStream) error {
+	identity, err := componentIdentityFromContext(ctx, "gateway")
+	if err != nil {
+		return err
 	}
+	// Subscribe before the first snapshot so a concurrent route change is queued.
+	changes, unsubscribe := s.Changes.Subscribe(types.UID(identity.UID))
 	defer unsubscribe()
-	permitTicker := time.NewTicker(10 * time.Second)
-	defer permitTicker.Stop()
-	streamLifetime := time.NewTimer(45 * time.Minute)
-	defer streamLifetime.Stop()
-	sequence := first.Sequence
-	response := &componentv1.GatewayControlResponse{Config: snapshot.Config, Runtimes: snapshot.Runtimes}
-	for {
-		if response != nil {
-			response.Sequence = sequence
-			response.PermitValidForMilliseconds = gatewayPermitTTL.Milliseconds()
-			// Confirm activity and renew permits through the same response path.
-			if err := stream.Send(response); err != nil {
-				return err
-			}
-			now := time.Now()
-			s.workspaceSessions.renew(key, workspaceReport, now, time.Duration(snapshot.Config.SessionIdleTimeoutMilliseconds)*time.Millisecond)
-			if s.Activity != nil {
-				s.Activity.RenewGatewayPermit(identity.UID, session, now)
-			}
+	first, err := stream.Receive()
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(first.SessionId) == "" || first.Sequence == 0 {
+		return connect.NewError(connect.CodeInvalidArgument, "gateway control identity is invalid")
+	}
+	owner := &gatewayActivityReport{
+		key:           gatewayActivityKey{componentUID: identity.UID, instance: first.SessionId},
+		firstSequence: first.Sequence,
+	}
+	defer s.Activity.releaseGateway(owner)
+	var snapshot *componentv1.GatewayControlResponse
+	var graceChanges <-chan time.Time
+	authorizedSites := make(map[string]string)
+	refreshRoutes := func() (bool, error) {
+		updated, deadline, err := s.gatewaySnapshot(ctx, identity, snapshot)
+		if err != nil {
+			return false, gatewayControlSnapshotError(err)
 		}
-		response = &componentv1.GatewayControlResponse{}
+		graceChanges = nil
+		if !deadline.IsZero() {
+			graceChanges = time.After(time.Until(deadline))
+		}
+		if proto.Equal(snapshot, updated) {
+			return false, nil
+		}
+		snapshot = updated
+		clear(authorizedSites)
+		for _, route := range snapshot.Runtimes {
+			authorizedSites[route.RuntimeKey] = route.SiteUid
+		}
+		return true, nil
+	}
+	if _, err := refreshRoutes(); err != nil {
+		return err
+	}
+	var sequence uint64
+	acknowledge := func(request *componentv1.GatewayControlRequest) error {
+		if request.SessionId != owner.key.instance || request.Sequence <= sequence {
+			return connect.NewError(connect.CodeInvalidArgument, "gateway control sequence is invalid")
+		}
+		activity, err := gatewayActivityForRoutes(request, authorizedSites)
+		if err != nil {
+			return err
+		}
+		activity.idleTimeout = time.Duration(snapshot.Config.SessionIdleTimeoutMilliseconds) * time.Millisecond
+		if err := s.Activity.replaceGateway(owner, activity, time.Now()); err != nil {
+			return err
+		}
+		response := &componentv1.GatewayControlResponse{Sequence: request.Sequence, PermitValidForMilliseconds: gatewayPermitTTL.Milliseconds()}
+		if sequence == 0 {
+			response.Config, response.Runtimes = snapshot.Config, snapshot.Runtimes
+		}
+		sequence = request.Sequence
+		return stream.Send(response)
+	}
+	if err := acknowledge(first); err != nil {
+		return err
+	}
+	requests, receiveErrors := receiveControlRequests(ctx, stream.Receive)
+	for {
 		select {
 		case <-ctx.Done():
 			return connect.NewError(connect.CodeCanceled, ctx.Err().Error()).WithCause(ctx.Err())
@@ -314,63 +340,79 @@ func (s *ComponentServer) GatewayControl(ctx context.Context, stream componentv1
 			}
 			return err
 		case request := <-requests:
-			if request.SessionId != first.SessionId || request.Sequence <= sequence {
-				return connect.NewError(connect.CodeInvalidArgument, "gateway control sequence is invalid")
-			}
-			if err := s.replaceWorkspaceActivity(key, workspaceReport, request.WorkspaceSessions, authorizedSites); err != nil {
+			if err := acknowledge(request); err != nil {
 				return err
 			}
-			if err := s.replaceGatewayActivity(identity, session, request.ActiveSessions, authorizedSites); err != nil {
-				return err
-			}
-			sequence = request.Sequence
+			continue
 		case <-changes:
-			updated, err := s.gatewaySnapshot(ctx, identity)
-			if err != nil {
-				return connect.NewError(connect.CodeUnavailable, err.Error()).WithCause(err)
+		case <-graceChanges:
+		}
+		changed, err := refreshRoutes()
+		if err != nil {
+			return err
+		}
+		if changed {
+			if err := stream.Send(&componentv1.GatewayControlResponse{Sequence: sequence, Config: snapshot.Config, Runtimes: snapshot.Runtimes}); err != nil {
+				return err
 			}
-			if proto.Equal(snapshot, updated) {
-				response = nil
-				continue
-			}
-			snapshot = updated
-			response.Config, response.Runtimes = updated.Config, updated.Runtimes
-			authorizedSites = make(map[string]string, len(snapshot.Runtimes))
-			for _, runtime := range snapshot.Runtimes {
-				authorizedSites[runtime.RuntimeKey] = runtime.SiteUid
-			}
-		case <-permitTicker.C:
-		case <-streamLifetime.C:
-			return nil
 		}
 	}
 }
 
-func (s *ComponentServer) replaceGatewayActivity(identity componentIdentity, session string, counts map[string]int64, authorizedSites map[string]string) error {
-	filtered := make(map[string]int64, len(counts))
-	for runtimeKey, count := range counts {
+func gatewayControlSnapshotError(err error) error {
+	switch connect.CodeOf(err) {
+	case connect.CodePermissionDenied, connect.CodeNotFound, connect.CodeInvalidArgument, connect.CodeFailedPrecondition:
+		return err
+	default:
+		return connect.NewError(connect.CodeUnavailable, err.Error()).WithCause(err)
+	}
+}
+
+// A report can race a route change. Ignore entries for old routes, but validate
+// both collections before publishing either view of the current activity.
+func gatewayActivityForRoutes(request *componentv1.GatewayControlRequest, authorizedSites map[string]string) (gatewayActivity, error) {
+	activity := gatewayActivity{
+		counts:   make(map[string]int64, len(request.ActiveSessions)),
+		sessions: make(map[string]*componentv1.WorkspaceSessionActivity, len(request.WorkspaceSessions)),
+	}
+	for key, count := range request.ActiveSessions {
 		if count < 0 {
-			return connect.NewError(connect.CodeInvalidArgument, "gateway activity count is invalid")
+			return gatewayActivity{}, connect.NewError(connect.CodeInvalidArgument, "gateway activity count is invalid")
 		}
-		if _, authorized := authorizedSites[runtimeKey]; authorized {
-			filtered[runtimeKey] = count
-		}
-	}
-	if s.Activity != nil {
-		if err := s.Activity.ReplaceGateway(identity.UID, session, filtered, false, time.Now()); err != nil {
-			return connect.NewError(connect.CodeInvalidArgument, err.Error()).WithCause(err)
+		if _, ok := authorizedSites[key]; ok {
+			activity.counts[key] = count
 		}
 	}
-	return nil
+	for _, entry := range request.WorkspaceSessions {
+		identity := entry.GetIdentity()
+		if site, ok := authorizedSites[identity.GetRuntimeKey()]; !ok || site != identity.GetSiteUid() {
+			continue
+		}
+		if !validWorkspaceIdentity(identity) || entry.LastActiveUnixMilliseconds <= 0 {
+			return gatewayActivity{}, connect.NewError(connect.CodeInvalidArgument, "workspace session activity is incomplete")
+		}
+		if _, duplicate := activity.sessions[identity.SessionId]; duplicate {
+			return gatewayActivity{}, connect.NewError(connect.CodeInvalidArgument, "workspace session activity is duplicated")
+		}
+		activity.sessions[identity.SessionId] = entry
+	}
+	return activity, nil
+}
+
+func gatewayReadError(err error) error {
+	if apierrors.IsNotFound(err) {
+		return connect.NewError(connect.CodeNotFound, "runtime is not available").WithCause(err)
+	}
+	return connect.NewError(connect.CodeUnavailable, err.Error()).WithCause(err)
 }
 
 func (s *ComponentServer) runtimeForGateway(ctx context.Context, identity componentIdentity, runtimeKey string) (*api.Codespace, *api.GiteaSite, error) {
 	if s.IdentityIndex == nil {
-		return nil, nil, fmt.Errorf("gateway runtime identity index is unavailable")
+		return nil, nil, connect.NewError(connect.CodeUnavailable, "gateway runtime identity index is unavailable")
 	}
 	var rows api.CodespaceList
 	if err := s.IdentityIndex.List(ctx, &rows, client.MatchingFields{RuntimeKeyIndex: runtimeKey}); err != nil {
-		return nil, nil, err
+		return nil, nil, gatewayReadError(err)
 	}
 	if len(rows.Items) != 1 {
 		return nil, nil, connect.NewError(connect.CodeNotFound, "runtime is not available")
@@ -378,17 +420,21 @@ func (s *ComponentServer) runtimeForGateway(ctx context.Context, identity compon
 	cs := &rows.Items[0]
 	indexedUID := cs.UID
 	if err := s.Client.Get(ctx, client.ObjectKeyFromObject(cs), cs); err != nil {
-		return nil, nil, err
+		return nil, nil, gatewayReadError(err)
 	}
 	if cs.UID != indexedUID || cs.RuntimeKey() != runtimeKey || !cs.DeletionTimestamp.IsZero() {
 		return nil, nil, connect.NewError(connect.CodeNotFound, "runtime is not available")
 	}
 	var site api.GiteaSite
 	if err := s.Client.Get(ctx, types.NamespacedName{Name: cs.Spec.Site.Name}, &site); err != nil {
-		return nil, nil, err
+		return nil, nil, gatewayReadError(err)
 	}
-	if site.UID != cs.Spec.Site.UID || !site.Spec.Enabled || string(site.Spec.Gateway.UID) != identity.UID || !site.DeletionTimestamp.IsZero() {
+	ready := gatewaySiteCondition(&site, types.UID(identity.UID))
+	if site.UID != cs.Spec.Site.UID || ready == nil || ready.Status == metav1.ConditionFalse {
 		return nil, nil, connect.NewError(connect.CodeNotFound, "runtime is not available")
+	}
+	if ready.Status != metav1.ConditionTrue {
+		return nil, nil, connect.NewError(connect.CodeUnavailable, "site identity verification is pending")
 	}
 	return cs, &site, nil
 }
@@ -402,38 +448,14 @@ func (s *ComponentServer) AuthorizeGateway(ctx context.Context, request *compone
 	if err != nil {
 		return nil, err
 	}
-	if open := request.GetOpenCode(); open != nil {
+	var runtimeKey string
+	switch value := request.Request.(type) {
+	case *componentv1.AuthorizeGatewayRequest_OpenCode:
+		open := value.OpenCode
 		if strings.TrimSpace(open.Code) == "" || strings.TrimSpace(open.RuntimeKey) == "" || strings.TrimSpace(open.EndpointId) == "" {
 			return nil, connect.NewError(connect.CodeInvalidArgument, "open code target is incomplete")
 		}
-		_, site, err := s.runtimeForGateway(ctx, identity, open.RuntimeKey)
-		if err != nil {
-			return gatewayDenied("runtime_unavailable"), nil
-		}
-		remote, err := s.Connections.ForSite(ctx, site)
-		if err != nil {
-			return nil, connect.NewError(connect.CodeUnavailable, err.Error()).WithCause(err)
-		}
-		result, err := remote.ValidateOpenToken(ctx, &codespacev1.ValidateOpenTokenRequest{Code: open.Code})
-		if err != nil {
-			return nil, connect.NewError(connect.CodeUnavailable, err.Error()).WithCause(err)
-		}
-		if allowed := result.GetAllowed(); allowed != nil {
-			if runtimeidentity.Key(string(site.UID), allowed.CodespaceId) != open.RuntimeKey || allowed.EndpointId != open.EndpointId {
-				return gatewayDenied("target_mismatch"), nil
-			}
-			if s.Activity != nil {
-				s.Activity.ObserveInteraction(string(site.UID), open.RuntimeKey, allowed.InteractionGeneration, time.Now())
-			}
-			return &componentv1.AuthorizeGatewayResponse{Allowed: true, SiteUid: string(site.UID), UserId: allowed.UserId, RuntimeKey: open.RuntimeKey, EndpointId: allowed.EndpointId}, nil
-		}
-		if denied := result.GetDenied(); denied != nil {
-			return gatewayDenied(denied.Category), nil
-		}
-		return nil, connect.NewError(connect.CodeInternal, "gitea returned an invalid open authorization outcome")
-	}
-	var runtimeKey string
-	switch value := request.Request.(type) {
+		runtimeKey = open.RuntimeKey
 	case *componentv1.AuthorizeGatewayRequest_PublicEndpoint:
 		runtimeKey = value.PublicEndpoint.RuntimeKey
 	case *componentv1.AuthorizeGatewayRequest_SshPublicKey:
@@ -447,7 +469,10 @@ func (s *ComponentServer) AuthorizeGateway(ctx context.Context, request *compone
 	}
 	cs, site, err := s.runtimeForGateway(ctx, identity, runtimeKey)
 	if err != nil {
-		return gatewayDenied("runtime_unavailable"), nil
+		if connect.CodeOf(err) == connect.CodeNotFound {
+			return gatewayDenied("runtime_unavailable"), nil
+		}
+		return nil, err
 	}
 	remote, err := s.Connections.ForSite(ctx, site)
 	if err != nil {
@@ -455,6 +480,25 @@ func (s *ComponentServer) AuthorizeGateway(ctx context.Context, request *compone
 	}
 	response := &componentv1.AuthorizeGatewayResponse{SiteUid: string(site.UID), RuntimeKey: runtimeKey}
 	switch value := request.Request.(type) {
+	case *componentv1.AuthorizeGatewayRequest_OpenCode:
+		open := value.OpenCode
+		result, err := remote.ValidateOpenToken(ctx, &codespacev1.ValidateOpenTokenRequest{Code: open.Code})
+		if err != nil {
+			return nil, connect.NewError(connect.CodeUnavailable, err.Error()).WithCause(err)
+		}
+		if allowed := result.GetAllowed(); allowed != nil {
+			if allowed.CodespaceId != cs.Spec.CodespaceID || allowed.EndpointId != open.EndpointId {
+				return gatewayDenied("target_mismatch"), nil
+			}
+			if s.Activity != nil {
+				s.Activity.ObserveInteraction(string(site.UID), open.RuntimeKey, allowed.InteractionGeneration, time.Now())
+			}
+			return &componentv1.AuthorizeGatewayResponse{Allowed: true, SiteUid: string(site.UID), UserId: allowed.UserId, RuntimeKey: open.RuntimeKey, EndpointId: allowed.EndpointId}, nil
+		}
+		if denied := result.GetDenied(); denied != nil {
+			return gatewayDenied(denied.Category), nil
+		}
+		return nil, connect.NewError(connect.CodeInternal, "gitea returned an invalid open authorization outcome")
 	case *componentv1.AuthorizeGatewayRequest_PublicEndpoint:
 		result, err := remote.ValidatePublicEndpoint(ctx, &codespacev1.ValidatePublicEndpointRequest{CodespaceId: cs.Spec.CodespaceID, EndpointId: value.PublicEndpoint.EndpointId})
 		if err != nil {
@@ -519,9 +563,9 @@ func (s *ComponentServer) IssueAgentAccess(ctx context.Context, request *compone
 		return nil, err
 	}
 	// Tickets use live reads; snapshots may lag a stop or Pod replacement.
-	route, err := s.route(ctx, s.Client, cs, site, types.UID(identity.UID))
+	route, err := runtimeRoute(ctx, s.Client, cs, site)
 	if err != nil {
-		return nil, err
+		return nil, gatewayReadError(err)
 	}
 	if route == nil {
 		return nil, connect.NewError(connect.CodeFailedPrecondition, "runtime access target is unavailable")

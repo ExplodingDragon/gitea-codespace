@@ -9,8 +9,9 @@ for system design decisions.
 
 Use the Go version declared in [`go.mod`](go.mod) and the Node.js and pnpm
 versions selected by the [platform CI workflow](.github/workflows/ci.yml).
-Kubernetes resource validation also needs Helm; deployment and E2E workflows
-need `kubectl`. Image builds need a Docker-compatible container tool.
+Install Helm and ShellCheck for `make lint` to validate Kubernetes resources
+and workflow commands. Deployment and E2E workflows also need `kubectl`, and
+image builds need a Docker-compatible container tool.
 
 ```sh
 make install-tools
@@ -19,8 +20,7 @@ pnpm --dir web exec playwright install chromium
 ```
 
 `make install-tools` installs the pinned Go-based generators and checkers used
-by CI. Install Go, Node.js, pnpm, Helm, and ShellCheck separately before running
-validation. ShellCheck enables actionlint's checks of workflow shell commands.
+by CI.
 
 ## Repository layout
 

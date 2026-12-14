@@ -72,12 +72,8 @@ func (c *SiteCoordinator) reportSite(ctx context.Context, name string, uid types
 		})
 	}
 	defer func() { queue.ShutDown(); workers.Wait() }()
-	var changes <-chan struct{}
-	if c.Changes != nil {
-		var unsubscribe func()
-		changes, unsubscribe = c.Changes.Subscribe(uid)
-		defer unsubscribe()
-	}
+	changes, unsubscribe := c.Changes.Subscribe(uid)
+	defer unsubscribe()
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	var metadataAt time.Time

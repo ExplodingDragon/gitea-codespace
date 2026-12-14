@@ -17,8 +17,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-func TestKubernetesE2EManagerFailover(t *testing.T) {
-	cluster := newE2ECluster(t, 3*time.Minute)
+func verifyManagerFailover(t *testing.T, cluster *e2eCluster) {
+	t.Helper()
 	workloadKey := types.NamespacedName{Namespace: cluster.managementNamespace, Name: requireE2EEnvironment(t, "CODESPACE_E2E_MANAGER_NAME")}
 	leaseKey := types.NamespacedName{Namespace: cluster.managementNamespace, Name: "codespace-manager"}
 

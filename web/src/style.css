@@ -198,8 +198,15 @@ th {
   color: #57606a;
   background: #f6f8fa;
 }
-.runtime-table {
+.table-scroll table:not(:has(.empty)) {
   min-width: 800px;
+}
+.table-scroll th,
+.component-role {
+  white-space: nowrap;
+}
+.component-address {
+  min-width: 280px;
 }
 .table-actions {
   width: 1%;
@@ -322,6 +329,9 @@ th {
   }
   .content {
     padding: 20px 16px;
+  }
+  .table-scroll table:has(.empty) thead {
+    display: none;
   }
   .form-grid {
     grid-template-columns: minmax(0, 1fr);

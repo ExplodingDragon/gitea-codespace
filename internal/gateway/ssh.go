@@ -431,7 +431,7 @@ func (s *sshServer) reserveTransport() (func(), bool) {
 	if s.access == nil {
 		return func() {}, true
 	}
-	reservation, status := s.access.ReserveRequest()
+	reservation, status := s.access.reserveRequest("")
 	if status != 0 {
 		return nil, false
 	}

@@ -37,13 +37,12 @@ type accessController struct {
 	Config accessConfig
 	cache  *gatewayAccessCache
 
-	mu                 sync.Mutex
-	totalInflight      int
-	validationInflight int
-	sessionInflight    map[string]int
-	publicEndpoint     map[gatewayPublicEndpointKey]int
-	publicIP           map[string]int
-	validationCalls    map[gatewayAuthorizationKey]*gatewayValidationCall
+	mu              sync.Mutex
+	totalInflight   int
+	sessionInflight map[string]int
+	publicEndpoint  map[gatewayPublicEndpointKey]int
+	publicIP        map[string]int
+	validationCalls map[gatewayAuthorizationKey]*gatewayValidationCall
 }
 
 type gatewayValidationCall struct {
@@ -145,7 +144,7 @@ func (c *accessController) reservePublic(siteUID, runtimeKey, endpointID, ip str
 	return &gatewayPublicReservation{controller: c, key: key, ip: ip}, 0
 }
 
-func (c *accessController) ReserveRequest() (*gatewayRequestReservation, int) {
+func (c *accessController) reserveRequest(sessionID string) (*gatewayRequestReservation, int) {
 	if c == nil {
 		return nil, http.StatusServiceUnavailable
 	}
@@ -155,25 +154,13 @@ func (c *accessController) ReserveRequest() (*gatewayRequestReservation, int) {
 	if c.totalInflight >= c.Config.MaxInflightTotal {
 		return nil, http.StatusServiceUnavailable
 	}
-	c.totalInflight++
-	return &gatewayRequestReservation{controller: c}, 0
-}
-
-func (c *accessController) reserveSessionRequest(sessionID string) (*gatewayRequestReservation, int) {
-	if c == nil {
-		return nil, http.StatusServiceUnavailable
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if c.totalInflight >= c.Config.MaxInflightTotal {
-		return nil, http.StatusServiceUnavailable
-	}
-	if c.sessionInflight[sessionID] >= c.Config.MaxInflightPerSession {
-		return nil, http.StatusTooManyRequests
+	if sessionID != "" {
+		if c.sessionInflight[sessionID] >= c.Config.MaxInflightPerSession {
+			return nil, http.StatusTooManyRequests
+		}
+		c.sessionInflight[sessionID]++
 	}
 	c.totalInflight++
-	c.sessionInflight[sessionID]++
 	return &gatewayRequestReservation{controller: c, sessionID: sessionID}, 0
 }
 
@@ -208,74 +195,11 @@ func (r *gatewayRequestReservation) Release() {
 	})
 }
 
-func (c *accessController) ValidatePublicEndpoint(
-	ctx context.Context,
-	siteUID string,
-	runtimeKey string,
-	endpointID string,
-	now time.Time,
-	validate func(context.Context) (gatewayAccessDecision, error),
-) (gatewayAccessDecision, bool, error) {
-	key := gatewayAuthorizationKey{
-		kind:       gatewayAuthorizationKindPublic,
-		siteUID:    siteUID,
-		runtimeKey: runtimeKey,
-		endpointID: endpointID,
+func (session gatewaySession) authorizationKey(endpointID string) gatewayAuthorizationKey {
+	return gatewayAuthorizationKey{
+		kind: gatewayAuthorizationKindEndpoint, siteUID: session.siteUID,
+		userID: session.userID, runtimeKey: session.runtimeKey, endpointID: endpointID,
 	}
-	return c.validateAccess(ctx, key, now, validate)
-}
-
-func (c *accessController) validateEndpointSession(
-	ctx context.Context,
-	siteUID string,
-	userID int64,
-	runtimeKey string,
-	endpointID string,
-	now time.Time,
-	validate func(context.Context) (gatewayAccessDecision, error),
-) (gatewayAccessDecision, bool, error) {
-	key := gatewayAuthorizationKey{
-		kind:       gatewayAuthorizationKindEndpoint,
-		siteUID:    siteUID,
-		userID:     userID,
-		runtimeKey: runtimeKey,
-		endpointID: endpointID,
-	}
-	return c.validateAccess(ctx, key, now, validate)
-}
-
-func (c *accessController) revalidatePublicEndpoint(
-	ctx context.Context,
-	siteUID string,
-	runtimeKey string,
-	endpointID string,
-	validate func(context.Context) (gatewayAccessDecision, error),
-) (gatewayAccessDecision, bool, error) {
-	key := gatewayAuthorizationKey{
-		kind:       gatewayAuthorizationKindPublic,
-		siteUID:    siteUID,
-		runtimeKey: runtimeKey,
-		endpointID: endpointID,
-	}
-	return c.validateAccessUncached(ctx, key, validate)
-}
-
-func (c *accessController) RevalidateEndpointSession(
-	ctx context.Context,
-	siteUID string,
-	userID int64,
-	runtimeKey string,
-	endpointID string,
-	validate func(context.Context) (gatewayAccessDecision, error),
-) (gatewayAccessDecision, bool, error) {
-	key := gatewayAuthorizationKey{
-		kind:       gatewayAuthorizationKindEndpoint,
-		siteUID:    siteUID,
-		userID:     userID,
-		runtimeKey: runtimeKey,
-		endpointID: endpointID,
-	}
-	return c.validateAccessUncached(ctx, key, validate)
 }
 
 func (c *accessController) validateAccess(
@@ -283,9 +207,9 @@ func (c *accessController) validateAccess(
 	key gatewayAuthorizationKey,
 	now time.Time,
 	validate func(context.Context) (gatewayAccessDecision, error),
-) (gatewayAccessDecision, bool, error) {
+) (gatewayAccessDecision, error) {
 	if c.cache.IsAllowed(key, now) {
-		return gatewayAccessDecision{Allowed: true}, false, nil
+		return gatewayAccessDecision{Allowed: true}, nil
 	}
 	return c.validateAccessUncached(ctx, key, func(ctx context.Context) (gatewayAccessDecision, error) {
 		decision, err := validate(ctx)
@@ -300,10 +224,10 @@ func (c *accessController) validateAccessUncached(
 	ctx context.Context,
 	key gatewayAuthorizationKey,
 	validate func(context.Context) (gatewayAccessDecision, error),
-) (gatewayAccessDecision, bool, error) {
-	call, leader, ok := c.beginValidation(key)
-	if !ok {
-		return gatewayAccessDecision{}, true, errGatewayAccessLimitReached
+) (gatewayAccessDecision, error) {
+	call, leader := c.beginValidation(key)
+	if call == nil {
+		return gatewayAccessDecision{}, errGatewayAccessLimitReached
 	}
 	if leader {
 		// A shared lookup outlives any individual request, but remains bounded.
@@ -316,26 +240,25 @@ func (c *accessController) validateAccessUncached(
 	}
 	select {
 	case <-call.done:
-		return call.decision, false, call.err
+		return call.decision, call.err
 	case <-ctx.Done():
-		return gatewayAccessDecision{}, false, ctx.Err()
+		return gatewayAccessDecision{}, ctx.Err()
 	}
 }
 
-func (c *accessController) beginValidation(key gatewayAuthorizationKey) (*gatewayValidationCall, bool, bool) {
+func (c *accessController) beginValidation(key gatewayAuthorizationKey) (*gatewayValidationCall, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	if call := c.validationCalls[key]; call != nil {
-		return call, false, true
+		return call, false
 	}
-	if c.validationInflight >= c.Config.ValidationMaxInflight {
-		return nil, false, false
+	if len(c.validationCalls) >= c.Config.ValidationMaxInflight {
+		return nil, false
 	}
 	call := &gatewayValidationCall{done: make(chan struct{})}
 	c.validationCalls[key] = call
-	c.validationInflight++
-	return call, true, true
+	return call, true
 }
 
 func (c *accessController) finishValidation(
@@ -350,7 +273,10 @@ func (c *accessController) finishValidation(
 	call.decision = decision
 	call.err = err
 	delete(c.validationCalls, key)
-	c.validationInflight--
+	if err == nil && !decision.Allowed {
+		// Only a confirmed denial supersedes a cached approval.
+		c.cache.Invalidate(key)
+	}
 	close(call.done)
 }
 
@@ -388,34 +314,29 @@ func (c *gatewayAccessCache) MarkAllowed(key gatewayAuthorizationKey, now time.T
 	defer c.mu.Unlock()
 
 	if _, exists := c.allowed[key]; !exists && c.maxKeys > 0 && len(c.allowed) >= c.maxKeys {
-		c.pruneExpiredLocked(now)
+		var oldestKey gatewayAuthorizationKey
+		var oldest time.Time
+		for k, expires := range c.allowed {
+			if !now.Before(expires) {
+				delete(c.allowed, k)
+			} else if oldest.IsZero() || expires.Before(oldest) {
+				oldestKey, oldest = k, expires
+			}
+		}
 		if len(c.allowed) >= c.maxKeys {
-			c.pruneOldestLocked()
+			delete(c.allowed, oldestKey)
 		}
 	}
 	c.allowed[key] = now.Add(c.ttl)
 }
 
-func (c *gatewayAccessCache) pruneExpiredLocked(now time.Time) {
-	for key, expires := range c.allowed {
-		if expires.IsZero() || !now.Before(expires) {
-			delete(c.allowed, key)
-		}
+func (c *gatewayAccessCache) Invalidate(key gatewayAuthorizationKey) {
+	if c == nil {
+		return
 	}
-}
-
-func (c *gatewayAccessCache) pruneOldestLocked() {
-	var oldestKey gatewayAuthorizationKey
-	var oldest time.Time
-	for key, expires := range c.allowed {
-		if oldest.IsZero() || expires.Before(oldest) {
-			oldestKey = key
-			oldest = expires
-		}
-	}
-	if !oldest.IsZero() {
-		delete(c.allowed, oldestKey)
-	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.allowed, key)
 }
 
 func decrementGatewayCounter[K comparable](values map[K]int, key K) {

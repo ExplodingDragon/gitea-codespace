@@ -3,3 +3,10 @@
 export function cloneFormValue<T extends object>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
 }
+
+export function splitFormList(text: string): string[] {
+  return text
+    .split(/[\n,]/)
+    .map((value) => value.trim())
+    .filter(Boolean);
+}

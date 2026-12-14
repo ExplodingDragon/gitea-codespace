@@ -61,7 +61,7 @@ func handleGatewayPortOpen(writer http.ResponseWriter, request *http.Request, se
 		writeGatewayNotFound(writer, request, "Codespace port")
 		return
 	}
-	reservation, limitStatus := access.ReserveRequest()
+	reservation, limitStatus := access.reserveRequest("")
 	if limitStatus != 0 {
 		writeGatewayError(writer, request, http.StatusServiceUnavailable, "Gateway is busy", "Try opening the port again shortly.", "gateway capacity unavailable")
 		return
@@ -150,10 +150,10 @@ func handleGatewayPortOpen(writer http.ResponseWriter, request *http.Request, se
 }
 
 func authorizePortOpen(writer http.ResponseWriter, request *http.Request, access *accessController, controlPlane gatewayControlPlaneClient, session gatewaySession, endpointID string) bool {
-	decision, full, err := access.validateEndpointSession(request.Context(), session.siteUID, session.userID, session.runtimeKey, endpointID, time.Now(), func(ctx context.Context) (gatewayAccessDecision, error) {
+	decision, err := access.validateAccess(request.Context(), session.authorizationKey(endpointID), time.Now(), func(ctx context.Context) (gatewayAccessDecision, error) {
 		return controlPlane.RevalidateEndpointSession(ctx, session.siteUID, session.userID, session.runtimeKey, endpointID)
 	})
-	if err != nil || full {
+	if err != nil {
 		writeGatewayError(writer, request, http.StatusServiceUnavailable, "Authorization is unavailable", "Try opening the port again shortly.", "port authorization unavailable")
 		return false
 	}

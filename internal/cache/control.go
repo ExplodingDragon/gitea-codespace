@@ -11,23 +11,17 @@ import (
 	configpkg "gitea.dev/codespace/internal/config"
 )
 
-// Control is the Manager-owned control boundary used by a registry cache.
-//
-// The cache deliberately receives business operations rather than storage
-// access. Manager is responsible for leases, revisions, credentials and
-// conditional updates; the cache only serves registry traffic and performs
-// storage maintenance with the grants it receives.
+// Control lets Manager coordinate writer leases and cleanup grants in Kubernetes.
+// The registry accesses storage directly while its permit is valid.
 type Control interface {
-	GetCache(context.Context, string) (ControlConfig, error)
-	ClaimCache(context.Context, string) (Owner, error)
+	ClaimCache(context.Context, Owner) (Claim, error)
 	HeartbeatCache(context.Context, Owner, Status) (time.Time, error)
-	ReleaseCache(context.Context, Owner) error
+	ReleaseCache(Owner)
 	BeginCacheGC(context.Context, Owner, bool) (GCGrant, error)
-	CompleteCacheGC(context.Context, GCGrant) error
+	CompleteCacheGC(context.Context, Owner, GCGrant) error
 }
 
 // Session is the Manager-approved scope for one registry credential.
-// It is intentionally returned only after the cache ID has been checked.
 type Session struct {
 	CacheID   string                `json:"cache_id"`
 	Namespace string                `json:"namespace"`
@@ -35,21 +29,19 @@ type Session struct {
 	ExpiresAt time.Time             `json:"expires_at"`
 }
 
-// ControlConfig contains the only state a cache needs to start serving.
-// RegistryKey is the Distribution HTTP secret and is never persisted by the
-// cache process.
-type ControlConfig struct {
-	Config      configpkg.CacheConfig
-	RegistryKey string
-	TokenKey    []byte
+// Owner identifies one registry writer across control stream reconnects.
+type Owner struct {
+	CacheID string
+	ID      string
 }
 
-// Owner is an opaque Manager lease handle. The cache must return it
-// unchanged for heartbeats and release; it cannot create or extend a lease.
-type Owner struct {
-	CacheID   string
-	ID        string
-	ExpiresAt time.Time
+// Claim pairs Manager configuration and mounted keys with a single stream's permit.
+type Claim struct {
+	Config       configpkg.CacheConfig
+	RegistryKey  string
+	TokenKey     []byte
+	Disconnected <-chan error
+	ExpiresAt    time.Time
 }
 
 // Status is the small, manager-visible status snapshot for one cache.

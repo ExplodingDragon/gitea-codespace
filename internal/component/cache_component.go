@@ -6,74 +6,92 @@ package component
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
 	"time"
-	"uuid"
 
+	"connectrpc.com/connect/v2"
 	cachepkg "gitea.dev/codespace/internal/cache"
 	componentv1 "gitea.dev/codespace/internal/rpc/component/v1"
 	"gitea.dev/codespace/internal/rpc/component/v1/componentv1connect"
 )
 
+const cacheControlAckTimeout = 5 * time.Second
+
 type cacheControlStream interface {
 	Send(*componentv1.CacheControlRequest) error
 	Receive() (*componentv1.CacheControlResponse, error)
-	Close() error
 }
 
-// CacheComponentClient multiplexes configuration, ownership heartbeats, and
-// cleanup grants over one long-lived Manager control stream.
+// CacheComponentClient uses one ordered sequence across control connections.
+// A registry keeps its writer ID even when its Manager connection changes.
 type CacheComponentClient struct {
 	Client          componentv1connect.ComponentServiceClient `json:"-"`
 	SecretDirectory string                                    `json:"-"`
 
-	mu           sync.Mutex
-	sendMu       sync.Mutex
-	cancelStream context.CancelFunc
-	stream       cacheControlStream
-	cacheID      string
-	sessionID    string
-	sequence     uint64
-	config       cachepkg.ControlConfig
-	permitUntil  time.Time
-	streamErr    error
-	ready        chan struct{}
-	waiters      map[uint64]chan *componentv1.CacheControlResponse
-	sent         map[uint64]time.Time
+	mu       sync.Mutex
+	active   *cacheConnection
+	sequence uint64
 }
 
-func (c *CacheComponentClient) failLocked(err error) {
-	if c.stream != nil && c.streamErr == nil {
-		if c.cancelStream != nil {
-			c.cancelStream()
-		} else {
-			_ = c.stream.Close()
-		}
-	}
-	c.streamErr = err
-	clear(c.sent)
-	for sequence, waiter := range c.waiters {
-		close(waiter)
-		delete(c.waiters, sequence)
-	}
-	select {
-	case <-c.ready:
-	default:
-		close(c.ready)
-	}
+type cacheConnection struct {
+	owner    cachepkg.Owner
+	revision int64
+	stream   cacheControlStream
+	ctx      context.Context
+	cancel   context.CancelCauseFunc
+	sendMu   sync.Mutex
+	mu       sync.Mutex
+	waiters  map[uint64]chan *componentv1.CacheControlResponse
 }
 
-func (c *CacheComponentClient) start(ctx context.Context, id string) error {
+// ClaimCache opens a new stream. Only the service loop replaces connections;
+// maintenance uses the current connection and never acquires a lease itself.
+func (c *CacheComponentClient) ClaimCache(ctx context.Context, owner cachepkg.Owner) (cachepkg.Claim, error) {
+	var claim cachepkg.Claim
 	c.mu.Lock()
-	if c.stream != nil && c.streamErr == nil {
-		defer c.mu.Unlock()
-		if c.cacheID != id {
-			return fmt.Errorf("cache control client is already bound to %q", c.cacheID)
+	if c.active != nil {
+		c.active.cancel(context.Canceled)
+		c.active = nil
+	}
+	c.sequence++
+	sequence := c.sequence
+	c.mu.Unlock()
+
+	streamCtx, cancel := context.WithCancelCause(ctx)
+	defer func() {
+		if claim.Disconnected == nil {
+			cancel(context.Canceled)
 		}
-		return nil
+	}()
+	stream, err := c.Client.CacheControl(streamCtx)
+	if err != nil {
+		return cachepkg.Claim{}, err
+	}
+	sent := time.Now()
+	timer := time.AfterFunc(cacheControlAckTimeout, func() { cancel(context.DeadlineExceeded) })
+	defer timer.Stop()
+	if err := stream.Send(&componentv1.CacheControlRequest{SessionId: owner.ID, Sequence: sequence}); err != nil && !errors.Is(err, io.EOF) {
+		return cachepkg.Claim{}, fmt.Errorf("send cache claim %d: %w", sequence, err)
+	}
+	response, err := stream.Receive()
+	if !timer.Stop() {
+		return cachepkg.Claim{}, fmt.Errorf("cache claim %d: %w", sequence, context.DeadlineExceeded)
+	}
+	if err != nil {
+		return cachepkg.Claim{}, fmt.Errorf("cache claim %d: %w", sequence, err)
+	}
+	deadline := sent.Add(time.Duration(response.PermitValidForMilliseconds)*time.Millisecond - time.Second)
+	if response.Sequence != sequence || response.Config.GetId() != owner.CacheID || !response.Config.GetEnabled() || !time.Now().Before(deadline) {
+		return cachepkg.Claim{}, connect.NewError(connect.CodeFailedPrecondition, "cache claim is not valid")
+	}
+	claim.Config, err = cacheConfigFromProto(response.Config)
+	if err != nil {
+		return cachepkg.Claim{}, err
 	}
 	directory := c.SecretDirectory
 	if directory == "" {
@@ -81,258 +99,136 @@ func (c *CacheComponentClient) start(ctx context.Context, id string) error {
 	}
 	registryKey, err := os.ReadFile(filepath.Join(directory, "registry-key"))
 	if err != nil {
-		c.mu.Unlock()
-		return fmt.Errorf("read cache registry key: %w", err)
+		return cachepkg.Claim{}, err
 	}
-	tokenKey, err := os.ReadFile(filepath.Join(directory, "token-key"))
+	claim.RegistryKey = string(registryKey)
+	claim.TokenKey, err = os.ReadFile(filepath.Join(directory, "token-key"))
 	if err != nil {
-		c.mu.Unlock()
-		return fmt.Errorf("read cache token key: %w", err)
+		return cachepkg.Claim{}, err
 	}
-	streamCtx, cancel := context.WithCancel(ctx)
-	timeout := time.AfterFunc(componentRequestTimeout, cancel)
-	defer timeout.Stop()
-	stream, err := c.Client.CacheControl(streamCtx)
-	if err != nil {
-		cancel()
-		c.mu.Unlock()
-		return err
-	}
-	c.stream, c.cacheID, c.sessionID = stream, id, uuid.NewV4().String()
-	c.cancelStream = cancel
-	c.sequence, c.config, c.streamErr = 1, cachepkg.ControlConfig{RegistryKey: string(registryKey), TokenKey: append([]byte(nil), tokenKey...)}, nil
-	c.ready = make(chan struct{})
-	c.waiters = make(map[uint64]chan *componentv1.CacheControlResponse)
-	c.sent = map[uint64]time.Time{1: time.Now()}
-	if err := stream.Send(&componentv1.CacheControlRequest{SessionId: c.sessionID, Sequence: c.sequence}); err != nil {
-		c.failLocked(err)
-		c.mu.Unlock()
-		return err
-	}
-	c.mu.Unlock()
-	go c.receive(ctx, stream, directory)
-	return nil
-}
-
-func (c *CacheComponentClient) receive(ctx context.Context, stream cacheControlStream, directory string) {
-	for {
-		response, err := stream.Receive()
-		c.mu.Lock()
-		if c.stream != stream {
-			c.mu.Unlock()
-			return
-		}
+	if claim.Config.Storage.Driver == "s3" {
+		access, err := os.ReadFile(filepath.Join(directory, "s3-access-key"))
 		if err != nil {
-			c.failLocked(err)
-			c.mu.Unlock()
-			return
+			return cachepkg.Claim{}, err
 		}
-		if response == nil || response.PermitValidForMilliseconds < 0 || response.Sequence > c.sequence {
-			c.failLocked(fmt.Errorf("manager returned an invalid cache control response"))
-			c.mu.Unlock()
-			return
+		secret, err := os.ReadFile(filepath.Join(directory, "s3-secret-key"))
+		if err != nil {
+			return cachepkg.Claim{}, err
 		}
-		if sent, ok := c.sent[response.Sequence]; ok && response.PermitValidForMilliseconds > 0 {
-			delete(c.sent, response.Sequence)
-			deadline := sent.Add(time.Duration(response.PermitValidForMilliseconds)*time.Millisecond - time.Second)
-			if !time.Now().Before(deadline) {
-				c.failLocked(fmt.Errorf("cache control acknowledgment arrived after its permit expired"))
-				c.mu.Unlock()
-				return
-			}
-			if deadline.After(c.permitUntil) {
-				c.permitUntil = deadline
-			}
-		}
-		if response.Config != nil {
-			config, configErr := cacheConfigFromProto(response.Config)
-			if configErr == nil && config.Storage.Driver == "s3" {
-				accessKey, accessErr := os.ReadFile(filepath.Join(directory, "s3-access-key"))
-				secretKey, secretErr := os.ReadFile(filepath.Join(directory, "s3-secret-key"))
-				if accessErr != nil || secretErr != nil {
-					configErr = fmt.Errorf("read cache S3 credentials")
-				} else {
-					config.Storage.S3.AccessKey, config.Storage.S3.SecretKey = string(accessKey), string(secretKey)
-				}
-			}
-			if configErr == nil {
-				configErr = config.Validate()
-			}
-			if configErr != nil {
-				c.failLocked(configErr)
-				c.mu.Unlock()
-				return
-			}
-			c.config.Config = config
-			select {
-			case <-c.ready:
-			default:
-				close(c.ready)
-			}
-		}
-		if waiter := c.waiters[response.Sequence]; waiter != nil && response.PermitValidForMilliseconds > 0 {
-			delete(c.waiters, response.Sequence)
-			waiter <- response
-			close(waiter)
-		}
-		c.mu.Unlock()
-		select {
-		case <-ctx.Done():
-			c.mu.Lock()
-			if c.stream == stream {
-				c.failLocked(ctx.Err())
-			}
-			c.mu.Unlock()
-			return
-		default:
-		}
+		claim.Config.Storage.S3.AccessKey, claim.Config.Storage.S3.SecretKey = string(access), string(secret)
 	}
-}
-
-// GetCache waits for the current Manager configuration and execution permit.
-func (c *CacheComponentClient) GetCache(ctx context.Context, id string) (cachepkg.ControlConfig, error) {
-	if err := c.start(ctx, id); err != nil {
-		return cachepkg.ControlConfig{}, fmt.Errorf("start cache control: %w", err)
+	if err := claim.Config.Validate(); err != nil {
+		return cachepkg.Claim{}, err
+	}
+	conn := &cacheConnection{
+		owner: owner, revision: claim.Config.Revision,
+		ctx: streamCtx, cancel: cancel, stream: stream,
+		waiters: make(map[uint64]chan *componentv1.CacheControlResponse),
 	}
 	c.mu.Lock()
-	ready := c.ready
+	c.active = conn
 	c.mu.Unlock()
-	timer := time.NewTimer(componentRequestTimeout)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return cachepkg.ControlConfig{}, ctx.Err()
-	case <-timer.C:
-		c.mu.Lock()
-		if c.ready == ready {
-			c.failLocked(context.DeadlineExceeded)
+	disconnected := make(chan error, 1)
+	go func() {
+		conn.cancel(conn.receive())
+		disconnected <- context.Cause(streamCtx)
+		_ = stream.Close()
+	}()
+	claim.ExpiresAt, claim.Disconnected = deadline, disconnected
+	return claim, nil
+}
+
+func (conn *cacheConnection) receive() error {
+	for {
+		response, err := conn.stream.Receive()
+		if err != nil {
+			return err
 		}
-		c.mu.Unlock()
-		return cachepkg.ControlConfig{}, fmt.Errorf("wait for cache configuration: %w", context.DeadlineExceeded)
-	case <-ready:
+		if config := response.Config; config != nil && (!config.Enabled || config.Revision != conn.revision || config.Id != conn.owner.CacheID) {
+			return connect.NewError(connect.CodeFailedPrecondition, "cache configuration changed")
+		}
+		if response.PermitValidForMilliseconds <= 0 {
+			continue
+		}
+		conn.mu.Lock()
+		waiter := conn.waiters[response.Sequence]
+		delete(conn.waiters, response.Sequence)
+		conn.mu.Unlock()
+		if waiter != nil {
+			waiter <- response
+		}
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.streamErr != nil {
-		return cachepkg.ControlConfig{}, fmt.Errorf("cache control: %w", c.streamErr)
-	}
-	if !time.Now().Before(c.permitUntil) {
-		c.failLocked(fmt.Errorf("cache control permit expired"))
-		return cachepkg.ControlConfig{}, fmt.Errorf("cache control permit expired")
-	}
-	return c.config, nil
 }
 
-// ClaimCache returns the ownership established by the active control stream.
-func (c *CacheComponentClient) ClaimCache(ctx context.Context, id string) (cachepkg.Owner, error) {
-	if _, err := c.GetCache(ctx, id); err != nil {
-		return cachepkg.Owner{}, err
-	}
+func (c *CacheComponentClient) send(ctx context.Context, owner cachepkg.Owner, request *componentv1.CacheControlRequest) (*componentv1.CacheControlResponse, time.Time, error) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	return cachepkg.Owner{CacheID: id, ID: c.sessionID, ExpiresAt: c.permitUntil}, nil
-}
-
-func (c *CacheComponentClient) send(ctx context.Context, request *componentv1.CacheControlRequest) (*componentv1.CacheControlResponse, error) {
-	c.sendMu.Lock()
-	defer c.sendMu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return nil, err
+	conn := c.active
+	c.mu.Unlock()
+	if conn == nil || conn.owner != owner {
+		return nil, time.Time{}, fmt.Errorf("cache control connection is unavailable")
 	}
+	// Assign sequence numbers in wire order, but allow a heartbeat to be
+	// sent while maintenance is waiting for its own acknowledgment.
+	conn.sendMu.Lock()
 	c.mu.Lock()
-	if c.stream == nil || c.streamErr != nil || !time.Now().Before(c.permitUntil) {
+	if err := context.Cause(conn.ctx); err != nil {
 		c.mu.Unlock()
-		return nil, fmt.Errorf("cache control permit expired")
+		conn.sendMu.Unlock()
+		return nil, time.Time{}, err
 	}
 	c.sequence++
-	request.SessionId, request.Sequence = c.sessionID, c.sequence
+	request.SessionId, request.Sequence = owner.ID, c.sequence
+	c.mu.Unlock()
 	waiter := make(chan *componentv1.CacheControlResponse, 1)
-	c.waiters[c.sequence] = waiter
-	if c.sent == nil {
-		c.sent = make(map[uint64]time.Time)
-	}
-	c.sent[c.sequence] = time.Now()
-	stream, cancelStream, deadline := c.stream, c.cancelStream, c.permitUntil
-	c.mu.Unlock()
-	if timeout := time.Now().Add(componentRequestTimeout); timeout.Before(deadline) {
-		deadline = timeout
-	}
-	waitCtx, cancel := context.WithDeadline(ctx, deadline)
-	defer cancel()
-	stopSend := context.AfterFunc(waitCtx, func() {
-		if cancelStream != nil {
-			cancelStream()
-		} else {
-			_ = stream.Close()
-		}
-	})
-	defer stopSend()
-	err := stream.Send(request)
-	stopSend()
-	c.mu.Lock()
-	if err != nil {
-		c.failLocked(err)
-	}
-	c.mu.Unlock()
-	if err != nil {
-		return nil, err
-	}
+	conn.mu.Lock()
+	conn.waiters[request.Sequence] = waiter
+	conn.mu.Unlock()
 	defer func() {
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		if c.waiters[request.Sequence] == waiter {
-			delete(c.waiters, request.Sequence)
-		}
-		delete(c.sent, request.Sequence)
+		conn.mu.Lock()
+		delete(conn.waiters, request.Sequence)
+		conn.mu.Unlock()
 	}()
+	sent := time.Now()
+	timer := time.AfterFunc(cacheControlAckTimeout, func() { conn.cancel(fmt.Errorf("cache request %d: %w", request.Sequence, context.DeadlineExceeded)) })
+	defer timer.Stop()
+	err := conn.stream.Send(request)
+	conn.sendMu.Unlock()
+	if err != nil && !errors.Is(err, io.EOF) {
+		conn.cancel(fmt.Errorf("send cache request %d: %w", request.Sequence, err))
+	}
 	select {
-	case <-waitCtx.Done():
-		if request.Maintenance == nil {
-			c.mu.Lock()
-			if c.stream == stream {
-				c.failLocked(waitCtx.Err())
-			}
-			c.mu.Unlock()
+	case <-ctx.Done():
+		return nil, time.Time{}, ctx.Err()
+	case <-conn.ctx.Done():
+		return nil, time.Time{}, context.Cause(conn.ctx)
+	case response := <-waiter:
+		deadline := sent.Add(time.Duration(response.PermitValidForMilliseconds)*time.Millisecond - time.Second)
+		if !timer.Stop() || !time.Now().Before(deadline) {
+			return nil, time.Time{}, context.DeadlineExceeded
 		}
-		return nil, waitCtx.Err()
-	case response, ok := <-waiter:
-		if !ok {
-			return nil, fmt.Errorf("cache control closed before the request was acknowledged")
-		}
-		return response, nil
+		return response, deadline, nil
 	}
 }
 
-// HeartbeatCache reports registry status and returns the renewed execution deadline.
-func (c *CacheComponentClient) HeartbeatCache(ctx context.Context, _ cachepkg.Owner, status cachepkg.Status) (time.Time, error) {
-	_, err := c.send(ctx, &componentv1.CacheControlRequest{Status: &componentv1.CacheStatus{
+func (c *CacheComponentClient) HeartbeatCache(ctx context.Context, owner cachepkg.Owner, status cachepkg.Status) (time.Time, error) {
+	_, deadline, err := c.send(ctx, owner, &componentv1.CacheControlRequest{Status: &componentv1.CacheStatus{
 		CacheBytes: status.CacheBytes, MirrorBytes: status.MirrorBytes, CleanupResult: status.CleanupResult,
 	}})
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.permitUntil, err
+	return deadline, err
 }
 
-// ReleaseCache closes the active control stream and its execution permit.
-func (c *CacheComponentClient) ReleaseCache(context.Context, cachepkg.Owner) error {
+func (c *CacheComponentClient) ReleaseCache(owner cachepkg.Owner) {
 	c.mu.Lock()
-	if c.stream == nil {
-		c.mu.Unlock()
-		return nil
+	defer c.mu.Unlock()
+	if c.active != nil && c.active.owner == owner {
+		c.active.cancel(context.Canceled)
+		c.active = nil
 	}
-	stream := c.stream
-	if c.cancelStream != nil {
-		c.cancelStream()
-	}
-	c.stream = nil
-	c.failLocked(context.Canceled)
-	c.mu.Unlock()
-	return stream.Close()
 }
 
 // BeginCacheGC obtains a time-bounded maintenance grant from Manager.
 func (c *CacheComponentClient) BeginCacheGC(ctx context.Context, owner cachepkg.Owner, startIfIdle bool) (cachepkg.GCGrant, error) {
-	response, err := c.send(ctx, &componentv1.CacheControlRequest{Maintenance: &componentv1.CacheControlRequest_BeginGc{BeginGc: &componentv1.CacheGCRequest{StartIfIdle: startIfIdle}}})
+	response, _, err := c.send(ctx, owner, &componentv1.CacheControlRequest{Maintenance: &componentv1.CacheControlRequest_BeginGc{BeginGc: &componentv1.CacheGCRequest{StartIfIdle: startIfIdle}}})
 	if err != nil {
 		return cachepkg.GCGrant{}, err
 	}
@@ -347,8 +243,8 @@ func (c *CacheComponentClient) BeginCacheGC(ctx context.Context, owner cachepkg.
 }
 
 // CompleteCacheGC releases a maintenance grant after cleanup.
-func (c *CacheComponentClient) CompleteCacheGC(ctx context.Context, grant cachepkg.GCGrant) error {
-	_, err := c.send(ctx, &componentv1.CacheControlRequest{Maintenance: &componentv1.CacheControlRequest_CompleteGc{CompleteGc: &componentv1.CacheGCComplete{GrantId: grant.ID}}})
+func (c *CacheComponentClient) CompleteCacheGC(ctx context.Context, owner cachepkg.Owner, grant cachepkg.GCGrant) error {
+	_, _, err := c.send(ctx, owner, &componentv1.CacheControlRequest{Maintenance: &componentv1.CacheControlRequest_CompleteGc{CompleteGc: &componentv1.CacheGCComplete{GrantId: grant.ID}}})
 	return err
 }
 

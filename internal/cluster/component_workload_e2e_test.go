@@ -22,7 +22,7 @@ import (
 )
 
 func TestKubernetesE2EComponentWorkloads(t *testing.T) {
-	cluster := newE2ECluster(t, 3*time.Minute)
+	cluster := newE2ECluster(t, 6*time.Minute)
 	namespace := cluster.managementNamespace
 	server := &AdminServer{Client: cluster.Client, Namespace: namespace}
 	suffix := uuid.NewV4().String()[:8]
@@ -49,8 +49,8 @@ func TestKubernetesE2EComponentWorkloads(t *testing.T) {
 			}
 		}
 		assert.Eventually(t, func() bool {
-			return apierrors.IsNotFound(cluster.Get(cleanup, types.NamespacedName{Namespace: namespace, Name: "cache-owner-" + cache.Name}, &coordinationv1.Lease{}))
-		}, 30*time.Second, time.Second)
+			return apierrors.IsNotFound(cluster.Get(cleanup, types.NamespacedName{Namespace: namespace, Name: cacheOwnerLeaseName(cache.Name)}, &coordinationv1.Lease{}))
+		}, cacheOwnerTTL+15*time.Second, time.Second)
 		for _, component := range []*api.CodespaceComponent{gateway, cache} {
 			assert.Eventually(t, func() bool {
 				return apierrors.IsNotFound(cluster.Get(cleanup, types.NamespacedName{Namespace: namespace, Name: component.Name + "-identity"}, &corev1.Secret{}))
@@ -83,21 +83,31 @@ func TestKubernetesE2EComponentWorkloads(t *testing.T) {
 		require.True(t, metav1.IsControlledBy(&identity, component))
 	}
 
+	// The Deployment, component status and writer Lease reconcile independently.
 	require.Eventually(t, func() bool {
-		var lease coordinationv1.Lease
-		if cluster.Get(cluster.ctx, types.NamespacedName{Namespace: namespace, Name: "cache-owner-" + cache.Name}, &lease) != nil || lease.Spec.RenewTime == nil {
+		items, err := server.listResources(cluster.ctx, "components")
+		if err != nil {
 			return false
 		}
-		return time.Since(lease.Spec.RenewTime.Time) < cacheOwnerTTL
-	}, time.Minute, time.Second)
-
-	items, err := server.listResources(cluster.ctx, "components")
-	require.NoError(t, err)
-	available := make(map[string]bool, 2)
-	for _, item := range items {
-		if item.Name == gateway.Name || item.Name == cache.Name {
-			available[item.Name] = item.Status.(adminComponentStatus).Available
+		var available int
+		for _, item := range items {
+			if (item.Name == gateway.Name || item.Name == cache.Name) && item.Status.(adminComponentStatus).Available {
+				available++
+			}
 		}
-	}
-	require.Equal(t, map[string]bool{gateway.Name: true, cache.Name: true}, available)
+		return available == 2
+	}, time.Minute, time.Second, "both components must be available before leader failover")
+
+	var lease coordinationv1.Lease
+	require.NoError(t, cluster.Get(cluster.ctx, types.NamespacedName{Namespace: namespace, Name: cacheOwnerLeaseName(cache.Name)}, &lease))
+	require.NotNil(t, lease.Spec.HolderIdentity)
+	holder := *lease.Spec.HolderIdentity
+	verifyManagerFailover(t, cluster)
+	switched := time.Now()
+	require.Eventually(t, func() bool {
+		var current coordinationv1.Lease
+		return cluster.Get(cluster.ctx, client.ObjectKeyFromObject(&lease), &current) == nil &&
+			current.Spec.HolderIdentity != nil && *current.Spec.HolderIdentity == holder &&
+			current.Spec.RenewTime != nil && current.Spec.RenewTime.Time.After(switched)
+	}, 20*time.Second, time.Second, "the existing Registry must renew with the new Manager")
 }
