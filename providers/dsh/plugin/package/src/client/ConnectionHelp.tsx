@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react'
-import { Button, IconCheckOutlineRegular, IconCopyOutlineRegular, Modal, Tooltip, writeClipboard } from '@deepseek-ai/dsh-client-ui-primitives'
+import { useCallback, useEffect, useState } from 'react'
+import { Button, IconCheckOutlineRegular, IconCopyOutlineRegular, Modal, Tooltip, writeClipboard } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { sshCommand } from '../connection.ts'
 import type { SSHConnection } from '../types.ts'
 import type { ConnectionKey } from './connection-locales.ts'
@@ -15,6 +15,9 @@ export function ConnectionHelp({ open, onClose, connection, t }: {
   useEffect(() => { setCopyStatus('idle') }, [open])
 
   const command = connection ? sshCommand(connection) : ''
+  const copyCommand = useCallback(() => {
+    void writeClipboard(command).then((success) => { setCopyStatus(success ? 'copied' : 'failed') })
+  }, [command])
 
   return <Modal open={open} onClose={onClose} title={t('help')} closeLabel={t('close')} className={css.dialog as string}>
     {!connection ? <p>{t('unavailable')}</p> : <>
@@ -27,9 +30,7 @@ export function ConnectionHelp({ open, onClose, connection, t }: {
             value={command} onFocus={(event) => { event.target.select() }} />
           <Tooltip label={t(copyStatus === 'copied' ? 'copied' : 'copy')} portal>
             <Button size="sm" variant="ghost" className={css.copy} aria-label={`${t('copy')} SSH`}
-              onClick={() => {
-                void writeClipboard(command).then((success) => { setCopyStatus(success ? 'copied' : 'failed') })
-              }}>
+              onClick={copyCommand}>
               {copyStatus === 'copied' ? <IconCheckOutlineRegular size={16} /> : <IconCopyOutlineRegular size={16} />}
             </Button>
           </Tooltip>

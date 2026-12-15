@@ -51,8 +51,8 @@ git -C "$work/source" apply "$source_root/codespace-integration.patch"
   [ "$(node -p "require('./package.json').packageManager")" = "pnpm@$DSH_PNPM_VERSION" ] || fail "DeepSeek Harness requires a different pnpm version"
   CI=1 pnpm install --frozen-lockfile
   if [ "$mode" = bundle ]; then
-    pnpm exec vitest run packages/bundle/web-app/tests/startup.spec.ts packages/bundle/web-app/tests/web-app.spec.ts packages/client/connection/tests/browser-auth.host.spec.ts
-    pnpm exec tsx scripts/build.ts --profile official --serial
+    pnpm exec vitest run packages/bundle/web-app/tests/startup.spec.ts packages/bundle/web-app/tests/web-app.spec.ts packages/host/authentication-token/tests/plugin.host.spec.ts
+    pnpm run build:official --serial
     pnpm exec tsx scripts/release/pack.ts --family dsh --out "$work/pack" --concurrency 8
     pnpm exec tsx scripts/release/pack.ts --family vendor --out "$work/vendor" --concurrency 8
   fi
@@ -62,7 +62,7 @@ git -C "$work/source" apply "$source_root/codespace-integration.patch"
   node "$source_root/plugin/integrate.mjs" "$work/source"
   pnpm install --filter @gitea/codespace-dsh --lockfile=false --prefer-offline
   pnpm exec tsx scripts/generate-typert.ts
-  pnpm exec tsc -b packages/codespace/codespace/tsconfig.host.json packages/codespace/codespace/tsconfig.client.json
+  pnpm exec tsc-compat -b packages/codespace/codespace/tsconfig.host.json packages/codespace/codespace/tsconfig.client.json
   pnpm exec oxlint packages/codespace/codespace/src packages/codespace/codespace/tests
   pnpm --dir packages/codespace/codespace run bundle
   pnpm exec vitest run packages/codespace/codespace/tests
