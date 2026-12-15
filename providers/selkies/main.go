@@ -26,8 +26,9 @@ type options struct {
 }
 
 type launchConfig struct {
-	Arguments   []string `json:"arguments"`
-	Application []string `json:"application,omitempty"`
+	Arguments   []string          `json:"arguments"`
+	Environment map[string]string `json:"environment,omitempty"`
+	Application []string          `json:"application,omitempty"`
 }
 
 var settingName = regexp.MustCompile(`^[a-z][a-z0-9_-]*$`)
@@ -88,7 +89,7 @@ func (o options) launch(address, adapter string) (launchConfig, error) {
 		"mode": "websockets", "enable-dual-mode": "false", "quarantine-xdg": "off",
 		"desktop": "false", "wm": "false",
 	}
-	cfg := launchConfig{Arguments: []string{"session"}}
+	cfg := launchConfig{Arguments: []string{"session"}, Environment: make(map[string]string)}
 	switch session := o.Session.(type) {
 	case string:
 		desktop := strings.TrimSpace(session)
@@ -125,7 +126,16 @@ func (o options) launch(address, adapter string) (launchConfig, error) {
 		if strings.ContainsRune(value, 0) {
 			return launchConfig{}, fmt.Errorf("settings.%s contains a NUL byte", name)
 		}
-		cfg.Arguments = append(cfg.Arguments, "--"+name+"="+value)
+		// The session starts gpu-probe without forwarding its command-line flags.
+		// Both the probe and the streaming server read these environment variables.
+		switch name {
+		case "auto-gpu":
+			cfg.Environment["SELKIES_AUTO_GPU"] = value
+		case "render-dri":
+			cfg.Environment["SELKIES_RENDER_DRI"] = value
+		default:
+			cfg.Arguments = append(cfg.Arguments, "--"+name+"="+value)
+		}
 	}
 	for _, name := range slices.Sorted(maps.Keys(fixed)) {
 		cfg.Arguments = append(cfg.Arguments, "--"+name+"="+fixed[name])
@@ -185,6 +195,11 @@ func run(mode string) error {
 	}
 	switch mode {
 	case "serve":
+		for name, value := range cfg.Environment {
+			if err := os.Setenv(name, value); err != nil {
+				return err
+			}
+		}
 		appRun := filepath.Join(root, "program/AppRun")
 		return syscall.Exec(appRun, append([]string{appRun}, cfg.Arguments...), os.Environ())
 	case "app":

@@ -3,4 +3,37 @@
 # SPDX-License-Identifier: MIT
 
 set -eu
-exec "${CODESPACE_WEB_IDE_PROGRAM_DIR:?}/lib/adapter" serve
+root=${CODESPACE_WEB_IDE_PROGRAM_DIR:?}
+
+# Explicit provider settings override the image's GPU selection in the adapter.
+export SELKIES_AUTO_GPU=${SELKIES_AUTO_GPU-${AUTO_GPU-true}}
+
+# Some images expose Mesa's driver without the JSON file GLVND needs to find it.
+needs_mesa_registration() {
+  for file in /etc/glvnd/egl_vendor.d/*mesa*.json /usr/share/glvnd/egl_vendor.d/*mesa*.json; do
+    [ ! -f "$file" ] || return 1
+  done
+
+  # Driver mounts may not be in the loader cache. Board images can also put
+  # their libraries outside the standard multiarch directories.
+  for dir in /usr/lib/*-linux-gnu /lib/*-linux-gnu /usr/lib64 /lib64 /usr/lib /lib; do
+    [ ! -f "$dir/libEGL_mesa.so.0" ] || return 0
+  done
+  PATH="$PATH:/sbin:/usr/sbin" ldconfig -p 2>/dev/null | grep -q '^[[:space:]]*libEGL_mesa\.so\.0[[:space:]]'
+}
+
+# Keep system vendors first and respect an explicit loader configuration.
+if [ -z "${__EGL_VENDOR_LIBRARY_DIRS+x}${__EGL_VENDOR_LIBRARY_FILENAMES+x}" ] && needs_mesa_registration; then
+  export __EGL_VENDOR_LIBRARY_DIRS="/etc/glvnd/egl_vendor.d:/usr/share/glvnd/egl_vendor.d:$root/lib/egl_vendor.d"
+fi
+
+# Expand the probe results in Selkies' session, not in this launcher.
+if [ -z "${SELKIES_RUN_AFTER_CONNECT+x}" ]; then
+  # shellcheck disable=SC2016
+  export SELKIES_RUN_AFTER_CONNECT='gitea-codespace-event webide.gpu "Selkies render probe: \
+present=${SELKIES_GPU_PRESENT:-unknown}, accelerated=${SELKIES_GPU_ACCELERATED:-unknown}, \
+node=${SELKIES_GPU_RENDER_NODE:-none}, driver=${SELKIES_GPU_DRIVER:-unknown}, \
+gl_vendor=${SELKIES_GPU_GL_VENDOR:-none}, mesa=${SELKIES_GPU_MESA_DRIVER:-none}"'
+fi
+
+exec "$root/lib/adapter" serve

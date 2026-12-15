@@ -47,9 +47,10 @@ tar -xOzf "$work/sources/selkies.tar.gz" "selkies-$SELKIES_VERSION/docs/licensin
 tar -xOzf "$work/sources/x264.tar.gz" "x264-$X264_COMMIT/COPYING" >"$work/licenses/GPL-2.0"
 
 rm -rf "$output"
-mkdir -p "$output/bin" "$output/lib"
+mkdir -p "$output/bin" "$output/lib/egl_vendor.d"
 mv "$work/squashfs-root" "$output/program"
 mv "$work/licenses" "$work/sources" "$output/"
 install -m 0555 runtime/prepare runtime/serve "$output/bin/"
+install -m 0444 runtime/50_mesa.json "$output/lib/egl_vendor.d/"
 printf '{"schemaVersion":1,"provider":"selkies","architecture":"%s","version":"%s"}\n' "$arch" "$SELKIES_VERSION" >"$output/manifest.json"
 chmod -R a+rX "$output"

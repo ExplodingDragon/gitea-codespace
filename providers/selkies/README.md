@@ -52,3 +52,42 @@ Use [Selkies option names](https://github.com/selkies-project/selkies/blob/2.3.0
 without the leading `--` and supply strings, numbers, or booleans. The provider
 manages listener, authentication, transport, session selection, and user
 directory settings to keep the session accessible through the Gateway.
+
+## Use GPU acceleration
+
+Selkies automatically selects a GPU by default and can start a software desktop
+when hardware rendering is unavailable. [Map the GPU into the Dev Container](../../charts/gitea-codespace/README.md#map-native-devices)
+and give `remoteUser` read and write access to its render node. The bundled
+display server uses the container's GBM and EGL drivers. Install matching GLX
+libraries for X11 OpenGL applications and a Vulkan driver for Vulkan applications.
+If the image provides Mesa's EGL library without its vendor file, the provider
+supplies the missing registration for this session.
+
+Leave `settings.auto-gpu` at `true` to select the first visible DRM render node,
+or set it to `false` to disable automatic selection. To pick a GPU, use a
+Selkies selector such as `intel`, `amd`, `nvidia`, or a PCI vendor ID. On ARM64
+boards, select by device tree or by the kernel driver reported in `/sys/class/drm`:
+
+| GPU | Example `auto-gpu` values |
+| --- | --- |
+| Arm Mali | `mali`, `panfrost`, `panthor`, `lima` |
+| Qualcomm Adreno | `adreno`, `qcom`, `msm` |
+| Broadcom VideoCore | `videocore`, `brcm`, `v3d` |
+| Imagination PowerVR | `powervr`, `img` |
+
+For example, `"settings": {"auto-gpu": "panthor"}` selects a node driven by
+Panthor. If the container cannot see the device identity in sysfs, specify
+`"render-dri": "/dev/dri/renderD129"` in `settings` instead. An explicit node
+takes precedence. A board exposing only `/dev/mali0` needs a DRM driver to
+provide the render node Selkies uses.
+
+Video encoding is separate from rendering. `encode-dri` selects the encoder
+device. On boards without a compatible VA-API or NVENC encoder, `"use-cpu": true`
+keeps GPU rendering while encoding the stream in software.
+
+When the first browser connects, the default `run-after-connect` hook logs a
+`webide.gpu` event with the selected node, kernel driver, GL vendor, Mesa
+rendering path and whether Selkies' renderer initialized with acceleration.
+To check an application's graphics stack, run `glxinfo -B` and
+`vulkaninfo --summary` in a terminal on the Selkies desktop. If Blender fails
+with Vulkan, try `blender --gpu-backend opengl` to isolate the backend issue.
