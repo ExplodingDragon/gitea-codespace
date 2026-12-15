@@ -153,11 +153,8 @@ function addDevicePlugin() {
       </template>
     </NDynamicInput>
   </NFormItem>
-  <div class="subsection-heading">
-    <div>
-      <h3>{{ t('environment.devicePlugins') }}</h3>
-      <p class="section-help">{{ t('environment.devicePluginsHelp') }}</p>
-    </div>
+  <div class="subsection-heading device-actions">
+    <h3>{{ t('environment.devicePlugins') }}</h3>
     <NButton
       size="small"
       :disabled="!cluster.deviceResources.length"
@@ -167,6 +164,7 @@ function addDevicePlugin() {
       {{ t('environment.addDevice') }}
     </NButton>
   </div>
+  <p class="section-help">{{ t('environment.devicePluginsHelp') }}</p>
   <NAlert
     v-if="!cluster.deviceResources.length"
     type="warning"
@@ -326,6 +324,28 @@ function addDevicePlugin() {
 </template>
 
 <style scoped>
+.subsection-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  margin: 18px 0 8px;
+}
+.device-actions {
+  flex-wrap: wrap;
+  margin-bottom: 16px;
+}
+.subsection-heading strong {
+  overflow-wrap: anywhere;
+}
+.subsection-heading h3 {
+  margin: 0;
+  font-size: 15px;
+}
+.device-entry {
+  border-top: 1px solid #d8dee4;
+  padding: 8px 0 4px;
+}
 .mapping-fields {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
