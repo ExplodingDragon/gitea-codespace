@@ -582,14 +582,10 @@ func TestKubernetesE2EProductLifecycle(t *testing.T) {
 		t.Fatal("site coordinator did not become online")
 	}
 
-	remoteUser := "root"
-	if runtime.isolation == api.IsolationNative {
-		remoteUser = "vscode"
-	}
-	devContainerContent := fmt.Sprintf(`{
-		"image":"docker.io/library/debian:bookworm-slim","remoteUser":%q,
+	const devContainerContent = `{
+		"image":"docker.io/library/debian:bookworm-slim","remoteUser":"vscode",
 		"customizations":{"e2e":{"text":"repository","enabled":false,"count":4,"ratio":3.5,"mode":"safe","items":["repository"],"nested":{"value":"repository-nested"}}}
-	}`, remoteUser)
+	}`
 	devContainer := &codespacev1.DevContainerConfiguration{Source: &codespacev1.DevContainerConfiguration_TemplateContent{TemplateContent: devContainerContent}}
 	remote.setOperation(&codespacev1.OperationPayload{
 		CodespaceId: 1, OperationRversion: 1, LeaseValidForMilliseconds: 60000,
@@ -683,7 +679,7 @@ func lifecycleGitRepository(t *testing.T) (string, string) {
 	t.Helper()
 	root := t.TempDir()
 	worktree, bare := filepath.Join(root, "worktree"), filepath.Join(root, "repo.git")
-	require.NoError(t, os.Mkdir(worktree, 0o755))
+	require.NoError(t, os.CopyFS(worktree, os.DirFS(requireE2EEnvironment(t, "CODESPACE_E2E_WORKSPACE"))))
 	run := func(directory string, arguments ...string) string {
 		command := exec.Command("git", append([]string{"-C", directory}, arguments...)...)
 		output, err := command.CombinedOutput()
@@ -693,7 +689,6 @@ func lifecycleGitRepository(t *testing.T) (string, string) {
 	run(worktree, "init", "-b", "main")
 	run(worktree, "config", "user.name", "Lifecycle E2E")
 	run(worktree, "config", "user.email", "e2e@example.test")
-	require.NoError(t, os.WriteFile(filepath.Join(worktree, "README.md"), []byte("# Lifecycle E2E\n"), 0o644))
 	run(worktree, "add", ".")
 	run(worktree, "commit", "-m", "initial")
 	commit := run(worktree, "rev-parse", "HEAD")
@@ -938,59 +933,20 @@ func verifyGatewaySSH(ctx context.Context, node string, port int32, runtimeAlias
 	if err := reverse.Close(); err != nil {
 		return fmt.Errorf("cancel reverse listener: %w", err)
 	}
-	output, err = run(`sudo -n sh -ec '
-test -c /dev/net/tun
-trap "ip netns del codespace-e2e-net 2>/dev/null || true" EXIT
-ip netns add codespace-e2e-net
-ip -n codespace-e2e-net link add test0 type veth peer name test1
-ip -n codespace-e2e-net link add br0 type bridge
-ip netns exec codespace-e2e-net ip tuntap add tun0 mode tun
-ip netns exec codespace-e2e-net ip tuntap add tap0 mode tap
-ip -n codespace-e2e-net link show tun0
-ip -n codespace-e2e-net link show tap0
-'`)
-	if err != nil {
+	if output, err := run("sh ./check-network.sh"); err != nil {
 		return fmt.Errorf("verify Dev Container network devices: output %q: %w", output, err)
 	}
-	deviceCheck := ""
 	if verifyNativeDevice {
-		deviceCheck = `set -e
-test "$(id -u)" != 0
-test -c /dev/fuse
-for allocation in "$CODESPACE_E2E_CDI" "$CODESPACE_E2E_CDI_NODE" "$E2E_MANUAL_ID"; do
-  case "$allocation" in fuse0|fuse1) ;; *) printf 'Invalid native allocation: %s\n' "$allocation" >&2; exit 1 ;; esac
-done
-test -c "/dev/e2e-cdi/$CODESPACE_E2E_CDI_NODE"
-test -c /dev/e2e-manual/data
-gid=$((29000 + ${CODESPACE_E2E_CDI_NODE#fuse}))
-if [ "$(stat -c '%a:%g' "/dev/e2e-cdi/$CODESPACE_E2E_CDI_NODE")" != "660:$gid" ] ||
-   [ "$(stat -c '%a:%g' /dev/e2e-manual/data)" != "660:29002" ]; then
-  printf 'Expected device mode 660 and groups %s (CDI), 29002 (manual)\n' "$gid" >&2
-  stat -c '%n: mode=%a uid=%u gid=%g' "/dev/e2e-cdi/$CODESPACE_E2E_CDI_NODE" /dev/e2e-manual/data >&2
-  id >&2
-  exit 1
-fi
-groups=$(id -G)
-case " $groups " in *" $gid "*) ;; *) printf 'Missing device group %s; actual groups: %s\n' "$gid" "$groups" >&2; exit 1 ;; esac
-printf device-write > "/dev/e2e-cdi/$CODESPACE_E2E_CDI_NODE"
-printf device-write > /dev/e2e-manual/data
-test "$(cat /opt/e2e-cdi/allocation)" = "$CODESPACE_E2E_CDI_NODE"
-test "$(cat /opt/e2e-manual/allocation)" = "$E2E_MANUAL_ID"
-test "$(cat /opt/e2e-node/proof)" = node-mount-proof
-`
+		phase := "resume"
 		if initialize {
-			deviceCheck += `printf '%s\n' "$CODESPACE_E2E_CDI" "$CODESPACE_E2E_CDI_NODE" "$E2E_MANUAL_ID" "$gid" > .codespace-native-device; `
-		} else {
-			deviceCheck += `test "$(sed -n '1p' .codespace-native-device)" != "$CODESPACE_E2E_CDI"
-test "$(sed -n '2p' .codespace-native-device)" != "$CODESPACE_E2E_CDI_NODE"
-test "$(sed -n '3p' .codespace-native-device)" != "$E2E_MANUAL_ID"
-previous_gid=$(sed -n '4p' .codespace-native-device)
-case " $(id -G) " in *" $previous_gid "*) printf 'Stale device group %s\n' "$previous_gid" >&2; exit 1 ;; esac
-`
+			phase = "create"
+		}
+		if output, err := run("sh ./check-native.sh " + phase); err != nil {
+			return fmt.Errorf("verify Native devices on %s: output %q: %w", phase, output, err)
 		}
 	}
 	if initialize {
-		output, err := run(deviceCheck + `test "$E2E_SECRET" = "e2e-secret-value" && test "$(git branch --show-current)" = "main" && test "$0" = "$(getent passwd "$(id -u)" | cut -d: -f7)" && printf lifecycle-persisted > .codespace-lifecycle && printf command-ok`)
+		output, err := run(`test "$E2E_SECRET" = "e2e-secret-value" && test "$(git branch --show-current)" = "main" && test "$0" = "$(getent passwd "$(id -u)" | cut -d: -f7)" && printf lifecycle-persisted > .codespace-lifecycle && printf command-ok`)
 		if err != nil {
 			return fmt.Errorf("run Gateway SSH command: output %q: %w", output, err)
 		}
@@ -1022,66 +978,9 @@ case " $(id -G) " in *" $previous_gid "*) printf 'Stale device group %s\n' "$pre
 		if err := connection.SetDeadline(time.Now().Add(2 * time.Minute)); err != nil {
 			return fmt.Errorf("set Gateway SSH PTY deadline: %w", err)
 		}
-		session, err := client.NewSession()
-		if err != nil {
+		if err := verifyGatewayPTYResize(client); err != nil {
 			return err
 		}
-		if err := session.RequestPty("xterm-256color", 37, 91, ssh.TerminalModes{ssh.ECHO: 0}); err != nil {
-			_ = session.Close()
-			return fmt.Errorf("request Gateway SSH PTY: %w", err)
-		}
-		stdin, err := session.StdinPipe()
-		if err != nil {
-			_ = session.Close()
-			return err
-		}
-		stdout, err := session.StdoutPipe()
-		if err != nil {
-			_ = session.Close()
-			return err
-		}
-		if err := session.Start(`stty -echo; stty size; while read value; do test "$value" = done && exit; stty size; done`); err != nil {
-			_ = session.Close()
-			return fmt.Errorf("start Gateway SSH PTY resize check: %w", err)
-		}
-		reader := bufio.NewReader(stdout)
-		initialSize, err := reader.ReadString('\n')
-		if err != nil || strings.TrimSpace(initialSize) != "37 91" {
-			_ = session.Close()
-			return fmt.Errorf("verify Gateway SSH initial PTY size: output %q: %w", initialSize, err)
-		}
-		if err := session.WindowChange(43, 107); err != nil {
-			_ = session.Close()
-			return fmt.Errorf("resize Gateway SSH PTY: %w", err)
-		}
-		var resized string
-		for range 20 {
-			if _, err := io.WriteString(stdin, "probe\n"); err != nil {
-				_ = session.Close()
-				return err
-			}
-			resized, err = reader.ReadString('\n')
-			if err != nil || strings.TrimSpace(resized) == "43 107" {
-				break
-			}
-		}
-		if err != nil {
-			_ = session.Close()
-			return fmt.Errorf("verify Gateway SSH resized PTY: output %q: %w", resized, err)
-		}
-		if strings.TrimSpace(resized) != "43 107" {
-			_ = session.Close()
-			return fmt.Errorf("verify Gateway SSH resized PTY: unexpected output %q", resized)
-		}
-		if _, err := io.WriteString(stdin, "done\n"); err != nil {
-			_ = session.Close()
-			return err
-		}
-		if err := session.Wait(); err != nil {
-			_ = session.Close()
-			return fmt.Errorf("finish Gateway SSH PTY resize check: %w", err)
-		}
-		_ = session.Close()
 		if err := connection.SetDeadline(time.Now().Add(2 * time.Minute)); err != nil {
 			return fmt.Errorf("set Gateway SFTP deadline: %w", err)
 		}
@@ -1116,8 +1015,11 @@ case " $(id -G) " in *" $previous_gid "*) printf 'Stale device group %s\n' "$pre
 			if errors.Is(closeErr, io.EOF) {
 				closeErr = nil
 			}
-			if err := errors.Join(writeErr, readErr, closeErr); err != nil || response.ProtoMajor != 1 {
+			if err := errors.Join(writeErr, readErr, closeErr); err != nil {
 				return fmt.Errorf("verify Gateway loopback forwarding for %s: %w", host, err)
+			}
+			if response.ProtoMajor != 1 {
+				return fmt.Errorf("unexpected Gateway loopback response for %s: %s", host, response.Proto)
 			}
 		}
 		output, err = run("gitea-codespace-endpoint set 13337 --label Preview --public")
@@ -1126,7 +1028,7 @@ case " $(id -G) " in *" $previous_gid "*) printf 'Stale device group %s\n' "$pre
 		}
 		return nil
 	}
-	output, err = run(deviceCheck + `test "$(cat .codespace-lifecycle)" = "lifecycle-persisted" && test "$(cat .codespace-sftp)" = "sftp-persisted" && printf resumed-ok`)
+	output, err = run(`test "$(cat .codespace-lifecycle)" = "lifecycle-persisted" && test "$(cat .codespace-sftp)" = "sftp-persisted" && printf resumed-ok`)
 	if err != nil {
 		return fmt.Errorf("verify resumed Gateway SSH workspace: output %q: %w", output, err)
 	}
@@ -1136,6 +1038,62 @@ case " $(id -G) " in *" $previous_gid "*) printf 'Stale device group %s\n' "$pre
 	output, err = run("gitea-codespace-endpoint delete 13337")
 	if err != nil {
 		return fmt.Errorf("remove runtime endpoint: output %q: %w", output, err)
+	}
+	return nil
+}
+
+func verifyGatewayPTYResize(client *ssh.Client) error {
+	session, err := client.NewSession()
+	if err != nil {
+		return err
+	}
+	defer session.Close()
+	if err := session.RequestPty("xterm-256color", 37, 91, ssh.TerminalModes{ssh.ECHO: 0}); err != nil {
+		return fmt.Errorf("request Gateway SSH PTY: %w", err)
+	}
+	stdin, err := session.StdinPipe()
+	if err != nil {
+		return err
+	}
+	stdout, err := session.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	if err := session.Start(`stty -echo; stty size; while read value; do test "$value" = done && exit; stty size; done`); err != nil {
+		return fmt.Errorf("start Gateway SSH PTY resize check: %w", err)
+	}
+	reader := bufio.NewReader(stdout)
+	initialSize, err := reader.ReadString('\n')
+	if err != nil {
+		return fmt.Errorf("verify Gateway SSH initial PTY size: output %q: %w", initialSize, err)
+	}
+	if strings.TrimSpace(initialSize) != "37 91" {
+		return fmt.Errorf("verify Gateway SSH initial PTY size: unexpected output %q", initialSize)
+	}
+	if err := session.WindowChange(43, 107); err != nil {
+		return fmt.Errorf("resize Gateway SSH PTY: %w", err)
+	}
+	var resized string
+	for range 20 {
+		if _, err := io.WriteString(stdin, "probe\n"); err != nil {
+			return err
+		}
+		resized, err = reader.ReadString('\n')
+		if err != nil || strings.TrimSpace(resized) == "43 107" {
+			break
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("verify Gateway SSH resized PTY: output %q: %w", resized, err)
+	}
+	if strings.TrimSpace(resized) != "43 107" {
+		return fmt.Errorf("verify Gateway SSH resized PTY: unexpected output %q", resized)
+	}
+	if _, err := io.WriteString(stdin, "done\n"); err != nil {
+		return err
+	}
+	if err := session.Wait(); err != nil {
+		return fmt.Errorf("finish Gateway SSH PTY resize check: %w", err)
 	}
 	return nil
 }

@@ -26,7 +26,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
 if [[ $runtime != kata ]]; then
-	sudo modprobe -a tun veth bridge dummy 8021q sch_netem
+	sudo modprobe -a tun veth bridge
 	test -c /dev/net/tun
 fi
 

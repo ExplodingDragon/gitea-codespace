@@ -7,9 +7,10 @@ service reachable through Gateway. Unpublishing it leaves the service running.
 ## Open or share a service
 
 New ports require authentication. Open a port in the IDE or copy its opening
-address to reuse the browser's workspace session. If the session has expired,
-Gateway sends you to Gitea to sign in. A new route can take a moment to reach
-Gateway; retry the opening address if the port is not yet available.
+address to reuse the browser's workspace session. Each private port also has
+its own session. If neither session is valid, opening the link in a browser
+sends you to Gitea to sign in. A new route can take a moment to reach Gateway;
+retry the opening address if the port is not yet available.
 
 Public ports allow access without signing in. For a service you intend to share
 publicly, select public visibility and copy the **public address**. This direct

@@ -20,7 +20,7 @@ if [[ $ARTIFACTS != /* ]]; then
 	ARTIFACTS="$PWD/$ARTIFACTS"
 fi
 
-required_commands=("$GO_BIN" "$HELM_BIN" "$KUBECTL_BIN" sed timeout)
+required_commands=("$GO_BIN" "$HELM_BIN" "$KUBECTL_BIN" git sed timeout)
 for command_name in "${required_commands[@]}"; do
 	if ! command -v "$command_name" >/dev/null 2>&1; then
 		echo "required command is unavailable: $command_name" >&2
@@ -85,7 +85,7 @@ fi
 # Cleanup owns this directory, so an existing path must never be reused.
 mkdir -p "$(dirname "$ARTIFACTS")"
 mkdir "$ARTIFACTS"
-mkdir "$ARTIFACTS/bin" "$ARTIFACTS/diagnostics"
+mkdir "$ARTIFACTS/bin" "$ARTIFACTS/diagnostics" "$ARTIFACTS/workspace"
 
 collect_diagnostics() {
 	set +e
@@ -201,9 +201,11 @@ if [[ -n ${CODESPACE_E2E_WEB_IDE_ARCHIVE:-} ]]; then
 	export CODESPACE_E2E_WEB_IDE_IMAGE="$web_ide_repository@$web_ide_digest"
 fi
 
-echo "Building Runtime test binaries"
+echo "Preparing Runtime and workspace test fixtures"
 "$GO_BIN" test -c -tags netgo,osusergo -o "$ARTIFACTS/bin/agent.test" ./internal/agent
 CGO_ENABLED=0 "$GO_BIN" test -c -o "$ARTIFACTS/bin/devcontainer.test" ./devcontainer/docker
+cp tests/e2e/workspace/*.sh "$ARTIFACTS/workspace/"
+CGO_ENABLED=0 "$GO_BIN" build -o "$ARTIFACTS/workspace/tap-probe" ./tests/e2e/workspace
 
 # Only an installation in a namespace created by this run belongs to us.
 "$KUBECTL_BIN" create namespace "$MANAGEMENT_NAMESPACE" --dry-run=client -o yaml |
@@ -324,6 +326,7 @@ export CODESPACE_E2E_MANAGEMENT_NAMESPACE="$MANAGEMENT_NAMESPACE"
 export CODESPACE_E2E_MANAGER_NAME="$MANAGER_NAME"
 export CODESPACE_E2E_AGENT_TEST_BINARY="$ARTIFACTS/bin/agent.test"
 export CODESPACE_E2E_DEVCONTAINER_TEST_BINARY="$ARTIFACTS/bin/devcontainer.test"
+export CODESPACE_E2E_WORKSPACE="$ARTIFACTS/workspace"
 
 run_cluster_tests() {
 	stage=$1

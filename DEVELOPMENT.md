@@ -32,7 +32,7 @@ by CI.
 | `web`              | Administration interface                                    |
 | `providers`        | Independently built official Web IDE images                 |
 | `charts`, `deploy` | Helm resources, CRDs, and platform image                    |
-| `tests/e2e`        | Kubernetes lifecycle tests and the fake Web IDE image       |
+| `tests/e2e`        | Kubernetes test harness, workspace fixtures, and test images |
 
 See the [implementation design](https://github.com/ExplodingDragon/gitea-dev/blob/main/src/codespace/implementation.md)
 for code ownership and interface boundaries.
@@ -85,11 +85,7 @@ for toolchain setup, image builds, and publishing. The same guide documents the
 
 ## Kubernetes E2E
 
-CI runs the workspace lifecycle, Gateway, storage, and device integration tests
-on dedicated k3s workers for Kata, Sysbox, and Native runtimes. Ordinary local
-development uses the non-E2E commands above.
-
-For an explicit cluster run, follow the [E2E guide](tests/e2e/README.md). It
-covers worker preparation, image import, runtime selection, and diagnostics.
-The harness performs local worker operations as well as Kubernetes API calls,
-so choosing a kubeconfig alone is not enough to prepare a remote cluster.
+Follow the [E2E guide](tests/e2e/README.md) to run the cluster suite on a
+dedicated Kata, Sysbox, or Native worker. The harness prepares images on the
+worker and talks to the Kubernetes API, so a remote kubeconfig alone is not
+sufficient. Use the non-E2E checks above for ordinary local development.

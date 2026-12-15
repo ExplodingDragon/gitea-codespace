@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -407,9 +408,6 @@ func runtimePod(cs *api.Codespace, managerURL, managerIdentity string, pullSecre
 			}},
 		},
 	}
-	if runtime.Isolation != api.IsolationNative {
-		pod.Spec.RuntimeClassName = &runtime.RuntimeClassName
-	}
 	if runtime.Proxy != nil {
 		secretName := runtimeProxySecretName(cs.Name)
 		pod.Spec.Containers[0].Env = append(pod.Spec.Containers[0].Env, proxyEnvironmentFromSecret(secretName)...)
@@ -430,26 +428,30 @@ func runtimePod(cs *api.Codespace, managerURL, managerIdentity string, pullSecre
 		}}})
 		pod.Spec.Containers[0].VolumeMounts = append(pod.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{Name: "web-ide-program", MountPath: webide.ProgramRootPath, SubPath: "provider", ReadOnly: true})
 	}
-	if runtime.Isolation == api.IsolationKata {
-		pod.Spec.Containers[0].SecurityContext = &corev1.SecurityContext{Privileged: ptr.To(true)}
-	} else if runtime.Isolation == api.IsolationSysbox {
-		pod.Spec.HostUsers = ptr.To(false)
-		pod.Spec.Containers[0].SecurityContext = &corev1.SecurityContext{RunAsUser: ptr.To(int64(0)), RunAsGroup: ptr.To(int64(0))}
-	} else {
-		configureNativeRuntimePod(pod, runtime.Native)
-	}
-	configureRuntimeTUN(pod, runtime.Isolation)
+	configureRuntimeIsolation(pod, runtime.EnvironmentConfiguration)
 	return pod, nil
 }
 
-func configureRuntimeTUN(pod *corev1.Pod, isolation string) {
-	if isolation == api.IsolationKata {
+func configureRuntimeIsolation(pod *corev1.Pod, runtime api.EnvironmentConfiguration) {
+	container := &pod.Spec.Containers[0]
+	if runtime.Isolation != api.IsolationNative {
+		pod.Spec.RuntimeClassName = ptr.To(runtime.RuntimeClassName)
+	}
+	switch runtime.Isolation {
+	case api.IsolationKata:
+		// The guest kernel provides its own TUN/TAP device.
+		container.SecurityContext = &corev1.SecurityContext{Privileged: ptr.To(true)}
 		return
+	case api.IsolationSysbox:
+		pod.Spec.HostUsers = ptr.To(false)
+		container.SecurityContext = &corev1.SecurityContext{RunAsUser: ptr.To(int64(0)), RunAsGroup: ptr.To(int64(0))}
+	case api.IsolationNative:
+		configureNativeRuntimePod(pod, runtime.Native)
 	}
 	pod.Spec.Volumes = append(pod.Spec.Volumes, corev1.Volume{Name: "tun", VolumeSource: corev1.VolumeSource{
 		HostPath: &corev1.HostPathVolumeSource{Path: "/dev/net/tun", Type: ptr.To(corev1.HostPathCharDev)},
 	}})
-	pod.Spec.Containers[0].VolumeMounts = append(pod.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{Name: "tun", MountPath: "/dev/net/tun"})
+	container.VolumeMounts = append(container.VolumeMounts, corev1.VolumeMount{Name: "tun", MountPath: "/dev/net/tun"})
 }
 
 func configureNativeRuntimePod(pod *corev1.Pod, configuration *runtimeplatform.NativeConfiguration) {
@@ -461,15 +463,10 @@ func configureNativeRuntimePod(pod *corev1.Pod, configuration *runtimeplatform.N
 	if container.Resources.Limits == nil {
 		container.Resources.Limits = corev1.ResourceList{}
 	}
-	capabilities := append([]corev1.Capability(nil), requiredNativeRuntimeCapabilities...)
-	seenCapabilities := make(map[corev1.Capability]struct{}, len(capabilities)+len(configuration.RuntimeCapAdd))
-	for _, capability := range capabilities {
-		seenCapabilities[capability] = struct{}{}
-	}
+	capabilities := slices.Clone(requiredNativeRuntimeCapabilities)
 	for _, capability := range configuration.RuntimeCapAdd {
-		if _, exists := seenCapabilities[capability]; !exists {
+		if !slices.Contains(capabilities, capability) {
 			capabilities = append(capabilities, capability)
-			seenCapabilities[capability] = struct{}{}
 		}
 	}
 	container.SecurityContext = &corev1.SecurityContext{

@@ -11,11 +11,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestRuntimeLocalEnvironmentExcludesProcessSecrets(t *testing.T) {
+func TestRuntimeLocalEnvironment(t *testing.T) {
 	t.Setenv("PATH", "/usr/local/bin:/usr/bin")
 	t.Setenv("SHELL", "/bin/bash")
+	t.Setenv("SSL_CERT_FILE", "/trust/roots.pem")
+	t.Setenv("NODE_EXTRA_CA_CERTS", "/trust/extra.pem")
 	t.Setenv("CODESPACE_PRIVATE_TOKEN", "secret")
-	for _, name := range []string{"HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"} {
+	for _, name := range devcontainer.ProxyVariableNames() {
 		t.Setenv(name, "")
 	}
 	t.Setenv("HTTPS_PROXY", "http://proxy.example:3128")
@@ -25,6 +27,7 @@ func TestRuntimeLocalEnvironmentExcludesProcessSecrets(t *testing.T) {
 	require.Equal(t, map[string]string{
 		"HOME": "/home/developer", "LOGNAME": "developer", "USER": "developer",
 		"PATH": "/usr/local/bin:/usr/bin", "SHELL": "/bin/bash",
+		"SSL_CERT_FILE": "/trust/roots.pem", "NODE_EXTRA_CA_CERTS": "/trust/extra.pem",
 		"HTTPS_PROXY": "http://proxy.example:3128", "NO_PROXY": ".svc",
 		"GIT_CONFIG_COUNT": "2",
 		"GIT_CONFIG_KEY_0": "credential.http://gitea.example.com.helper", "GIT_CONFIG_VALUE_0": "",

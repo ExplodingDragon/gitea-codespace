@@ -107,12 +107,8 @@ func runtimeLocalEnvironment(hostUser devcontainer.HostUser, trust runtimeTrust)
 		"LOGNAME": hostUser.Name,
 		"USER":    hostUser.Name,
 	}
-	for _, name := range []string{"PATH", "SHELL", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS"} {
-		if value := os.Getenv(name); value != "" {
-			environment[name] = value
-		}
-	}
-	for _, name := range devcontainer.ProxyVariableNames() {
+	names := append(devcontainer.ProxyVariableNames(), "PATH", "SHELL", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS")
+	for _, name := range names {
 		if value := os.Getenv(name); value != "" {
 			environment[name] = value
 		}

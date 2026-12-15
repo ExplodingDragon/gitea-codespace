@@ -146,10 +146,6 @@ func TestInitializeCommandCancellation(t *testing.T) {
 	child = 0
 }
 
-func execForTest(engine *Engine, ctx context.Context, containerID, user, workdir string, command []string, environment map[string]string) ([]byte, []byte, error) {
-	return engine.exec(ctx, containerID, user, workdir, command, environment, nil, engine.stdout, engine.stderr, true)
-}
-
 func TestDockerExecOutputAndCancellation(t *testing.T) {
 	for _, mode := range []string{"stream", "capture", "cancel", "wait-exit", "cancel-wait"} {
 		t.Run(mode, func(t *testing.T) {
@@ -208,7 +204,7 @@ func TestDockerExecOutputAndCancellation(t *testing.T) {
 			go func() {
 				var err error
 				if mode == "capture" {
-					_, _, err = execForTest(engine, ctx, "container", "root", "/", []string{"test"}, nil)
+					_, _, err = engine.exec(ctx, "container", "root", "/", []string{"test"}, nil, nil, io.Discard, io.Discard, true)
 				} else {
 					err = engine.Run(ctx, "container", "root", "/", []string{"test"}, nil, nil)
 				}

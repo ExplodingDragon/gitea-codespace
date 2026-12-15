@@ -1,9 +1,9 @@
 # Kubernetes E2E tests
 
 The suite runs Manager, Gateway, image mirror, build cache, Agent, storage, and
-Dev Container workloads against a small Gitea protocol fixture. A deterministic Web IDE image
-tests the provider contract independently of editor releases. CI runs Kata,
-Sysbox, and Native variants on fresh single-node k3s workers.
+Dev Container workloads against a small Gitea protocol fixture. A deterministic
+Web IDE image tests the provider contract independently of editor releases.
+CI runs Kata, Sysbox, and Native variants on fresh single-node k3s workers.
 
 Use the [development guide](../../DEVELOPMENT.md) for ordinary non-E2E checks.
 Run the commands below from the repository root.
@@ -18,7 +18,8 @@ the local worker. Run one suite at a time.
 Complete the [development setup](../../DEVELOPMENT.md#set-up). Install Docker,
 Git, kubectl, Helm, and GNU coreutils (`timeout`), and ensure `sudo` can run k3s.
 Prepare the [runtime and StorageClass](../../charts/gitea-codespace/README.md#choose-a-workspace-runtime)
-before testing. The runner checks the isolation label on the selected RuntimeClass.
+and check the [network prerequisites](../../charts/gitea-codespace/README.md#container-network-experiments).
+The runner checks the isolation label on the selected RuntimeClass.
 
 | Runtime | Worker preparation |
 | --- | --- |
@@ -29,8 +30,9 @@ before testing. The runner checks the isolation label on the selected RuntimeCla
 The Internet access test opens a direct TCP connection to `1.1.1.1:443` from a
 Runtime Pod. The fixtures also need access to their registries and package
 sources. If downloads in the Docker persistence test require a proxy, export
-`CODESPACE_E2E_HTTP_PROXY=http://proxy.example:3128`. Only that test's Pod
-receives the proxy settings; the direct TCP check still needs its own route.
+`CODESPACE_E2E_HTTP_PROXY=http://proxy.example:3128`. This covers the test Pod
+and its Docker-in-Docker daemon. The direct TCP check and the image mirror in
+the workspace lifecycle test use their own network paths.
 
 ## Build and run
 

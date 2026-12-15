@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"gitea.dev/codespace/internal/agent"
+	api "gitea.dev/codespace/internal/cluster/api/v1alpha1"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -40,10 +41,8 @@ func TestKubernetesE2EDockerPersistence(t *testing.T) {
 	runtime := requireE2ERuntime(t)
 	cluster := newE2ECluster(t, 75*time.Minute)
 	ns := cluster.createNamespace(t, "runtime-e2e")
-	volumeMode := corev1.PersistentVolumeFilesystem
-	if runtime.isolation == "kata" {
-		volumeMode = corev1.PersistentVolumeBlock
-	}
+	environment := runtime.environmentConfiguration()
+	volumeMode := environment.StorageVolumeMode()
 	volume := &corev1.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{Name: "data", Namespace: ns.Name},
 		Spec:       corev1.PersistentVolumeClaimSpec{AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, VolumeMode: ptr.To(volumeMode), StorageClassName: ptr.To(runtime.storageClass), Resources: corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("6Gi")}}},
@@ -69,9 +68,6 @@ exec /agent-runtime.test -test.run=^TestAgentE2EDockerRuntime$ -test.v -test.tim
 			Volumes: []corev1.Volume{{Name: "data", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: volume.Name}}}},
 		},
 	}
-	if runtime.runtimeClass != "" {
-		pod.Spec.RuntimeClassName = ptr.To(runtime.runtimeClass)
-	}
 	if proxy := strings.TrimSpace(os.Getenv("CODESPACE_E2E_HTTP_PROXY")); proxy != "" {
 		pod.Spec.Containers[0].Env = append(pod.Spec.Containers[0].Env, []corev1.EnvVar{
 			{Name: "HTTP_PROXY", Value: proxy},
@@ -80,20 +76,15 @@ exec /agent-runtime.test -test.run=^TestAgentE2EDockerRuntime$ -test.v -test.tim
 			{Name: "https_proxy", Value: proxy},
 		}...)
 	}
-	if runtime.isolation == "kata" {
-		pod.Spec.Containers[0].SecurityContext = &corev1.SecurityContext{Privileged: ptr.To(true)}
-		pod.Spec.Containers[0].Env = append(pod.Spec.Containers[0].Env, corev1.EnvVar{Name: "CODESPACE_DATA_DEVICE", Value: "/dev/codespace-data"})
-		pod.Spec.Containers[0].VolumeMounts = nil
-		pod.Spec.Containers[0].VolumeDevices = []corev1.VolumeDevice{{Name: "data", DevicePath: "/dev/codespace-data"}}
-	} else if runtime.isolation == "sysbox" {
-		pod.Spec.HostUsers = ptr.To(false)
-		pod.Spec.Containers[0].SecurityContext = &corev1.SecurityContext{RunAsUser: ptr.To(int64(0)), RunAsGroup: ptr.To(int64(0))}
-	} else {
-		configureNativeRuntimePod(pod, runtime.environmentConfiguration().Native)
+	if volumeMode == corev1.PersistentVolumeBlock {
+		container := &pod.Spec.Containers[0]
+		container.Env = append(container.Env, corev1.EnvVar{Name: "CODESPACE_DATA_DEVICE", Value: "/dev/codespace-data"})
+		container.VolumeMounts = nil
+		container.VolumeDevices = []corev1.VolumeDevice{{Name: "data", DevicePath: "/dev/codespace-data"}}
 	}
-	configureRuntimeTUN(pod, runtime.isolation)
+	configureRuntimeIsolation(pod, environment)
 	prototype := pod.DeepCopy()
-	if runtime.isolation == "kata" {
+	if volumeMode == corev1.PersistentVolumeBlock {
 		pod.Spec.Containers[0].Env = append(pod.Spec.Containers[0].Env, corev1.EnvVar{Name: "CODESPACE_E2E_INITIALIZE_VOLUME", Value: "1"})
 	}
 	execPod := func(ctx context.Context, input io.Reader, args ...string) (string, error) {
@@ -163,18 +154,18 @@ exec /agent-runtime.test -test.run=^TestAgentE2EDockerRuntime$ -test.v -test.tim
 	node := &corev1.Node{}
 	require.NoError(t, cluster.Get(cluster.ctx, client.ObjectKey{Name: pod.Spec.NodeName}, node))
 	switch runtime.isolation {
-	case "kata":
+	case api.IsolationKata:
 		guestKernel, err := execPod(cluster.ctx, nil, "uname", "-r")
 		require.NoError(t, err)
 		require.NotEqual(t, node.Status.NodeInfo.KernelVersion, guestKernel, "Kata RuntimeClass must use a guest kernel")
-	case "sysbox":
+	case api.IsolationSysbox:
 		uidMap, err := execPod(cluster.ctx, nil, "cat", "/proc/self/uid_map")
 		require.NoError(t, err)
 		fields := strings.Fields(uidMap)
 		require.GreaterOrEqual(t, len(fields), 3)
 		require.Equal(t, "0", fields[0])
 		require.NotEqual(t, "0", fields[1], "Sysbox RuntimeClass must isolate the container root user")
-	case "native":
+	case api.IsolationNative:
 		require.Nil(t, pod.Spec.RuntimeClassName)
 		_, err = execPod(cluster.ctx, nil, "sh", "-ec", `test -c /dev/fuse
 case "$E2E_FUSE_DEVICE_IDS" in fuse0|fuse1) ;; *) exit 1 ;; esac`)

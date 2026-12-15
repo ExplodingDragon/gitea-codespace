@@ -52,19 +52,17 @@ func configureContainerNetworkDevices(config *container.Config, host *container.
 	}) {
 		host.SecurityOpt = append(host.SecurityOpt, "apparmor=unconfined")
 	}
-	hasTUN := false
-	for i, device := range host.Devices {
+	// Normalize repeated device requests to a single read/write TUN mapping.
+	devices := host.Devices[:0]
+	for _, device := range host.Devices {
 		if path.Clean(device.PathInContainer) != tunDevicePath {
+			devices = append(devices, device)
 			continue
 		}
 		if path.Clean(device.PathOnHost) != tunDevicePath {
 			return fmt.Errorf("runtime TUN device conflicts with %s", device.PathOnHost)
 		}
-		host.Devices[i].CgroupPermissions = "rwm"
-		hasTUN = true
 	}
-	if !hasTUN {
-		host.Devices = append(host.Devices, container.DeviceMapping{PathOnHost: tunDevicePath, PathInContainer: tunDevicePath, CgroupPermissions: "rwm"})
-	}
+	host.Devices = append(devices, container.DeviceMapping{PathOnHost: tunDevicePath, PathInContainer: tunDevicePath, CgroupPermissions: "rwm"})
 	return nil
 }

@@ -48,7 +48,7 @@ func testScheme(t *testing.T) *runtime.Scheme {
 
 func testEnvironment() api.EnvironmentConfiguration {
 	return api.EnvironmentConfiguration{
-		Isolation: "sysbox", RuntimeClassName: "sysbox-runc",
+		Isolation: api.IsolationSysbox, RuntimeClassName: "sysbox-runc",
 		StorageClassName: "local-path", Storage: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")}, AccessMode: corev1.ReadWriteOnce,
 		Resources:     corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m"), corev1.ResourceMemory: resource.MustParse("256Mi")}, Limits: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1"), corev1.ResourceMemory: resource.MustParse("1Gi")}},
 		GitSSHKeyType: "ed25519", DevContainer: devcontainerruntime.Configuration{
@@ -102,13 +102,6 @@ func TestRuntimeConfigurationAllowsOptionalLimits(t *testing.T) {
 
 	runtime.Resources.Limits = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}
 	require.EqualError(t, runtime.Validate(), "runtime CPU and memory limits must be configured together")
-}
-
-func TestRuntimeConfigurationDerivesStorageVolumeMode(t *testing.T) {
-	runtime := testRuntime()
-	require.Equal(t, corev1.PersistentVolumeFilesystem, runtime.StorageVolumeMode())
-	runtime.Isolation = api.IsolationKata
-	require.Equal(t, corev1.PersistentVolumeBlock, runtime.StorageVolumeMode())
 }
 
 func TestComponentConfigurationValidation(t *testing.T) {
@@ -245,7 +238,10 @@ func TestRuntimeProvisioningAndVolumeRetention(t *testing.T) {
 				Status:     api.CodespaceStatus{},
 			}
 			cs.Spec.Runtime.Isolation = isolation
-			if isolation == api.IsolationNative {
+			switch isolation {
+			case api.IsolationKata:
+				cs.Spec.Runtime.RuntimeClassName = "kata-qemu-runtime-rs"
+			case api.IsolationNative:
 				cs.Spec.Runtime.RuntimeClassName = ""
 				cs.Spec.Runtime.Native = &runtimeplatform.NativeConfiguration{}
 			}
@@ -269,20 +265,44 @@ func TestRuntimeProvisioningAndVolumeRetention(t *testing.T) {
 			require.NoError(t, err)
 			var pod corev1.Pod
 			require.NoError(t, c.Get(ctx, types.NamespacedName{Name: cs.Status.Pod.Name, Namespace: cs.Namespace}, &pod))
+			container := pod.Spec.Containers[0]
 			require.False(t, *pod.Spec.AutomountServiceAccountToken)
+			require.Equal(t, cs.Spec.Runtime.RuntimeClassName, ptr.Deref(pod.Spec.RuntimeClassName, ""))
+			require.Equal(t, corev1.PullIfNotPresent, container.ImagePullPolicy)
 			if isolation == api.IsolationSysbox {
 				require.False(t, *pod.Spec.HostUsers)
 			}
 			require.Equal(t, []corev1.LocalObjectReference{{Name: "registry"}}, pod.Spec.ImagePullSecrets)
 			require.Equal(t, corev1.StorageMediumMemory, pod.Spec.Volumes[1].EmptyDir.Medium)
-			require.Equal(t, "agent", pod.Spec.Containers[0].Command[1])
-			require.Contains(t, pod.Spec.Containers[0].Env, corev1.EnvVar{Name: "CODESPACE_SSH_HOST", Value: "ssh.example.com"})
-			require.Contains(t, pod.Spec.Containers[0].Env, corev1.EnvVar{Name: "CODESPACE_SSH_PORT", Value: "2222"})
-			require.Contains(t, pod.Spec.Containers[0].Env, corev1.EnvVar{Name: "CODESPACE_SSH_USER", Value: "cs-" + string(cs.UID)})
+			require.Equal(t, "agent", container.Command[1])
+			require.Contains(t, container.Env, corev1.EnvVar{Name: "DOCKER_CONFIG", Value: "/run/codespace/docker-config"})
+			require.Contains(t, container.VolumeMounts, corev1.VolumeMount{Name: "ephemeral", MountPath: "/run/codespace"})
+			require.Contains(t, container.Env, corev1.EnvVar{Name: "CODESPACE_SSH_HOST", Value: "ssh.example.com"})
+			require.Contains(t, container.Env, corev1.EnvVar{Name: "CODESPACE_SSH_PORT", Value: "2222"})
+			require.Contains(t, container.Env, corev1.EnvVar{Name: "CODESPACE_SSH_USER", Value: "cs-" + string(cs.UID)})
 			var volume corev1.PersistentVolumeClaim
 			require.NoError(t, c.Get(ctx, types.NamespacedName{Name: cs.Status.Volume.Name, Namespace: cs.Namespace}, &volume))
 			require.Empty(t, volume.OwnerReferences)
-			require.Equal(t, cs.Spec.Runtime.StorageVolumeMode(), *volume.Spec.VolumeMode)
+			if isolation == api.IsolationKata {
+				require.Equal(t, corev1.PersistentVolumeBlock, *volume.Spec.VolumeMode)
+				require.True(t, *container.SecurityContext.Privileged)
+				require.Equal(t, []corev1.VolumeDevice{{Name: "data", DevicePath: "/dev/codespace-data"}}, container.VolumeDevices)
+				require.NotContains(t, container.VolumeMounts, corev1.VolumeMount{Name: "data", MountPath: "/var/lib/codespace"})
+				require.Contains(t, container.Env, corev1.EnvVar{Name: "CODESPACE_DATA_DEVICE", Value: "/dev/codespace-data"})
+				for _, v := range pod.Spec.Volumes {
+					require.Nil(t, v.HostPath, "Kata uses guest devices")
+				}
+			} else {
+				require.Equal(t, corev1.PersistentVolumeFilesystem, *volume.Spec.VolumeMode)
+				require.Contains(t, container.VolumeMounts, corev1.VolumeMount{Name: "data", MountPath: "/var/lib/codespace"})
+				require.Contains(t, pod.Spec.Volumes, corev1.Volume{
+					Name: "tun",
+					VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{
+						Path: "/dev/net/tun", Type: ptr.To(corev1.HostPathCharDev),
+					}},
+				})
+				require.Contains(t, container.VolumeMounts, corev1.VolumeMount{Name: "tun", MountPath: "/dev/net/tun"})
+			}
 			// The consumer is created even while the real provisioner may be waiting for it.
 			require.NotEmpty(t, pod.Spec.Volumes[0].PersistentVolumeClaim.ClaimName)
 			require.NoError(t, c.Get(ctx, request.NamespacedName, cs))
@@ -343,28 +363,19 @@ func TestRuntimeProvisioningAndVolumeRetention(t *testing.T) {
 	}
 }
 
-func TestKataRuntimePodUsesRawBlockVolume(t *testing.T) {
-	runtime := testRuntime()
-	runtime.Isolation = "kata"
-	runtime.RuntimeClassName = "kata-qemu-runtime-rs"
+func testRuntimePod(t *testing.T, runtime api.RuntimeConfiguration, pullSecrets ...string) *corev1.Pod {
+	t.Helper()
 	cs := &api.Codespace{
 		ObjectMeta: metav1.ObjectMeta{Name: "runtime", Namespace: "codespace-example", UID: "runtime-uid"},
 		Spec:       api.CodespaceSpec{Site: api.ResourceReference{Name: "example", UID: "site-uid"}, CodespaceID: 1, Runtime: runtime},
 		Status:     api.CodespaceStatus{Pod: api.ObservedResource{Name: "runtime-pod"}, Volume: api.ObservedResource{Name: "runtime-data"}},
 	}
-	pod, err := runtimePod(cs, "https://manager.example", "spiffe://codespace/manager/namespace-uid", nil)
+	pod, err := runtimePod(cs, "https://manager.example", "spiffe://codespace/manager/namespace-uid", pullSecrets)
 	require.NoError(t, err)
-	container := pod.Spec.Containers[0]
-	require.True(t, *container.SecurityContext.Privileged)
-	require.Equal(t, []corev1.VolumeDevice{{Name: "data", DevicePath: "/dev/codespace-data"}}, container.VolumeDevices)
-	require.NotContains(t, container.VolumeMounts, corev1.VolumeMount{Name: "data", MountPath: "/var/lib/codespace"})
-	require.Contains(t, container.Env, corev1.EnvVar{Name: "CODESPACE_DATA_DEVICE", Value: "/dev/codespace-data"})
-	require.Contains(t, container.Env, corev1.EnvVar{Name: "DOCKER_CONFIG", Value: "/run/codespace/docker-config"})
-	require.Contains(t, container.VolumeMounts, corev1.VolumeMount{Name: "ephemeral", MountPath: "/run/codespace"})
-	require.Equal(t, corev1.PullIfNotPresent, container.ImagePullPolicy)
+	return pod
 }
 
-func TestNativeRuntimePodRequestsDevicesWithoutPrivilegedMode(t *testing.T) {
+func TestNativeRuntimePodDeviceAccess(t *testing.T) {
 	runtime := testRuntime()
 	runtime.Isolation, runtime.RuntimeClassName = api.IsolationNative, ""
 	runtime.Native = &runtimeplatform.NativeConfiguration{
@@ -378,18 +389,10 @@ func TestNativeRuntimePodRequestsDevicesWithoutPrivilegedMode(t *testing.T) {
 			}},
 		}},
 	}
-	cs := &api.Codespace{
-		ObjectMeta: metav1.ObjectMeta{Name: "runtime", Namespace: "codespace-example", UID: "runtime-uid"},
-		Spec:       api.CodespaceSpec{Site: api.ResourceReference{Name: "example", UID: "site-uid"}, CodespaceID: 1, Runtime: runtime},
-		Status:     api.CodespaceStatus{Pod: api.ObservedResource{Name: "runtime-pod"}, Volume: api.ObservedResource{Name: "runtime-data"}},
-	}
-	pod, err := runtimePod(cs, "https://manager.example", "spiffe://codespace/manager/namespace-uid", nil)
-	require.NoError(t, err)
+	pod := testRuntimePod(t, runtime)
 	container := pod.Spec.Containers[0]
 	require.Nil(t, pod.Spec.RuntimeClassName)
 	require.Nil(t, container.SecurityContext.Privileged)
-	require.Contains(t, pod.Spec.Volumes, corev1.Volume{Name: "tun", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/dev/net/tun", Type: ptr.To(corev1.HostPathCharDev)}}})
-	require.Contains(t, container.VolumeMounts, corev1.VolumeMount{Name: "tun", MountPath: "/dev/net/tun"})
 	require.False(t, pod.Spec.HostNetwork)
 	require.False(t, pod.Spec.HostPID)
 	require.False(t, pod.Spec.HostIPC)
@@ -417,13 +420,7 @@ func TestNativeRuntimePodRequestsDevicesWithoutPrivilegedMode(t *testing.T) {
 func TestRuntimePodUsesProxySecret(t *testing.T) {
 	runtime := testRuntime()
 	runtime.Proxy = &api.OutboundProxy{HTTPProxy: "http://proxy.example:3128", CABundle: "certificate"}
-	cs := &api.Codespace{
-		ObjectMeta: metav1.ObjectMeta{Name: "runtime", Namespace: "codespace-example", UID: "runtime-uid"},
-		Spec:       api.CodespaceSpec{Site: api.ResourceReference{Name: "example", UID: "site-uid"}, CodespaceID: 1, Runtime: runtime},
-		Status:     api.CodespaceStatus{Pod: api.ObservedResource{Name: "runtime-pod"}, Volume: api.ObservedResource{Name: "runtime-data"}},
-	}
-	pod, err := runtimePod(cs, "https://manager.example", "spiffe://codespace/manager/namespace-uid", nil)
-	require.NoError(t, err)
+	pod := testRuntimePod(t, runtime)
 	container := pod.Spec.Containers[0]
 	require.Contains(t, container.VolumeMounts, corev1.VolumeMount{Name: "proxy-ca", MountPath: "/run/codespace/proxy", ReadOnly: true})
 	require.Contains(t, pod.Spec.Volumes, corev1.Volume{Name: "proxy-ca", VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{
@@ -437,51 +434,29 @@ func TestRuntimePodUsesProxySecret(t *testing.T) {
 }
 
 func TestRuntimePodDeliversSelectedWebIDEProvider(t *testing.T) {
-	runtimeConfiguration := testRuntime()
-	runtimeConfiguration.DevContainer.WebIDE = devcontainerruntime.WebIDEConfiguration{
-		Provider: "vscode",
-		Image:    "ghcr.io/example/web-ide-vscode@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-	}
-	cs := &api.Codespace{
-		ObjectMeta: metav1.ObjectMeta{Name: "runtime", Namespace: "codespace-example", UID: "runtime-uid"},
-		Spec:       api.CodespaceSpec{Site: api.ResourceReference{Name: "example", UID: "site-uid"}, CodespaceID: 1, Runtime: runtimeConfiguration},
-		Status:     api.CodespaceStatus{Pod: api.ObservedResource{Name: "runtime-pod"}, Volume: api.ObservedResource{Name: "runtime-data"}},
-	}
-	for _, isolation := range []string{api.IsolationNative, api.IsolationSysbox, api.IsolationKata} {
-		t.Run(isolation, func(t *testing.T) {
-			cs := cs.DeepCopy()
-			cs.Spec.Runtime.Isolation = isolation
-			cs.Spec.Runtime.RuntimeClassName = isolation
-			if isolation == api.IsolationNative {
-				cs.Spec.Runtime.RuntimeClassName = ""
-				cs.Spec.Runtime.Native = &runtimeplatform.NativeConfiguration{}
-			}
-			for _, test := range []struct {
-				image, reference string
-				policy           corev1.PullPolicy
-			}{
-				{"registry.example/ide", "registry.example/ide:latest", corev1.PullAlways},
-				{"registry.example/ide:latest", "registry.example/ide:latest", corev1.PullAlways},
-				{"registry.example/ide:1.2.3", "registry.example/ide:1.2.3", corev1.PullAlways},
-				{runtimeConfiguration.DevContainer.WebIDE.Image, runtimeConfiguration.DevContainer.WebIDE.Image, corev1.PullIfNotPresent},
-			} {
-				t.Run(test.image, func(t *testing.T) {
-					cs.Spec.Runtime.DevContainer.WebIDE.Image = test.image
-					pod, err := runtimePod(cs, "https://manager.example", "spiffe://codespace/manager/namespace-uid", []string{"provider-registry"})
-					require.NoError(t, err)
-					require.Contains(t, pod.Spec.Volumes, corev1.Volume{Name: "web-ide-program", VolumeSource: corev1.VolumeSource{Image: &corev1.ImageVolumeSource{
-						Reference: test.reference, PullPolicy: test.policy,
-					}}})
-					require.Contains(t, pod.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{Name: "web-ide-program", MountPath: "/opt/gitea-codespace/web-ide", SubPath: "provider", ReadOnly: true})
-					require.Equal(t, []corev1.LocalObjectReference{{Name: "provider-registry"}}, pod.Spec.ImagePullSecrets)
-				})
-			}
+	digest := "ghcr.io/example/web-ide-vscode@sha256:" + strings.Repeat("a", 64)
+	for _, test := range []struct {
+		image, reference string
+		policy           corev1.PullPolicy
+	}{
+		{"registry.example/ide", "registry.example/ide:latest", corev1.PullAlways},
+		{"registry.example/ide:latest", "registry.example/ide:latest", corev1.PullAlways},
+		{"registry.example/ide:1.2.3", "registry.example/ide:1.2.3", corev1.PullAlways},
+		{digest, digest, corev1.PullIfNotPresent},
+	} {
+		t.Run(test.image, func(t *testing.T) {
+			runtime := testRuntime()
+			runtime.DevContainer.WebIDE = devcontainerruntime.WebIDEConfiguration{Provider: "vscode", Image: test.image}
+			pod := testRuntimePod(t, runtime, "provider-registry")
+			require.Contains(t, pod.Spec.Volumes, corev1.Volume{Name: "web-ide-program", VolumeSource: corev1.VolumeSource{Image: &corev1.ImageVolumeSource{
+				Reference: test.reference, PullPolicy: test.policy,
+			}}})
+			require.Contains(t, pod.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{Name: "web-ide-program", MountPath: "/opt/gitea-codespace/web-ide", SubPath: "provider", ReadOnly: true})
+			require.Equal(t, []corev1.LocalObjectReference{{Name: "provider-registry"}}, pod.Spec.ImagePullSecrets)
 		})
 	}
 	t.Run("disabled", func(t *testing.T) {
-		cs.Spec.Runtime.DevContainer.WebIDE = devcontainerruntime.WebIDEConfiguration{}
-		pod, err := runtimePod(cs, "https://manager.example", "spiffe://codespace/manager/namespace-uid", nil)
-		require.NoError(t, err)
+		pod := testRuntimePod(t, testRuntime())
 		for _, volume := range pod.Spec.Volumes {
 			require.Nil(t, volume.Image)
 		}

@@ -100,34 +100,44 @@ type DockerDaemon struct {
 	closeErr  error
 }
 
+func prepareTUNDevice(isolation string) error {
+	const device = "/dev/net/tun"
+	deviceNumber := unix.Mkdev(10, 200)
+	var tun unix.Stat_t
+	err := unix.Stat(device, &tun)
+	if errors.Is(err, os.ErrNotExist) && isolation == "kata" {
+		if err := os.MkdirAll("/dev/net", 0o755); err != nil {
+			return fmt.Errorf("prepare Guest TUN directory: %w", err)
+		}
+		if err := unix.Mknod(device, unix.S_IFCHR|0o600, int(deviceNumber)); err != nil {
+			return fmt.Errorf("create Guest TUN device: %w", err)
+		}
+		// mknod applies the process umask. Interface owners need read/write
+		// access to attach their queues; the kernel checks ownership at TUNSETIFF.
+		if err := os.Chmod(device, 0o666); err != nil {
+			return fmt.Errorf("set Guest TUN device permissions: %w", err)
+		}
+	} else if err != nil {
+		return fmt.Errorf("inspect Runtime TUN device: %w", err)
+	} else if tun.Mode&unix.S_IFMT != unix.S_IFCHR || tun.Rdev != deviceNumber {
+		return errors.New("Runtime /dev/net/tun must be character device 10:200")
+	}
+	tunFD, err := unix.Open(device, unix.O_RDWR|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("open Runtime TUN device: %w", err)
+	}
+	defer unix.Close(tunFD)
+	if _, err := unix.IoctlGetInt(tunFD, unix.TUNGETFEATURES); err != nil {
+		return fmt.Errorf("Runtime kernel must support TUN/TAP: %w", err)
+	}
+	return nil
+}
+
 func StartDocker(ctx context.Context, directory, cdiSpecDirectory, isolation string, hierarchy cgroup.Reader, caBundlePath string, output io.Writer) (*DockerDaemon, error) {
 	readyCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
-	var tun unix.Stat_t
-	err := unix.Stat("/dev/net/tun", &tun)
-	if errors.Is(err, os.ErrNotExist) && isolation == "kata" {
-		if err := os.MkdirAll("/dev/net", 0o755); err != nil {
-			return nil, fmt.Errorf("prepare Guest TUN directory: %w", err)
-		}
-		if err := unix.Mknod("/dev/net/tun", unix.S_IFCHR|0o666, int(unix.Mkdev(10, 200))); err != nil {
-			return nil, fmt.Errorf("prepare Guest TUN device: %w", err)
-		}
-		err = unix.Stat("/dev/net/tun", &tun)
-	}
-	if err != nil {
-		return nil, fmt.Errorf("inspect Runtime TUN device (node or Guest must provide /dev/net/tun): %w", err)
-	}
-	if tun.Mode&unix.S_IFMT != unix.S_IFCHR || unix.Major(tun.Rdev) != 10 || unix.Minor(tun.Rdev) != 200 {
-		return nil, errors.New("Runtime /dev/net/tun must be character device 10:200")
-	}
-	tunFD, err := unix.Open("/dev/net/tun", unix.O_RDWR|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return nil, fmt.Errorf("open Runtime TUN device: %w", err)
-	}
-	_, err = unix.IoctlGetInt(tunFD, unix.TUNGETFEATURES)
-	_ = unix.Close(tunFD)
-	if err != nil {
-		return nil, fmt.Errorf("Runtime kernel must support TUN/TAP: %w", err)
+	if err := prepareTUNDevice(isolation); err != nil {
+		return nil, err
 	}
 	if isolation == "native" {
 		// Docker needs its delegated cgroup and network sysctls writable.

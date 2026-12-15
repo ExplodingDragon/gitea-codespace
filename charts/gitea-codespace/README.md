@@ -107,31 +107,25 @@ Pod admission policies allow the capabilities shown in the template editor.
 
 ### Container network experiments
 
-Every primary Dev Container receives `/dev/net/tun` and `NET_ADMIN`, `NET_RAW`,
-and `SYS_ADMIN`. These support TUN/TAP, virtual interfaces, routing experiments,
-and named network namespaces. `SYS_ADMIN` permits the namespace bind mounts used
-by `ip netns`; the outer Runtime Pod remains the isolation boundary. The remote
-user stays unchanged and uses root or sudo for privileged operations. Development
-images provide their own tools such as `iproute2`. Compose sidecars and further
-nested Docker containers use their standard device and capability configuration.
+Provide TUN/TAP in the Kata guest kernel or on each Sysbox and Native worker.
+Docker networking also needs network namespaces, veth pairs, and bridges.
+Before starting Docker, Agent opens `/dev/net/tun` (character device `10:200`)
+and checks the driver. To attach to an assigned interface, the remote user
+also needs read and write access to this device. In Kata, Agent sets mode
+`0666` when it creates the device. Sysbox and Native mount the worker's device,
+so configure its permissions on the worker.
 
-Keep `/dev`, `/dev/net`, and `/dev/net/tun` free of volume mounts in the primary
-container. Mounting over these paths would hide the TUN device. An existing
-mapping of `/dev/net/tun` to itself is reused.
+The primary Dev Container receives `NET_ADMIN`, `NET_RAW`, and `SYS_ADMIN`.
+Named namespaces require bind mounts, so the inner container defaults to
+`apparmor=unconfined`. Explicit AppArmor profiles must permit those mounts.
+Keep `/dev`, `/dev/net`, and `/dev/net/tun` free of volume mounts so the device
+remains accessible. Enforce isolation between workspaces through the CNI and
+node rules because workspace administrators control their own firewall.
 
-The main container defaults to `apparmor=unconfined` because Docker's default
-profile blocks namespace bind mounts. Explicitly configured security profiles
-are preserved and must allow the intended network operations. This changes the
-inner container profile, not the outer Runtime's security configuration.
-
-Sysbox and Native mount `/dev/net/tun` from the node. Kata uses the guest kernel
-and its own TUN device. Before starting Docker, Agent opens character device
-`10:200` and checks TUN/TAP support. Verify veth, bridge, and network namespace
-support separately in the selected kernel. Enable `dummy`, `8021q`, or
-`sch_netem` for experiments that need them.
-
-Enforce network isolation between workspaces through the cluster CNI and node
-rules. A workspace administrator can change firewall rules inside the container.
+Enable additional kernel features where the workload runs: `dummy` for dummy
+interfaces, `8021q` for VLANs, `sch_netem` for traffic simulation, and `can`,
+`can_raw`, and `vcan` for virtual CAN. These are optional; the workspace can
+start with the basic networking features alone.
 
 ### Verify
 
@@ -143,35 +137,18 @@ rules. A workspace administrator can change firewall rules inside the container.
   Repeat after stop and resume to check access after reallocation.
 - Publish a TCP port from a container with a non-root main process and connect
   through Gateway.
-- In the main Dev Container, create a temporary namespace with `sudo ip netns add`,
-  then create a TUN/TAP device and a veth pair inside it. Delete the namespace
-  afterwards. Repeat after resume and with the intended systemd development image.
+- [Assign a TAP interface](../../docs/virtual-networks.md#use-a-tap-interface)
+  and check that the remote user's application can attach to it. After resume,
+  repeat with a newly created interface in the new network namespace.
 
 ## Install
 
-Store the administration token in a Secret so Helm values and release history
-do not contain it.
-
-```sh
-kubectl create namespace codespace-system
-kubectl -n codespace-system create secret generic codespace-admin \
-  --from-literal=token="$(openssl rand -hex 32)"
-
-helm upgrade --install codespace \
-  oci://ghcr.io/explodingdragon/charts/gitea-codespace \
-  --devel \
-  --namespace codespace-system \
-  --set admin.tokenSecret.name=codespace-admin \
-  --wait \
-  --timeout 5m
-```
-
-This installs the latest `main` prerelease. Published prerelease versions use
-the form `0.1.0-main.<run>`; replace `--devel` with
-`--version 0.1.0-main.<run>` when the installation must select one exact
-chart. The source chart defaults to the `main` image tag with no digest for
-local development, while each published chart contains the digest of the
-platform image built for that chart.
+Follow the [quick start](../../README.md#quick-start) to create the
+administration Secret, install the chart, and access the ClusterIP Service.
+The example uses `--devel` to install the latest `main` prerelease. For a
+repeatable deployment, replace it with `--version 0.1.0-main.<run>` using the
+published run number. Each published chart pins the platform image by digest;
+the source chart uses the `main` tag for local development.
 
 ## Configure event limits
 
@@ -221,21 +198,10 @@ editor configuration.
 
 ## Connect Gitea
 
-The administration Service is a ClusterIP by default. Access it from an
-operator workstation with:
-
-```sh
-kubectl -n codespace-system port-forward \
-  service/codespace-gitea-codespace-admin 18080:18080
-```
-
-Open <http://127.0.0.1:18080> and sign in with the administration token. Follow
-the project [connection guide](../../README.md#connect-gitea) to create the
-platform resources and register Gitea.
-
-For a stable administration endpoint, configure `admin.ingress`. When Network
-Policy is enabled, add the ingress controller networks to
-`networkPolicy.adminIngressCIDRs`.
+Use the [connection guide](../../README.md#connect-gitea) to create the
+platform resources and register Gitea. For a stable administration endpoint,
+configure `admin.ingress`. When NetworkPolicy is enabled, add the ingress
+controller networks to `networkPolicy.adminIngressCIDRs`.
 
 ## Publish workspace access
 
@@ -249,12 +215,8 @@ Gateway.
 Workspace HTTP requests renew the browser session; active WebSocket and SSE
 connections keep it valid, with the idle timeout starting when the last request
 ends. Authenticated application ports retain a fixed session lifetime and their
-own idle timeout; their traffic does not renew the Workspace session. Reopen an
-expired application port session from the IDE's Ports view or its opening link
-to reuse the workspace session. If the workspace session has also expired, the
-opening link returns to Gitea for authentication. See
-[Publish application ports](../../docs/ports.md) for the
-CLI and browser workflow.
+own idle timeout; their traffic does not renew the workspace session. See
+[Publish application ports](../../docs/ports.md) for the browser and CLI workflow.
 
 ### Verify
 
@@ -373,23 +335,17 @@ Manager chooses the first available service in this list independently of the
 image mirror. Both lists are optional; a site with just a Gateway can build
 locally and pull directly from upstream registries.
 
-Enable **Remote build cache** on the environment template
-(`runtime.devContainer.buildCache`). It is off by default and is saved in each
-new instance's configuration snapshot. Turning it off leaves image pulls through
-the site's mirror available.
+For trusted workloads, enable **Remote build cache** on the environment template
+(`runtime.devContainer.buildCache`). This grants the workspace access to the
+user's build cache on the site, including private outputs from other repositories.
+The [repository setting](../../docs/build-cache.md) controls automatic cache use,
+not access permissions.
 
-Build caches are private to a site UID and user ID. Within that scope, identical
-Feature build inputs reuse the completed image across repositories. BuildKit
-cache references remain separate by repository and build configuration so one
-repository's export preserves another's cache. Enable sharing for trusted
-repository code: templates that permit caching grant access to that user's
-cache, including private build outputs. The repository flag controls automatic
-cache use; these access permissions come from the template.
+The template option is off by default. Each instance keeps the setting it had
+at creation. Image pulls through the site's mirror work independently.
 
-See [Build caching](../../docs/build-cache.md) for repository settings and build
-credential handling. Stop and resume use local data retained in each instance's
-PVC. Disabling caching affects new cache use; existing remote data is reclaimed
-through the maintenance policy below.
+Stop and resume use local data retained in each instance's PVC. The maintenance
+policy below governs existing remote data even after caching is turned off.
 
 ### Cache maintenance
 

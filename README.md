@@ -173,6 +173,7 @@ for an existing installation.
 - [Configure build caching](docs/build-cache.md)
 - [Connect over SSH and SFTP](docs/ssh.md)
 - [Publish application ports](docs/ports.md)
+- [Use TUN/TAP and virtual networks](docs/virtual-networks.md)
 - [Report workspace events](docs/events.md)
 - [Develop and test Gitea Codespace](DEVELOPMENT.md)
 - [Review the architecture and design](https://github.com/ExplodingDragon/gitea-dev/tree/main/src/codespace)

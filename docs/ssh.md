@@ -18,10 +18,12 @@ lifecycle commands, login shells, and systemd system services:
 | `CODESPACE_SSH_HOST` | Public Gateway DNS name, without a scheme or port |
 | `CODESPACE_SSH_PORT` | Public SSH port as a decimal number |
 | `CODESPACE_SSH_USER` | The SSH username assigned by the Codespace platform |
+| `CODESPACE_WEB_URL` | Workspace base URL on Gateway, including the scheme and trailing slash |
 
 Scripts can use these values to generate connection instructions without
-asking users to enter the address again. An independent shell that does not
-read login profiles can load the same environment:
+asking users to enter the address again. For [application port addresses](ports.md),
+use `gitea-codespace-endpoint list`. A shell that does not read login profiles
+can load the same environment:
 
 ```sh
 . /var/lib/gitea-codespace/environment/env.sh

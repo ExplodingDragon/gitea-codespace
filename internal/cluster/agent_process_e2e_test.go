@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"gitea.dev/codespace/internal/runtimeplatform"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -46,18 +45,12 @@ func TestKubernetesE2EAgentProcesses(t *testing.T) {
 			Volumes: []corev1.Volume{{Name: "data", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: volume.Name}}}},
 		},
 	}
-	if runtime.runtimeClass != "" {
-		pod.Spec.RuntimeClassName = ptr.To(runtime.runtimeClass)
+	environment := runtime.environmentConfiguration()
+	if environment.Native != nil {
+		// Process supervision runs independently of device allocation.
+		environment.Native.DevicePlugins = nil
 	}
-	if runtime.isolation == "kata" {
-		pod.Spec.Containers[0].SecurityContext = &corev1.SecurityContext{Privileged: ptr.To(true)}
-	} else if runtime.isolation == "sysbox" {
-		pod.Spec.HostUsers = ptr.To(false)
-		pod.Spec.Containers[0].SecurityContext = &corev1.SecurityContext{RunAsUser: ptr.To(int64(0)), RunAsGroup: ptr.To(int64(0))}
-	} else {
-		configureNativeRuntimePod(pod, &runtimeplatform.NativeConfiguration{})
-	}
-	configureRuntimeTUN(pod, runtime.isolation)
+	configureRuntimeIsolation(pod, environment)
 	require.NoError(t, cluster.Create(cluster.ctx, pod))
 	require.Eventually(t, func() bool {
 		return cluster.Get(cluster.ctx, client.ObjectKeyFromObject(pod), pod) == nil && pod.Status.Phase == corev1.PodRunning

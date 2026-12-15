@@ -29,6 +29,7 @@ POSIX_SCRIPTS := \
 	deploy/prepare-gitea-cli.sh \
 	tests/e2e/web-ide/prepare \
 	tests/e2e/web-ide/serve \
+	$(wildcard tests/e2e/workspace/*.sh) \
 	$(sort $(wildcard devcontainer/docker/builtin/*.sh internal/devcontainerruntime/builtin/*.sh))
 GO_FILES := $(shell find . -type d \( -name .git -o -name .tmp -o -name node_modules \) -prune -o -type f -name '*.go' -print)
 
